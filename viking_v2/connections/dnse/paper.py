@@ -214,7 +214,8 @@ class PaperBroker:
                     "buyFee": fee,
                 }
             )
-            matching = [row for row in state["positions"] if row.get("symbol") == intent.symbol]
+            matching = [row for row in state["positions"] if row.get("symbol") == intent.symbol
+                        and row.get("tradeId") == intent.trade_id]
             avg = sum(row["openQuantity"] * row["costPrice"] for row in matching) / sum(row["openQuantity"] for row in matching)
             for row in matching:
                 row["costPrice"] = avg
@@ -222,14 +223,16 @@ class PaperBroker:
             buy_rate, sell_rate, tax_rate = self.fee_rates()
             fee = gross * sell_rate
             tax = gross * tax_rate
-            sellable = available_to_sell(state["positions"], intent.symbol)
+            owned = [row for row in state["positions"] if not intent.trade_id or row.get("tradeId", "") in {"", intent.trade_id}]
+            sellable = available_to_sell(owned, intent.symbol)
             if sellable < quantity:
                 return BrokerOrderResult(False, "REJECTED", message=f"PAPER chỉ có {sellable} CP bán được.", error="INSUFFICIENT_SELLABLE")
             remaining = quantity
             survivors: list[dict[str, Any]] = []
             realized = 0.0
             for row in state["positions"]:
-                if remaining <= 0 or str(row.get("symbol", "")).upper() != intent.symbol:
+                if (remaining <= 0 or str(row.get("symbol", "")).upper() != intent.symbol
+                        or intent.trade_id and row.get("tradeId", "") not in {"", intent.trade_id}):
                     survivors.append(row)
                     continue
                 available = int(row.get("tradeQuantity", 0) or 0)

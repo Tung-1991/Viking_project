@@ -12,18 +12,26 @@ from .market import order_is_due, VN_TZ, in_buy_window
 from ..models import BrokerOrderResult, OrderIntent
 from .portfolio import validate_quantity, board_price, account_price
 from .durable import DurableJSONStore
-from .buy_watch import watch_visible
+from .buy_watch import watch_retained, dismissible_buy_result
 
 
 FINAL_STATUSES = {"FILLED", "REJECTED", "FAILED", "CANCELLED", "EXPIRED"}
 
-# A finished order stays in the queue long enough for the dashboard to show it,
-# then goes.  The record itself lives on in order_history.csv and the journal,
-# so nothing is lost - only the working set stays small enough to rewrite on
-# every single add.
+# Finished orders normally leave the working set after a day. Executed SELL
+# results stay while their exact trade is open, for the position's child rows.
+# They remain final and cannot reserve shares or be claimed for another send.
 SETTLED_KEEP_SECONDS = 24 * 60 * 60
 CLAIMABLE_STATUSES = {"PENDING", "WAITING_TOKEN", "WAITING_SETTLEMENT"}
 LOCALLY_CONTROLLABLE_STATUSES = CLAIMABLE_STATUSES | {"PAUSED"}
+
+
+def retained_sell_result(intent: OrderIntent, cycle: Any) -> bool:
+    """Keep executed exits only for their verified, still-open parent trade."""
+    return bool(intent.side == "SELL" and intent.status in FINAL_STATUSES and intent.filled_quantity > 0
+                and cycle and cycle.status == "OPEN"
+                and intent.trade_id == cycle.id and intent.symbol == cycle.symbol
+                and intent.execution_mode == cycle.execution_mode
+                and (not intent.loan_package_id or intent.loan_package_id == cycle.loan_package_id))
 
 
 def _transactional(method):
@@ -35,10 +43,11 @@ def _transactional(method):
 
 
 class OrderQueue:
-    def __init__(self, path: str | Path, *, now=time.time):
+    def __init__(self, path: str | Path, *, now=time.time, trade_state=None):
         self.store = DurableJSONStore(path, default=[], validator=self._validate_rows)
         self._now = now
         self._lock = self.store.transaction
+        self.trade_state = trade_state
 
     @staticmethod
     def _validate_rows(rows):
@@ -95,6 +104,15 @@ class OrderQueue:
                 return active[0]
             return self.add(intent)
 
+    def reserved_sell_quantity(self, intent: OrderIntent) -> int:
+        """Unfilled shares already committed to other exits of this exact cycle."""
+        if not intent.trade_id:
+            return 0
+        return sum(max(item.remaining_quantity,
+                       int((item.details.get("requested_replace") or {}).get("quantity", 0)) - item.filled_quantity)
+                   for item in self.find_active(intent.symbol, side="SELL", execution_mode=intent.execution_mode)
+                   if item.id != intent.id and item.trade_id == intent.trade_id)
+
     def discard_unsubmitted_bot_buys(self, reason: str) -> None:
         with self._lock:
             for intent in self.list_all():
@@ -137,10 +155,12 @@ class OrderQueue:
             return result
 
     def _drop_settled(self, rows: list[dict[str, Any]], now: float) -> list[dict[str, Any]]:
-        """Forget orders that finished more than a day ago."""
+        """Trim old results, retaining executed exits of open trades."""
         kept: list[dict[str, Any]] = []
+        cycles = None
         for row in rows:
-            if watch_visible(OrderIntent.from_dict(row), now):
+            intent = OrderIntent.from_dict(row)
+            if watch_retained(intent, now):
                 kept.append(row)
                 continue
             if str(row.get("status", "")).upper() not in FINAL_STATUSES:
@@ -149,6 +169,11 @@ class OrderQueue:
             done = float((row.get("details") or {}).get("finished_at") or row.get("claimed_at") or row.get("created_at") or 0.0)
             if not done or now - done < SETTLED_KEEP_SECONDS:
                 kept.append(row)
+            elif intent.side == "SELL" and intent.filled_quantity > 0 and self.trade_state:
+                if cycles is None:
+                    cycles = {cycle.id: cycle for cycle in self.trade_state.list_cycles()}
+                if retained_sell_result(intent, cycles.get(intent.trade_id)):
+                    kept.append(row)
         return kept
 
     def expire(self) -> list[OrderIntent]:
@@ -236,6 +261,7 @@ class OrderQueue:
         execution_mode: str,
         token_ready: bool,
         allow_bot_buys: bool = True,
+        allow_bot_orders: bool = True,
         limit: int = 20,
         quote_provider: Callable[[str], dict[str, Any] | None] | None = None,
         phase_provider: Callable[[str], str] | None = None,
@@ -253,10 +279,15 @@ class OrderQueue:
                 intent = OrderIntent.from_dict(row)
                 if intent.execution_mode != str(execution_mode).upper():
                     continue
-                # BOT OFF is a hard execution boundary, not merely a planner
-                # hint.  A BUY cached before the operator switched the bot off
-                # must never leak through the serialized worker afterwards.
-                # MANUAL orders remain operator-authorised and are unaffected.
+                # The global switch covers both sides and both books. MANUAL
+                # orders retain their separate operator authority.
+                if not allow_bot_orders and intent.source in {"BOT", "EM"}:
+                    # Previously handed-off rows still require reconciliation.
+                    # Do not claim them for another POST or erase their status.
+                    if not intent.broker_order_id and not intent.handed_off_at:
+                        row.update(status="CANCELLED", result="BOT OFF: dừng mua/bán tự động")
+                        changed = True
+                    continue
                 if (
                     not allow_bot_buys
                     and intent.side == "BUY"
@@ -475,7 +506,8 @@ class OrderQueue:
         if normalized in {"CANCEL_PENDING", "REPLACE_PENDING"}:
             changes["status"] = normalized
         elif normalized in {"WORKING", "PARTIAL"}:
-            changes["status"] = "PARTIAL" if absolute_filled > 0 else "WORKING"
+            changes["status"] = ("CANCEL_PENDING" if intent.cancel_requested else
+                                 "PARTIAL" if absolute_filled > 0 else "WORKING")
         elif normalized == "FILLED":
             changes["working_quantity"] = 0
             changes["status"] = "WAITING_SETTLEMENT" if intent.side == "SELL" and remaining > 0 else "FILLED"
@@ -542,6 +574,15 @@ class OrderQueue:
         )
 
     @_transactional
+    def dismiss_buy_watch(self, order_id: str) -> OrderIntent | None:
+        """Hide any finished zero-fill BUY record, preserving broker/audit evidence."""
+        item = self.get(order_id)
+        if not item or not dismissible_buy_result(item):
+            return None
+        watch = {**(item.details.get("buy_watch") or {}), "dismissed_at": self._now()}
+        return self._update(order_id, details={**item.details, "buy_watch": watch})
+
+    @_transactional
     def cancel_local(self, order_id: str) -> OrderIntent | None:
         item = self.get(order_id)
         if not item or item.status.upper() not in LOCALLY_CONTROLLABLE_STATUSES | {"WAITING_REMAINDER"}:
@@ -559,7 +600,7 @@ class OrderQueue:
             or item.status.upper() != "SENDING"
             or item.broker_order_id
             or item.handed_off_at
-            or (item.filled_quantity > 0 and not item.details.get("buy_remainder"))
+            or (item.filled_quantity > 0 and item.side != "SELL" and not item.details.get("buy_remainder"))
         ):
             return None
         return self._update(

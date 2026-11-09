@@ -6,6 +6,7 @@ import uuid
 from typing import Any, Literal
 
 from .config import ORDER_TTL_SECONDS
+from . import config
 from .exit_modes import normalize_exit_modes
 
 
@@ -184,7 +185,7 @@ class OrderIntent:
             entry_market_state=entry_market_state,
             entry_exposure=entry_exposure,
             entry_budget=entry_budget,
-            details=dict(details or {}),
+            details={**({"independent_entry": True} if str(side).upper() == "BUY" else {}), **(details or {})},
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -240,6 +241,8 @@ class TradeCycle:
     external_progress: dict[str, dict[str, Any]] = field(default_factory=dict)
     # One ID per BOT BUY intent which filled; partial fills are one entry.
     entry_order_ids: list[str] = field(default_factory=list)
+    independent_entry: bool = False
+    buy_fills: list[dict] = field(default_factory=list)
     entry_market_state: str = "UNKNOWN"
     entry_exposure: float = 0.0
     entry_budget: float = 0.0
@@ -386,23 +389,38 @@ class RuntimeConfig:
     paper_mode: bool
     bot_enabled: bool = False
     updated_at: float = field(default_factory=time.time)
+    ema_cross_overrides: dict[str, bool | str] = field(default_factory=dict)
+
+    def ema_cross_bypassed(self, symbol: str, mode: str) -> bool:
+        return bool(self.ema_cross_override_id(symbol, mode))
+
+    def ema_cross_override_id(self, symbol: str, mode: str) -> str:
+        value = self.ema_cross_overrides.get(f"{mode.strip().upper()}|{symbol.strip().upper()}")
+        return str(value) if value is True or isinstance(value, str) and value else ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "watchlist": list(dict.fromkeys(str(x).strip().upper() for x in self.watchlist if str(x).strip())),
-            "paper_mode": bool(self.paper_mode),
+            "paper_mode": True if config.VIKING_MODE else bool(self.paper_mode),
             "bot_enabled": bool(self.bot_enabled),
             "updated_at": float(self.updated_at),
+            "ema_cross_overrides": {} if config.VIKING_MODE else dict(self.ema_cross_overrides),
         }
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "RuntimeConfig":
         raw = raw if isinstance(raw, dict) else {}
+        overrides = raw.get("ema_cross_overrides")
+        overrides = overrides if isinstance(overrides, dict) else {}
         return cls(
             watchlist=list(raw.get("watchlist") or []),
-            paper_mode=bool(raw.get("paper_mode", True)),
+            paper_mode=True if config.VIKING_MODE else bool(raw.get("paper_mode", True)),
             bot_enabled=bool(raw.get("bot_enabled", False)),
             updated_at=float(raw.get("updated_at", 0.0) or 0.0),
+            ema_cross_overrides={} if config.VIKING_MODE else {str(key).strip().upper(): value
+                                 for key, value in overrides.items()
+                                 if (value is True or isinstance(value, str) and value) and "|" in str(key)
+                                 and str(key).strip().split("|", 1)[0].upper() in {"REAL", "PAPER"}},
         )
 
 

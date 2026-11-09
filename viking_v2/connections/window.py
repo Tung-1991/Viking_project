@@ -15,7 +15,8 @@ import customtkinter as ctk
 from .. import config
 from ..branding import APP_NAME, window_title
 from ..config import AppSettings, load_settings, save_settings
-from ..dashboard.windows import FONT_KEY, FONT_VALUE, PALETTE, SymbolPicker, _HoverHint, _window
+from ..dashboard.windows import FONT_KEY, FONT_VALUE, PALETTE, SymbolPicker, _HoverHint, _window, fit_label_text
+from ..dashboard.account_money import account_money, account_money_hint, account_valuation_quotes, displayed_account_snapshot
 from ..config import update_env
 from ..services.volume_scanner import (
     VN100_AS_OF,
@@ -28,7 +29,7 @@ from ..services.volume_scanner import (
     import_watchlist,
 )
 from ..trading.market import MarketDataService
-from ..trading.portfolio import cash_from_balance, nav_from_balance, priority_entry_orders
+from ..trading.portfolio import priority_entry_orders
 from .dnse.client import DNSEClient
 from .dnse.websocket import DNSEMarketWS
 from .telegram import TelegramClient
@@ -37,17 +38,17 @@ from .telegram import TelegramClient
 class VolumeScannerPopup:
     """VN100 volume scanner with explicit Excel export/watchlist replacement."""
 
-    BG = "#111318"
-    SURFACE = "#22262D"
-    SURFACE_2 = "#1B1F25"
-    BORDER = "#343A43"
-    TEXT = "#E8EBEF"
+    BG = "#F4F7FB"
+    SURFACE = "#F1F5F9"
+    SURFACE_2 = "#F1F5F9"
+    BORDER = "#CBD5E1"
+    TEXT = "#172B4D"
     TITLE = PALETTE["TITLE"]
-    MUTED = "#C5CBD4"
-    GREEN = "#22C55E"
-    BLUE = "#2B6CB0"
-    WARN = "#F59E0B"
-    RED = "#EF4444"
+    MUTED = "#475569"
+    GREEN = "#15803D"
+    BLUE = "#1D4ED8"
+    WARN = "#B45309"
+    RED = "#DC2626"
 
     def __init__(
         self,
@@ -155,20 +156,23 @@ class VolumeScannerPopup:
             action_row, text="BẮT ĐẦU LỌC", width=150, height=40,
             font=("Segoe UI", 13, "bold"), fg_color=self.BLUE,
             hover_color=PALETTE["BLUE_HOVER"], command=self._start_scan,
+            text_color="#FFFFFF",
         )
         self.scan_button.grid(row=0, column=1, padx=(0, 8))
         self.export_button = ctk.CTkButton(
             action_row, text="XUẤT EXCEL", width=150, height=40,
-            font=("Segoe UI", 13, "bold"), fg_color="#2A2E34",
+            font=("Segoe UI", 13, "bold"), fg_color="#E2E8F0",
             hover_color=PALETTE["GREEN_HOVER"], state="disabled",
             command=self._export,
+            text_color="#172B4D",
         )
         self.export_button.grid(row=0, column=2)
         self.replace_button = ctk.CTkButton(
             action_row, text="THAY WATCHLIST", width=165, height=40,
-            font=("Segoe UI", 13, "bold"), fg_color="#2A2E34",
+            font=("Segoe UI", 13, "bold"), fg_color="#E2E8F0",
             hover_color=PALETTE["BLUE_HOVER"], state="disabled",
             command=self._replace_watchlist,
+            text_color="#172B4D",
         )
         self.replace_button.grid(row=0, column=3, padx=(8, 0))
 
@@ -211,8 +215,11 @@ class VolumeScannerPopup:
         ):
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width_px, minwidth=90, anchor=anchor, stretch=True)
-        self.tree.tag_configure("increase", background="#172D20", foreground="#ECFDF3")
-        self.tree.tag_configure("decrease", background="#321F23", foreground="#FFF1F2")
+        self.tree.tag_configure("increase", background="#DCFCE7", foreground="#ECFDF3")
+        self.tree.tag_configure("decrease", background="#FEE2E2", foreground="#FFF1F2")
+        from ..dashboard.display import scale_native_tree
+        scale_native_tree(self.tree, font=("Cascadia Mono", 13),
+                          heading_font=("Segoe UI", 13, "bold"), rowheight=42)
         self.tree.grid(row=0, column=0, sticky="nsew", padx=(5, 0), pady=5)
         yscroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
         yscroll.grid(row=0, column=1, sticky="ns", pady=5, padx=(0, 5))
@@ -248,7 +255,7 @@ class VolumeScannerPopup:
             text_color=self.TITLE, anchor="w",
         ).grid(row=0, column=0, sticky="w", pady=(0, 4))
         entry = ctk.CTkEntry(
-            cell, height=40, fg_color=self.BG, border_color="#46505D",
+            cell, height=40, fg_color=self.BG, border_color="#64748B",
             font=("Cascadia Mono", 14), text_color=self.TEXT,
         )
         entry.grid(row=1, column=0, sticky="ew")
@@ -335,8 +342,8 @@ class VolumeScannerPopup:
         self.rows = ()
         self.tree.delete(*self.tree.get_children())
         self.scan_button.configure(state="disabled", text="ĐANG LỌC...")
-        self.export_button.configure(state="disabled", fg_color="#2A2E34")
-        self.replace_button.configure(state="disabled", fg_color="#2A2E34")
+        self.export_button.configure(state="disabled", fg_color="#E2E8F0")
+        self.replace_button.configure(state="disabled", fg_color="#E2E8F0")
         self.status.configure(text="Đang chuẩn bị dữ liệu DNSE...", text_color=self.WARN)
 
         def progress(completed: int, total: int, symbol: str) -> None:
@@ -422,17 +429,17 @@ class VolumeScannerPopup:
 
 
 class ConnectionPopup:
-    BG = "#15181D"
-    SURFACE = "#22262D"
-    SURFACE_2 = "#1B1F25"
-    BORDER = "#343A43"
-    TEXT = "#E8EBEF"
+    BG = "#FFFFFF"
+    SURFACE = "#F1F5F9"
+    SURFACE_2 = "#F1F5F9"
+    BORDER = "#CBD5E1"
+    TEXT = "#172B4D"
     TITLE = PALETTE["TITLE"]
-    MUTED = "#C5CBD4"
-    GREEN = "#22C55E"
-    BLUE = "#2B6CB0"
-    WARN = "#F59E0B"
-    RED = "#EF4444"
+    MUTED = "#475569"
+    GREEN = "#15803D"
+    BLUE = "#1D4ED8"
+    WARN = "#B45309"
+    RED = "#DC2626"
 
     def __init__(
         self,
@@ -444,6 +451,7 @@ class ConnectionPopup:
         on_apply_account: Callable[[str], None] | None = None,
         on_visibility_changed: Callable[[bool], None] | None = None,
         on_reset_paper: Callable[[float], None] | None = None,
+        *, defer_build: bool = False,
     ):
         self.parent, self.settings, self.account_id = parent, settings, account_id
         self.client, self.on_saved = client, on_saved
@@ -473,7 +481,7 @@ class ConnectionPopup:
         self.top.tk.call("wm", "transient", self.top._w, "")
         self.top.resizable(True, True)
         self.top.minsize(760, 500)
-        self.top.configure(fg_color="#111318")
+        self.top.configure(fg_color="#F4F7FB")
         self.top.grid_rowconfigure(0, weight=1)
         self.top.protocol("WM_DELETE_WINDOW", self._close)
         self.top.bind("<Escape>", lambda _event: self.hide(), add="+")
@@ -481,23 +489,34 @@ class ConnectionPopup:
         self.tabs = ctk.CTkTabview(
             self.top, fg_color=self.BG, border_width=1, border_color=self.BORDER,
             command=self._refresh_priority_summary,
-            segmented_button_selected_color=self.BLUE,
-            segmented_button_selected_hover_color="#245C92",
-            segmented_button_unselected_color="#3A3F47",
-            segmented_button_unselected_hover_color="#4B515B",
+            segmented_button_selected_color="#BFDBFE",
+            segmented_button_selected_hover_color="#93C5FD",
+            segmented_button_unselected_color="#DBEAFE",
+            segmented_button_unselected_hover_color="#BFDBFE",
         )
         self.tabs.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         try:
             self.tabs._segmented_button.configure(font=("Segoe UI", 12, "bold"), text_color=self.TEXT)
         except AttributeError:
             pass
-        self._connection_tab(self.tabs.add("DNSE"))
-        self._watchlist_tab(self.tabs.add("MÃ CK"))
-        self._telegram_tab(self.tabs.add("TELEGRAM"))
+        self._building = defer_build
+        frames = [self.tabs.add(name) for name in ("DNSE", "MÃ CK", "TELEGRAM")]
+        steps = [lambda: self._connection_tab(frames[0]), lambda: self._watchlist_tab(frames[1]),
+                 lambda: self._telegram_tab(frames[2])]
+        if defer_build:
+            from ..dashboard.window_tasks import build_popup_pages
+            def ready():
+                self._building = False
+                self._refresh_priority_summary()
+            build_popup_pages(self.top, self.tabs, steps, ready)
+        else:
+            for step in steps:
+                step()
         self.show()
 
     def show(self) -> None:
-        self._refresh_priority_summary()
+        if not self._building:
+            self._refresh_priority_summary()
         self.top.deiconify()
         self.top.lift()
         self.top.focus_force()
@@ -541,8 +560,8 @@ class ConnectionPopup:
         frame.grid_columnconfigure(0, weight=1)
         frame.grid_rowconfigure(0, weight=1)
         body = ctk.CTkScrollableFrame(
-            frame, fg_color="transparent", scrollbar_button_color="#343A43",
-            scrollbar_button_hover_color="#4B515B",
+            frame, fg_color="transparent", scrollbar_button_color="#CBD5E1",
+            scrollbar_button_hover_color="#BFDBFE",
         )
         body.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
         body.grid_columnconfigure(0, weight=1)
@@ -556,8 +575,9 @@ class ConnectionPopup:
             height=24,
             corner_radius=12,
             fg_color=self.BLUE,
-            hover_color="#245C92",
+            hover_color="#1E40AF",
             font=("Segoe UI", 11, "bold"),
+            text_color="#FFFFFF",
         )
         _HoverHint(button, text)
         return button
@@ -575,8 +595,9 @@ class ConnectionPopup:
         if hint:
             button = ctk.CTkButton(
                 card, text="?", width=24, height=24, corner_radius=12,
-                fg_color=self.BLUE, hover_color="#245C92",
+                fg_color=self.BLUE, hover_color="#1E40AF",
                 font=("Segoe UI", 12, "bold"),
+                text_color="#FFFFFF",
             )
             button.grid(row=0, column=2, sticky="e", padx=10, pady=(8, 3))
             _HoverHint(button, hint)
@@ -607,8 +628,9 @@ class ConnectionPopup:
         if hint:
             button = ctk.CTkButton(
                 frame, text="?", width=24, height=24, corner_radius=12,
-                fg_color=self.BLUE, hover_color="#245C92",
+                fg_color=self.BLUE, hover_color="#1E40AF",
                 font=("Segoe UI", 12, "bold"),
+                text_color="#FFFFFF",
             )
             button.grid(row=row, column=2, padx=(0, 10), pady=4)
             _HoverHint(button, hint)
@@ -627,7 +649,7 @@ class ConnectionPopup:
             f"Nhập API Key/Secret rồi bấm TEST. {APP_NAME} gọi GET /accounts để kiểm tra và hiển thị "
             "tài khoản CKCS. LƯU ghi API và tài khoản hoạt động vào viking_v2/.env. "
             "XÓA API bỏ Key/Secret và Trading Token trên máy này; giữ tài khoản, settings và vị thế. "
-            "Không hủy lệnh đã gửi DNSE; muốn giao dịch REAL tiếp phải nhập API và xác thực OTP lại.",
+            "VIKING chỉ dùng dữ liệu DNSE, không cần OTP/token và không giao dịch REAL.",
         )
         credentials.grid(row=0, column=0, sticky="ew", padx=6, pady=6)
         credentials.grid_columnconfigure(1, weight=1)
@@ -647,7 +669,7 @@ class ConnectionPopup:
             self.dnse_key.configure(show="" if hidden else "•")
             self.key_visibility.configure(text="ẨN" if hidden else "HIỆN")
         self.key_visibility = ctk.CTkButton(credentials, text="HIỆN", width=60, height=30,
-                                           fg_color=self.BLUE, command=toggle_key)
+                                           fg_color=self.BLUE, command=toggle_key, text_color="#FFFFFF")
         self.key_visibility.grid(row=2, column=2, padx=(0, 12))
         self.dnse_secret = self._field(
             credentials, 3, "API SECRET", os.getenv("DNSE_API_SECRET", ""), True,
@@ -680,19 +702,22 @@ class ConnectionPopup:
         self.btn_load_accounts = ctk.CTkButton(
             connection_actions, text="TEST", width=90, height=32,
             font=("Segoe UI", 11, "bold"), fg_color=self.BLUE,
-            hover_color="#245C92", command=self._load_accounts,
+            hover_color="#1E40AF", command=self._load_accounts,
+            text_color="#FFFFFF",
         )
         self.btn_load_accounts.grid(row=0, column=1, padx=(0, 6))
         self.btn_save_dnse = ctk.CTkButton(
             connection_actions, text="LƯU API", width=100, height=32,
             font=("Segoe UI", 11, "bold"), fg_color=self.GREEN,
             hover_color="#16A34A", command=self._save_dnse,
+            text_color="#FFFFFF",
         )
         self.btn_save_dnse.grid(row=0, column=2, padx=(0, 6))
         self.btn_clear_dnse = ctk.CTkButton(
             connection_actions, text="XÓA API", width=90, height=32,
             font=("Segoe UI", 11, "bold"), fg_color="#7F1D1D",
             hover_color="#991B1B", command=self._clear_dnse,
+            text_color="#FFFFFF",
         )
         self.btn_clear_dnse.grid(row=0, column=3)
         self.dnse_status = ctk.CTkLabel(
@@ -723,8 +748,8 @@ class ConnectionPopup:
         ).grid(row=1, column=0, columnspan=3, sticky="w", padx=12, pady=(3, 1))
         ctk.CTkSegmentedButton(
             self.otp_card, values=["EMAIL OTP", "SMART OTP"], variable=self.otp_type,
-            height=32, selected_color=self.BLUE, selected_hover_color="#245C92",
-            unselected_color="#3A3F47", unselected_hover_color="#4B515B",
+            height=32, selected_color=self.BLUE, selected_hover_color="#1E40AF",
+            unselected_color="#DBEAFE", unselected_hover_color="#BFDBFE",
             font=("Segoe UI", 11, "bold"), command=self._otp_type_changed,
         ).grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 5))
         ctk.CTkLabel(
@@ -741,13 +766,15 @@ class ConnectionPopup:
         otp_actions.grid(row=5, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 6))
         otp_actions.grid_columnconfigure((0, 1), weight=1, uniform="otp_actions")
         self.btn_send_otp = ctk.CTkButton(
-            otp_actions, text="GỬI OTP", height=32, fg_color="#3A3F47",
-            hover_color="#4B515B", font=("Segoe UI", 11, "bold"), command=self._send_otp,
+            otp_actions, text="GỬI OTP", height=32, fg_color="#DBEAFE",
+            hover_color="#BFDBFE", font=("Segoe UI", 11, "bold"), command=self._send_otp,
+            text_color="#172B4D",
         )
         self.btn_send_otp.grid(row=0, column=0, sticky="ew", padx=(0, 3))
         self.btn_verify_otp = ctk.CTkButton(
             otp_actions, text="XÁC THỰC", height=32, fg_color=self.BLUE,
-            hover_color="#245C92", font=("Segoe UI", 11, "bold"), command=self._verify_otp,
+            hover_color="#1E40AF", font=("Segoe UI", 11, "bold"), command=self._verify_otp,
+            text_color="#FFFFFF",
         )
         self.btn_verify_otp.grid(row=0, column=1, sticky="ew", padx=(3, 0))
 
@@ -759,7 +786,7 @@ class ConnectionPopup:
         token_hint = ctk.CTkButton(
             self.token_bar, text="!", width=24, height=24, corner_radius=12,
             font=("Segoe UI", 12, "bold"), fg_color=self.WARN,
-            hover_color="#D97706", text_color="#111318",
+            hover_color="#D97706", text_color="#F4F7FB",
         )
         token_hint.grid(row=0, column=0, padx=(5, 4), pady=5)
         _HoverHint(
@@ -792,8 +819,9 @@ class ConnectionPopup:
         self.save_token_switch.grid(row=0, column=3, padx=3, pady=3)
         self.btn_clear_token = ctk.CTkButton(
             self.token_bar, text="XÓA", width=45, height=26,
-            font=("Segoe UI", 10, "bold"), fg_color="#3A3F47",
-            hover_color="#4B515B", command=self._clear_saved_token,
+            font=("Segoe UI", 10, "bold"), fg_color="#DBEAFE",
+            hover_color="#BFDBFE", command=self._clear_saved_token,
+            text_color="#172B4D",
         )
         self.btn_clear_token.grid(row=0, column=4, padx=(2, 5), pady=4)
         self._otp_type_changed(self.otp_type.get())
@@ -822,11 +850,13 @@ class ConnectionPopup:
             paper_actions, text="LƯU VỐN", height=32,
             font=("Segoe UI", 11, "bold"), fg_color=self.GREEN,
             hover_color="#16A34A", command=self._save_paper_balance,
+            text_color="#FFFFFF",
         ).grid(row=0, column=0, sticky="ew", padx=(0, 3))
         ctk.CTkButton(
             paper_actions, text="RESET", height=32,
-            font=("Segoe UI", 11, "bold"), fg_color="#3A3F47",
-            hover_color="#4B515B", command=lambda: self._save_paper_balance(reset=True),
+            font=("Segoe UI", 11, "bold"), fg_color="#DBEAFE",
+            hover_color="#BFDBFE", command=lambda: self._save_paper_balance(reset=True),
+            text_color="#172B4D",
         ).grid(row=0, column=1, sticky="ew", padx=(3, 0))
         self.paper_status = ctk.CTkLabel(
             self.paper_card, text="LƯU chỉ đổi vốn mặc định", font=("Segoe UI", 10),
@@ -836,7 +866,7 @@ class ConnectionPopup:
 
         self.stats_card = self._card(
             self.dnse_compact_row, "THỐNG KÊ",
-            "PNL là lãi/lỗ chu kỳ đã đóng, không phải lãi tạm tính. REAL/PAPER có sổ riêng.\n"
+            "PNL cộng phần cổ đã bán trong kỳ, kể cả vị thế còn cổ. REAL/PAPER có sổ riêng.\n"
             "THEO NGÀY: chốt kỳ theo giờ GMT+7. CỘNG DỒN: tính từ lần ↻ gần nhất. Restart vẫn giữ.\n"
             "Chốt lúc 15:00 mặc định; màn hình giữ kết quả đến 09:00 sáng hôm sau.\n"
             "↻ reset bộ đếm và khóa chờ/cooldown, không mở BLOCK, không xóa vị thế.",
@@ -858,9 +888,9 @@ class ConnectionPopup:
             variable=self.daily_stats_choice,
             height=32,
             selected_color=self.BLUE,
-            selected_hover_color="#245C92",
-            unselected_color="#3A3F47",
-            unselected_hover_color="#4B515B",
+            selected_hover_color="#1E40AF",
+            unselected_color="#DBEAFE",
+            unselected_hover_color="#BFDBFE",
             font=("Segoe UI", 11, "bold"),
             command=lambda _value: self._refresh_stats_time_state(),
         )
@@ -885,6 +915,7 @@ class ConnectionPopup:
             stats_time_row, text="LƯU", width=68, height=32,
             font=("Segoe UI", 11, "bold"), fg_color=self.GREEN,
             hover_color="#16A34A", command=self._save_daily_stats_settings,
+            text_color="#FFFFFF",
         )
         self.btn_save_daily_stats.grid(row=0, column=1, sticky="e")
         self.daily_stats_status = ctk.CTkLabel(
@@ -901,6 +932,11 @@ class ConnectionPopup:
             row=5, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 9),
         )
         self._refresh_stats_time_state()
+        if config.VIKING_MODE:
+            self.otp_card.grid_remove()
+            self.paper_card.grid_configure(column=0)
+            self.stats_card.grid_configure(column=1)
+            self.dnse_compact_row.grid_columnconfigure(2, weight=0, uniform="")
 
     def _refresh_stats_time_state(self) -> None:
         self.daily_stats_time.configure(state="normal" if self.daily_stats_choice.get() == "THEO NGÀY" else "disabled")
@@ -1007,7 +1043,8 @@ class ConnectionPopup:
         ctk.CTkButton(
             exchange_row, text="LƯU SÀN", width=90, height=32,
             font=("Segoe UI", 11, "bold"), fg_color=self.BLUE,
-            hover_color="#245C92", command=self._save_exchange_override,
+            hover_color="#1E40AF", command=self._save_exchange_override,
+            text_color="#FFFFFF",
         ).grid(row=0, column=4)
 
         save_row = ctk.CTkFrame(card, fg_color="transparent")
@@ -1019,20 +1056,23 @@ class ConnectionPopup:
         ).grid(row=0, column=0, sticky="w", padx=(0, 10))
         self.btn_import_watchlist = ctk.CTkButton(
             save_row, text="NHẬP EXCEL", width=115, height=38,
-            font=("Segoe UI", 12, "bold"), fg_color="#3A3F47",
-            hover_color="#4B515B", command=self._import_watchlist,
+            font=("Segoe UI", 12, "bold"), fg_color="#DBEAFE",
+            hover_color="#BFDBFE", command=self._import_watchlist,
+            text_color="#172B4D",
         )
         self.btn_import_watchlist.grid(row=0, column=1, padx=(0, 7))
         self.btn_export_watchlist = ctk.CTkButton(
             save_row, text="XUẤT EXCEL", width=115, height=38,
             font=("Segoe UI", 12, "bold"), fg_color=self.BLUE,
-            hover_color="#245C92", command=self._export_watchlist,
+            hover_color="#1E40AF", command=self._export_watchlist,
+            text_color="#FFFFFF",
         )
         self.btn_export_watchlist.grid(row=0, column=2, padx=(0, 7))
         ctk.CTkButton(
             save_row, text="LƯU DANH SÁCH", width=150, height=38,
             font=("Segoe UI", 13, "bold"), fg_color=self.GREEN,
             hover_color="#16A34A", command=self._save_watchlist,
+            text_color="#FFFFFF",
         ).grid(row=0, column=3)
 
         self.volume_scanner_card = self._card(
@@ -1040,7 +1080,7 @@ class ConnectionPopup:
             "TIỆN ÍCH PHÂN TÍCH",
             "Bộ lọc đọc volume lịch sử từ DNSE. Kết quả chỉ thay watchlist khi operator chủ động xác nhận.",
         )
-        self.volume_scanner_card.configure(fg_color="#1C2733", border_color="#315A85")
+        self.volume_scanner_card.configure(fg_color="#DBEAFE", border_color="#315A85")
         self.volume_scanner_card.grid(row=0, column=0, sticky="ew", padx=6, pady=6)
         self.volume_scanner_card.grid_columnconfigure(0, weight=1)
         self.volume_scanner_hint = ctk.CTkLabel(
@@ -1055,7 +1095,8 @@ class ConnectionPopup:
         self.btn_volume_scanner = ctk.CTkButton(
             self.volume_scanner_card, text="LỌC VOLUME VN100", width=190, height=40,
             font=("Segoe UI", 13, "bold"), fg_color=self.BLUE,
-            hover_color="#245C92", command=self._open_volume_scanner,
+            hover_color="#1E40AF", command=self._open_volume_scanner,
+            text_color="#FFFFFF",
         )
         self.btn_volume_scanner.grid(row=1, column=2, sticky="e", padx=12, pady=(2, 11))
         _HoverHint(
@@ -1067,11 +1108,11 @@ class ConnectionPopup:
         self.priority_card = self._card(
             body,
             "MÃ PRIORITY",
-            "Mỗi mã Priority giữ 1 slot trong tổng số mã BOT, không vượt hạn mức.\n"
+            "Priority Bật có vốn giữ 1 slot; Alert/vốn riêng 0 không giữ slot mới.\n"
             "Ví dụ tối đa 5, có 2 Priority → mã thường dùng tối đa 3 slot. "
             "Slot giữ chỗ không tự tạo BUY; vẫn cần tín hiệu, tiền và room P1.",
         )
-        self.priority_card.configure(fg_color="#27231A", border_color="#7A5A18")
+        self.priority_card.configure(fg_color="#FEF3C7", border_color="#7A5A18")
         self.priority_card.grid(row=1, column=0, sticky="ew", padx=6, pady=6)
         self.priority_card.grid_columnconfigure(0, weight=1)
         self.priority_picker = SymbolPicker(
@@ -1084,7 +1125,7 @@ class ConnectionPopup:
         self.btn_save_priority = ctk.CTkButton(
             self.priority_card, text="LƯU PRIORITY", width=145, height=38,
             font=("Segoe UI", 12, "bold"), fg_color=self.WARN,
-            hover_color="#D97706", text_color="#111318", command=self._save_priority,
+            hover_color="#D97706", text_color="#F4F7FB", command=self._save_priority,
         )
         self.btn_save_priority.grid(row=4, column=1, sticky="e", padx=12, pady=(0, 10))
         self.priority_status = ctk.CTkLabel(
@@ -1102,11 +1143,12 @@ class ConnectionPopup:
         self.priority_total.insert(0, f"{self.settings.priority_total_capital / 1_000_000:g}")
         self.priority_total.pack(side="left", padx=8)
         self.priority_total.bind("<KeyRelease>", lambda _event: self._refresh_priority_summary(), add="+")
-        ctk.CTkButton(capital, text="CHIA HẠN MỨC", width=120, command=self._divide_priority_capital).pack(side="left")
+        ctk.CTkButton(capital, text="CHIA HẠN MỨC", width=120, command=self._divide_priority_capital, text_color="#FFFFFF").pack(side="left")
         self._hint_icon(capital,
             "OFF: mỗi Priority giữ ngân sách NAV × P1 / số mã BOT tối đa.\n"
             "100 triệu, P1 100%, tối đa 4 mã → mỗi mã 25 triệu, không phải một mã dùng hết tài khoản.\n"
-            "ON: dùng hạn mức riêng gồm phí; 15 triệu × 50% → mỗi BUY ≤ 7,5 triệu. MAX 1 giữ 7,5 triệu; MAX 2 mua tổng ≤ 15 triệu.\n"
+            "ON: dùng hạn mức riêng gồm phí; 15 triệu × 50% → mỗi BUY ≤ 7,5 triệu. MAX 1 mua tổng ≤ 7,5 triệu; MAX 2 mua tổng ≤ 15 triệu.\n"
+            "Mã mua trước dùng tối đa hạn mức riêng và tiền còn lại; không giữ tiền cho hạn mức chưa mua của mã khác.\n"
             "Quỹ 50 triệu trong tài khoản NAV 100 triệu → dành ngân sách 50 triệu cho Priority, không chuyển tiền DNSE.\n"
             "Tổng 50 triệu, tất cả dùng 50%, MAX 1 → cả nhóm được mua 25 triệu, để dành 25 triệu.\n"
             "P1 100% chỉ là trần cổ phiếu của tài khoản; không đổi % sử dụng từng mã.\n"
@@ -1140,7 +1182,8 @@ class ConnectionPopup:
         ctk.CTkButton(
             holiday_row, text="+ THÊM", width=90, height=34,
             font=("Segoe UI", 11, "bold"), fg_color=self.BLUE,
-            hover_color="#245C92", command=self._add_holidays,
+            hover_color="#1E40AF", command=self._add_holidays,
+            text_color="#FFFFFF",
         ).grid(row=0, column=1)
         self.holiday_chips = ctk.CTkFrame(holiday, fg_color=self.SURFACE_2, corner_radius=8)
         self.holiday_chips.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
@@ -1154,6 +1197,7 @@ class ConnectionPopup:
             holiday, text="LƯU NGÀY NGHỈ", width=145, height=32,
             font=("Segoe UI", 11, "bold"), fg_color=self.GREEN,
             hover_color="#16A34A", command=self._save_holidays,
+            text_color="#FFFFFF",
         ).grid(row=3, column=2, sticky="e", padx=12, pady=(3, 8))
         self._render_holiday_chips()
 
@@ -1171,7 +1215,8 @@ class ConnectionPopup:
         card = self._card(
             body, "THÔNG BÁO TELEGRAM",
             "Chỉ điều khiển gửi tin; không thay đổi AUTO/ALERT hay hành vi đặt lệnh.\n"
-            "GOM: chờ gom tin BUY, không trì hoãn đặt lệnh. GIÃN: cách giữa các thông báo mới cùng loại/mã.\n"
+            "GỬI BÙ TIN CŨ mặc định OFF: tắt bỏ tin, bật lại chỉ nhận sự kiện mới.\n"
+            "GOM: gom tín hiệu theo tùy chọn bên dưới; tiến độ gửi/khớp lệnh báo ngay. GIÃN: cách giữa các thông báo mới cùng loại/mã.\n"
             "BUY mặc định GỬI NGAY; chọn GOM TIN để gom theo số phút. GIÃN 0 = không giãn, vẫn chống trùng. "
             "Vị thế đóng gửi 1 tin tổng kết cho mỗi vị thế BOT đã bán hết, không phải giới hạn toàn bot một tin.\n"
             "Cần bật Telegram, bật loại tin và LƯU. GỬI THỬ kiểm tra token/chat ID; không đặt lệnh.",
@@ -1187,11 +1232,21 @@ class ConnectionPopup:
             row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=(2, 6),
         )
         telegram_header.grid_columnconfigure(1, weight=1)
+        self.tele_replay_missed = tk.BooleanVar(value=self.settings.telegram_replay_missed)
         ctk.CTkSwitch(
             telegram_header, text="BẬT TELEGRAM", variable=self.tele_enabled,
             font=("Segoe UI", 12, "bold"), text_color=self.TEXT,
             progress_color=self.GREEN,
         ).grid(row=0, column=0, sticky="w")
+        self.tele_replay_missed_switch = ctk.CTkSwitch(
+            telegram_header, text="GỬI BÙ TIN CŨ", variable=self.tele_replay_missed,
+            font=("Segoe UI", 11, "bold"), text_color=self.TEXT,
+        )
+        self.tele_replay_missed_switch.grid(row=0, column=1, sticky="w", padx=(12, 6))
+        _HoverHint(self.tele_replay_missed_switch,
+                   "OFF (mặc định): tắt Telegram bỏ mọi tin chưa gửi; bật lại chỉ nhận sự kiện mới.\n"
+                   "ON: giữ hàng đợi và cho phép gửi snapshot còn lưu khi bật lại; không dựng lại sự kiện không được lưu.\n"
+                   "Phải LƯU để áp dụng. Không thay đổi giao dịch của bot.")
         self.save_telegram_token_switch = ctk.CTkSwitch(
             telegram_header, text="LƯU BOT TOKEN",
             variable=self.save_telegram_token_env,
@@ -1203,8 +1258,9 @@ class ConnectionPopup:
         self.save_telegram_token_switch.grid(row=0, column=2, sticky="e", padx=(8, 6))
         self.btn_clear_telegram_token = ctk.CTkButton(
             telegram_header, text="XÓA", width=54, height=28,
-            font=("Segoe UI", 10, "bold"), fg_color="#3A3F47",
-            hover_color="#4B515B", command=self._clear_telegram_token,
+            font=("Segoe UI", 10, "bold"), fg_color="#DBEAFE",
+            hover_color="#BFDBFE", command=self._clear_telegram_token,
+            text_color="#172B4D",
         )
         self.btn_clear_telegram_token.grid(row=0, column=3, sticky="e")
         _HoverHint(
@@ -1248,7 +1304,7 @@ class ConnectionPopup:
         self.tele_cooldown_entries: dict[str, ctk.CTkEntry] = {}
         self.tele_event_time_controls: dict[str, Any] = {}
         rows = (
-            ("buy_queued", "BOT BUY ĐÃ XẾP LỆNH", "GỬI NGAY: mỗi yêu cầu BUY BOT báo một tin. GOM TIN: báo chung sau số phút.\nChưa xác nhận đã gửi/khớp. LƯU để áp dụng; chuyển sang GỬI NGAY gửi cả tin đang chờ.", "batch"),
+            ("buy_queued", "BOT BUY · GỬI / KHỚP / HỦY", "Báo khi broker nhận lệnh, khớp, hủy hoặc lỗi. CHỜ GỬI thông thường chỉ ở app/log.\nGOM TIN bên cạnh dùng cho tùy chọn gom BUY kỹ thuật/MẤT BUY; tiến độ lệnh báo ngay.", "batch"),
             (
                 "blocked_buy", "BUY · TÍN HIỆU EMA/RSI",
                 "Báo điều kiện EMA/RSI đang bật, không lọc theo giờ mua, WHIPSAW, khóa lỗ hoặc vốn/slot.\n"
@@ -1261,12 +1317,12 @@ class ConnectionPopup:
                 "Không hủy lệnh. Gửi riêng: mặc định giãn 60 phút/mã/sổ. Bật gom tín hiệu: mỗi mã/sổ chỉ giữ trạng thái mới nhất.",
                 "cooldown",
             ),
-            ("protect_armed", "ARM · BẮT ĐẦU BẢO VỆ", "Báo một lần khi đạt ARM. Tắt tin không thay đổi bảo vệ vị thế.", "once"),
-            ("protect", "PROTECT · SAU ARM", "AUTO báo yêu cầu bán, chưa xác nhận khớp. ALERT chỉ báo. Cooldown dùng chung với tin chờ/tạm dừng của cùng vị thế và loại cảnh báo.", "cooldown"),
-            ("dynamic_protect", "DYNAMIC · TRƯỚC ARM", "Giãn tin Dynamic theo vị thế, kể cả nhánh tạm dừng/chờ cổ về. 0 = không giãn, vẫn loại tin trùng.", "cooldown"),
+            ("protect_armed", "START / ARM · BẮT ĐẦU", "Mỗi vị thế: một tin khi DYNAMIC bắt đầu và một tin khi đạt ARM, giữ qua restart. Tin START cần bật cả DYNAMIC. Tắt tin không thay đổi bảo vệ vị thế.", "once"),
+            ("protect", "PROTECT · SAU ARM", "AUTO báo yêu cầu SELL, chưa xác nhận khớp. ALERT báo một lần mỗi bước giảm đủ theo RULE; vài tick hoặc hồi rồi chạm lại không mở lượt mới. Trong thời gian giãn tin chỉ giữ lượt ALERT mới nhất. Cooldown dùng chung tin chờ/tạm dừng.", "cooldown"),
+            ("dynamic_protect", "DYNAMIC · TRƯỚC ARM", "START chỉ bật theo dõi. Chạm mốc ATR/giữ lãi mới xét AUTO/ALERT; lượt tiếp phải giảm đủ bước LÙI ĐỈNH như ARM. ALERT giữ lượt mới nhất trong thời gian giãn tin. 0 = báo từng lượt hợp lệ, vẫn chống trùng qua restart.", "cooldown"),
             ("sl_tp", "SL / TP", "Cảnh báo SL/TP, ghi rõ chỉ báo, chờ cổ về hoặc đã tạo yêu cầu SELL.", "cooldown"),
             ("exit_wait", "CHỜ CỔ VỀ / TẠM DỪNG", "Cho phép tin chờ của PROTECT/E/SL/TP. Dùng cooldown của từng loại, không có bộ đếm riêng để vượt giãn tin.", "once"),
-            ("sell_queued", "SELL · ĐÃ TẠO YÊU CẦU", "Báo yêu cầu SELL đã tạo, chưa xác nhận gửi hay khớp; gộp lý do PROTECT/E/SL/TP trong cùng tin.", "once"),
+            ("sell_queued", "SELL · GỬI / KHỚP / HỦY", "Báo khi broker nhận SELL, khớp, hủy hoặc lỗi; có giá, KL và mã lệnh. CHỜ GỬI thông thường chỉ ở app/log.", "once"),
             ("indicator_exit", "E · EXIT ALERT", "Chỉ báo khi E ở ALERT: không đặt bán, nên cần chống lặp. E AUTO không gửi tin này; khi vị thế BOT bán hết sẽ báo CLOSED.", "cooldown"),
             ("closed", "VỊ THẾ BOT ĐÃ ĐÓNG", "Gửi 1 tin tổng kết khi vị thế BOT đã bán hết, không chờ phút. Ví dụ mua 1.000 CP: bán 500 chưa tổng kết; bán nốt 500 gửi 1 tin. Vị thế BOT tiếp theo có tin riêng. Cần bật Telegram + dòng này và LƯU.", "once"),
             ("external_sell", "SELL TRÊN DNSE APP", f"Báo khi {APP_NAME} phát hiện và đồng bộ một lệnh bán ngoài app {APP_NAME}. Phút = giãn các thông báo mới; 0 = không giãn thời gian, vẫn chống trùng theo lệnh.", "cooldown"),
@@ -1326,7 +1382,7 @@ class ConnectionPopup:
                         timing_parent, values=["GỬI NGAY", "GOM TIN"],
                         variable=self.tele_buy_mode, width=150, height=26,
                         dynamic_resizing=False, font=("Segoe UI", 10, "bold"),
-                        selected_color=self.BLUE, selected_hover_color="#245C92",
+                        selected_color=self.BLUE, selected_hover_color="#1E40AF",
                         command=self._telegram_buy_mode_changed,
                     )
                     self.tele_buy_mode_selector.grid(row=0, column=0)
@@ -1365,7 +1421,7 @@ class ConnectionPopup:
                     self._telegram_buy_mode_changed()
             else:
                 timing = ctk.CTkLabel(
-                    event_box, text="THEO LOẠI" if key == "exit_wait" else "GỬI NGAY" if key == "sell_queued" else "1 TIN/VỊ THẾ", font=("Segoe UI", 9, "bold"),
+                    event_box, text="THEO LOẠI" if key == "exit_wait" else "GỬI NGAY" if key == "sell_queued" else "1 TIN/MỐC" if key == "protect_armed" else "1 TIN/VỊ THẾ", font=("Segoe UI", 9, "bold"),
                     text_color=self.MUTED,
                 )
                 timing.grid(row=row_index, column=4, columnspan=2, padx=6)
@@ -1382,7 +1438,7 @@ class ConnectionPopup:
         self.tele_batch_technical_switch.grid(row=0, column=0, sticky="w")
         self._hint_icon(
             technical_batch,
-            "Chỉ áp dụng khi chọn GOM TIN; dùng chung số phút của BUY đã xếp lệnh.\n"
+            "Chỉ áp dụng khi chọn GOM TIN; dùng số phút ở ô BUY. Tiến độ lệnh vẫn báo ngay.\n"
             "Mỗi mã/sổ REAL hoặc PAPER chỉ một dòng trạng thái mới nhất. "
             "Các ô giãn BUY kỹ thuật/MẤT BUY áp dụng khi gửi riêng.\n"
             "PROTECT, E ALERT, CLOSED và lỗi hệ thống gửi riêng theo công tắc của chúng. "
@@ -1393,13 +1449,15 @@ class ConnectionPopup:
         tele_actions.grid(row=6, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 3))
         tele_actions.grid_columnconfigure(0, weight=1)
         self.btn_tele_test = ctk.CTkButton(
-            tele_actions, text="GỬI THỬ", width=100, height=32, fg_color="#3A3F47",
-            hover_color="#4B515B", font=("Segoe UI", 11, "bold"), command=self._test_telegram,
+            tele_actions, text="GỬI THỬ", width=100, height=32, fg_color="#DBEAFE",
+            hover_color="#BFDBFE", font=("Segoe UI", 11, "bold"), command=self._test_telegram,
+            text_color="#172B4D",
         )
         self.btn_tele_test.grid(row=0, column=1, padx=(0, 6))
         ctk.CTkButton(
             tele_actions, text="LƯU", width=90, height=32, fg_color=self.GREEN,
             hover_color="#16A34A", font=("Segoe UI", 11, "bold"), command=self._save_telegram,
+            text_color="#FFFFFF",
         ).grid(row=0, column=2)
         self.tele_status = ctk.CTkLabel(
             card, text="",
@@ -1521,8 +1579,8 @@ class ConnectionPopup:
         if not messagebox.askyesno(
             "Xóa API DNSE",
             "Xóa API Key/Secret và Trading Token trên máy này?\n"
-            "REAL ngừng kết nối/gửi lệnh mới cho đến khi nhập API và OTP lại.\n"
-            "Giữ tài khoản, settings, vị thế; không hủy lệnh đã gửi DNSE.",
+            "Dữ liệu DNSE ngừng kết nối đến khi nhập lại API.\n"
+            "Giữ tài khoản dữ liệu, settings và vị thế mô phỏng VIKING.",
             parent=self.top,
         ):
             return
@@ -1545,7 +1603,7 @@ class ConnectionPopup:
         self.save_token_env.set(False)
         self.token_status.configure(text="ĐÃ XÓA", text_color=self.WARN)
         self.connection_summary.configure(text="ĐÃ XÓA API · GIỮ WORKSPACE", text_color=self.WARN)
-        self.dnse_status.configure(text="REAL CẦN API + OTP MỚI · KHÔNG HỦY LỆNH DNSE", text_color=self.WARN)
+        self.dnse_status.configure(text="DNSE CHỜ API MỚI · VIKING CHỈ MÔ PHỎNG", text_color=self.WARN)
         # Restart the data daemon with cleared credentials, keeping this account's
         # runtime. Do not switch accounts, delete positions or cancel broker orders.
         if self.on_apply_account:
@@ -1608,6 +1666,8 @@ class ConnectionPopup:
         self.dnse_status.configure(text="ĐÃ XÓA TOKEN KHỎI .ENV VÀ RAM", text_color=self.WARN)
 
     def _send_otp(self) -> None:
+        if config.VIKING_MODE:
+            return
         if self.otp_type.get() == "SMART OTP":
             self.token_status.configure(text="SMART OTP", text_color=self.WARN)
             self.dnse_status.configure(text="Lấy Smart OTP trên ứng dụng DNSE.", text_color=self.MUTED)
@@ -1621,6 +1681,8 @@ class ConnectionPopup:
         self._run_shared_io(worker, "viking-send-otp")
 
     def _verify_otp(self) -> None:
+        if config.VIKING_MODE:
+            return
         code = self.otp.get().strip()
         if not code:
             self.token_status.configure(text="NHẬP OTP", text_color=self.RED)
@@ -1692,7 +1754,7 @@ class ConnectionPopup:
                 self.holiday_chips,
                 text=value,
                 height=30,
-                fg_color="#29313B",
+                fg_color="#E2E8F0",
                 corner_radius=6,
                 font=("Cascadia Mono", 11, "bold"),
                 text_color=self.TEXT,
@@ -1701,9 +1763,10 @@ class ConnectionPopup:
         for index, value in enumerate(self._holiday_draft):
             ctk.CTkButton(
                 self.holiday_chips, text=f"{value}  ×", height=30,
-                fg_color="#343A43", hover_color="#4B515B",
+                fg_color="#CBD5E1", hover_color="#BFDBFE",
                 font=("Cascadia Mono", 11, "bold"),
                 command=lambda date_value=value: self._remove_holiday(date_value),
+                text_color="#172B4D",
             ).grid(
                 row=(offset + index) // 6,
                 column=(offset + index) % 6,
@@ -1864,9 +1927,9 @@ class ConnectionPopup:
             ("MÃ", "Mã Priority được cấu hình ở bảng này."),
             ("HẠN MỨC", "Ngân sách dành cho mã, gồm tiền mua và phí; không phải số tiền đã mua."),
             ("DÙNG", "% hạn mức cho một lần BUY. Ví dụ hạn mức 15 triệu, dùng 50%: mỗi lần ≤ 7,5 triệu, gồm phí."),
-            ("LỆNH", "BUY BOT đã dùng/đang chờ / MAX LỆNH, theo REAL hoặc PAPER đang chọn.\n0/2: chưa mua, tối đa 2 lượt; 1/2: đã dùng hoặc đang chờ 1 lượt.\nKhớp từng phần tính 1 lượt; hủy chưa khớp không tính. Bán hết mới đếm lại. MANUAL không tính.\nVỐN RIÊNG OFF: tối đa 1 lượt. —/2: chưa đọc được bộ đếm, không có nghĩa là 0. Bản nháp phải LƯU PRIORITY mới áp dụng."),
+            ("LỆNH", "Vị thế BUY BOT còn cổ/đang chờ / MAX LỆNH, theo REAL hoặc PAPER đang chọn.\n0/2: chưa mua, tối đa 2 lượt; 1/2: đang giữ hoặc đang chờ 1 lượt.\nKhớp từng phần tính 1 lượt; hủy chưa khớp không tính. Đóng hết vị thế nào trả lượt đó. MANUAL không tính.\nVỐN RIÊNG OFF: tối đa 1 lượt. —/2: chưa đọc được bộ đếm, không có nghĩa là 0. Bản nháp phải LƯU PRIORITY mới áp dụng."),
             ("TRẠNG THÁI", "Chờ: chưa có BUY BOT. Vào lệnh: có BUY BOT đang chờ hoặc đã khớp trong vị thế hiện tại."),
-            ("BOT", "Bật: giao dịch theo bot tổng. Alert: chỉ tín hiệu và Telegram, chặn BUY/SELL tự động. Lệnh đã gửi broker vẫn được đối soát."),
+            ("BOT", "AUTO: giao dịch theo bot tổng. ALERT: vẫn theo dõi và báo Telegram, chặn BUY/SELL tự động. Lệnh đã gửi broker vẫn được đối soát."),
             ("ĐƯỢC MUA", "Tổng tối đa = hạn mức × % sử dụng × MAX LỆNH, không vượt hạn mức. 15 triệu × 50% × 2 = 15 triệu, gồm phí."),
             ("ĐỂ DÀNH", "Hạn mức − được mua. Ví dụ 15 triệu − 7,5 triệu = để dành 7,5 triệu."),
             ("CÒN HẠN MỨC", "Được mua trừ vốn cổ đang giữ và BUY đang chờ; không phải tiền khả dụng."),
@@ -1880,8 +1943,14 @@ class ConnectionPopup:
             _HoverHint(heading, hint)
         for index, values in enumerate(rows, 2):
             for column, value in enumerate(values):
-                ctk.CTkLabel(self.priority_summary, text=value, width=0, font=("Segoe UI", 12),
-                             text_color=self.TEXT).grid(row=index, column=column, sticky="ew", padx=5, pady=2)
+                label = ctk.CTkLabel(self.priority_summary, text=value, width=0, font=("Segoe UI", 12),
+                                    text_color=self.BLUE if column == 5 and value == "ALERT" else self.TEXT)
+                label.grid(row=index, column=column, sticky="ew", padx=5, pady=2)
+                if column == 5:
+                    label.bind("<Configure>", lambda _event, target=label: fit_label_text(
+                        target, base_font=("Segoe UI", 12), minimum_size=8), add="+")
+                    _HoverHint(label, "ALERT: đang theo dõi + báo Telegram, không đặt lệnh tự động."
+                               if value == "ALERT" else "AUTO: giao dịch theo bot tổng và hạn mức.")
 
     def _priority_preview_hint(self, rows: list[tuple[str, ...]], invalid: bool) -> str:
         """Explain the displayed draft without adding another money rule."""
@@ -1903,12 +1972,15 @@ class ConnectionPopup:
                 examples.append(f"{symbol}: {cap} × {pct} = được mua {buy}; để dành {saved}.")
         return "\n".join([
             "ĐÂY LÀ HẠN MỨC CẤU HÌNH, không phải tiền đã mua hay số tiền được mua ngay.",
+            getattr(self, "_priority_nav_detail", ""),
+            "Tiền khả dụng lấy availableCash; đây chưa phải sức mua PPSE gồm tiền bán được ứng.",
             *examples,
             "ĐƯỢC MUA là tổng mức trần của các mã, gồm phí; ĐỂ DÀNH là phần không dùng + phần chưa chia.",
             "CÒN HẠN MỨC trừ vốn cổ đang giữ và BUY đang chờ. Số mua thực tế còn theo tiền, P1 và lô 100 CP.",
+            "Mã mua trước dùng tối đa hạn mức riêng; mã mua sau dùng tiền còn lại. Chỉ giữ phần ĐỂ DÀNH/chưa chia và tiền của BUY đã xếp.",
             "P1 100% không tự đổi mức sử dụng 50% của mã thành 100%.",
-            "MAX LỆNH đếm BUY đã khớp/đang chờ trong vị thế BOT; khớp nhiều đợt tính 1. Bán hết mới đếm lại.",
-            "Mua thêm cần tín hiệu BUY mới; không mua thêm khi đang thoát/đã bán một phần. Cộng vào cùng vị thế và giá vốn bình quân.",
+            "MAX LỆNH đếm vị thế BUY BOT còn cổ và BUY chờ; khớp nhiều đợt tính 1. Đóng hết vị thế nào trả lượt đó.",
+            "BUY tiếp cần tín hiệu mới; không mua khi có BUY/SELL đang chờ. Mỗi lượt mới có giá vốn/SL/ARM/E riêng; không gộp vào vị thế cũ.",
             "Tối đa mã BOT đếm mã, không đếm số lần mua. MAX LỆNH riêng chỉ áp dụng khi VỐN RIÊNG ON.",
             "TÀI SẢN NGOÀI NGÂN SÁCH = NAV − ngân sách Priority, không cộng thêm vào hạn mức của các mã này.",
             "Phải LƯU PRIORITY mới áp dụng bản nháp; không chuyển hay phong tỏa tiền tại DNSE.",
@@ -1924,9 +1996,18 @@ class ConnectionPopup:
         allocations = config.normalize_priority_allocations(self._priority_allocations, symbols)
         mode_var = getattr(self.parent, "mode", None)
         mode = mode_var.get() if mode_var is not None else ("PAPER" if self.settings.paper_mode else "REAL")
-        balance, positions, _orders = getattr(self.parent, "snapshots", {}).get(mode, ({}, [], []))
-        nav, cash = (nav_from_balance(balance, positions), cash_from_balance(balance)) if balance else (None, None)
-        overview = f"PREVIEW {mode} · TỔNG TÀI SẢN {money(nav) if nav is not None else '—'} · TIỀN KHẢ DỤNG {money(cash) if cash is not None else '—'}"
+        balance, positions, _orders = displayed_account_snapshot(self.parent, mode)
+        status_fn = getattr(self.parent, "_book_preview_status", None)
+        status = status_fn() if callable(status_fn) else {}
+        bridge = getattr(self.parent, "bridge", None)
+        valuation_status = bridge.read_status() if bridge else status
+        quotes = account_valuation_quotes(valuation_status, getattr(self.parent, "_account_close_quotes", {}))
+        summary = account_money(balance, positions, quotes)
+        nav = summary["value"] if summary["kind"] != "CASH" else None
+        cash = summary["available"]
+        self._priority_nav_detail = account_money_hint(summary)
+        nav_title = "NAV ƯỚC TÍNH" if summary["kind"] == "ESTIMATED_NAV" else "TỔNG TÀI SẢN"
+        overview = f"PREVIEW {mode} · {nav_title} {money(nav) if nav is not None else '—'} · TIỀN KHẢ DỤNG {money(cash) if cash is not None else '—'}"
         invalid = False
         try:
             total = self._priority_total_vnd() if enabled else 0.0
@@ -1951,12 +2032,12 @@ class ConnectionPopup:
 
         draft = deepcopy(self.settings)
         draft.priority_symbols = list(symbols)
+        draft.priority_alert_symbols = [symbol for symbol in symbols
+            if symbol in getattr(self, "_priority_alert_symbols", self.settings.priority_alert_symbols)]
         draft.priority_capital_enabled = enabled
         draft.priority_total_capital = total
         draft.priority_allocations = allocations
         checks_fn = getattr(self.parent, "_preview_entry_checks", None)
-        status_fn = getattr(self.parent, "_book_preview_status", None)
-        status = status_fn() if callable(status_fn) else {}
         rows = []
         for symbol in symbols:
             allocation = allocations.get(symbol, {"limit_vnd": 0.0, "use_pct": 100.0})
@@ -1979,7 +2060,7 @@ class ConnectionPopup:
             rows.append((symbol, money(cap) if cap is not None else "THEO RULE", f"{pct:g}%",
                          f"{used if used is not None else '—'}/{maximum}",
                          "Vào lệnh" if used else ("Chờ" if used is not None else "—"),
-                         "Alert" if symbol in getattr(self, "_priority_alert_symbols", self.settings.priority_alert_symbols) else "Bật",
+                         "ALERT" if symbol in getattr(self, "_priority_alert_symbols", self.settings.priority_alert_symbols) else "AUTO",
                          money(buy_limit) if buy_limit is not None else "THEO P1",
                          money(cap - buy_limit) if cap is not None else "—",
                          money(remaining) if remaining is not None else "—"))
@@ -2016,16 +2097,18 @@ class ConnectionPopup:
         use.insert(0, f"{row['use_pct']:g}")
         use.grid(row=2, column=1, sticky="ew", padx=(8, 16), pady=(0, 6))
         ctk.CTkLabel(top, text="MAX LỆNH", anchor="w").grid(row=3, column=0, sticky="ew", padx=(16, 8))
-        ctk.CTkLabel(top, text="Bot", anchor="w").grid(row=3, column=1, sticky="ew", padx=(8, 16))
+        ctk.CTkLabel(top, text="Chế độ", anchor="w").grid(row=3, column=1, sticky="ew", padx=(8, 16))
         maximum = ctk.CTkEntry(top, height=32)
         maximum.insert(0, str(config.priority_max_orders(row.get("max_orders", 1))))
         maximum.grid(row=4, column=0, sticky="ew", padx=(16, 8))
-        bot_enabled = tk.BooleanVar(master=top, value=symbol not in self._priority_alert_symbols)
-        bot = ctk.CTkSwitch(top, text="Bật" if bot_enabled.get() else "Alert", variable=bot_enabled,
-                           command=lambda: bot.configure(text="Bật" if bot_enabled.get() else "Alert"))
-        bot.grid(row=4, column=1, sticky="w", padx=(8, 16))
-        _HoverHint(bot, "Bật: giao dịch theo bot tổng.\nAlert: chỉ tín hiệu + Telegram; chặn BUY/SELL tự động của mã.\nÁp dụng rồi LƯU PRIORITY để có hiệu lực.")
-        _HoverHint(maximum, "1–100 lần. Khớp nhiều đợt vẫn là 1; hủy chưa khớp không tính. Bán hết mới đếm lại.\nMua thêm phải có tín hiệu mới; không mua khi đang thoát/đã bán một phần. Các lần mua dùng chung SL/PROTECT theo giá vốn bình quân.\nVí dụ hạn mức 15 triệu, mỗi lần 50%, MAX 2: mỗi lần ≤ 7,5 triệu, tổng ≤ 15 triệu gồm phí. Chỉ áp dụng khi VỐN RIÊNG ON; MANUAL không dùng giới hạn số lần BOT.")
+        bot_mode = tk.StringVar(master=top, value="ALERT" if symbol in self._priority_alert_symbols else "AUTO")
+        bot = ctk.CTkSegmentedButton(top, values=["AUTO", "ALERT"], variable=bot_mode,
+                                     height=32, dynamic_resizing=False, width=176)
+        bot.grid(row=4, column=1, sticky="ew", padx=(8, 16))
+        for choice in bot.winfo_children():
+            if isinstance(choice, ctk.CTkButton):
+                _HoverHint(choice, "AUTO: giao dịch theo bot tổng và hạn mức.\nALERT: đang theo dõi + báo Telegram; chặn BUY/SELL tự động của mã.\nÁp dụng rồi LƯU PRIORITY để có hiệu lực.")
+        _HoverHint(maximum, "1–100 vị thế còn cổ/BUY chờ. Khớp nhiều đợt vẫn là 1; hủy chưa khớp không tính. Đóng hết vị thế nào trả lượt đó.\nBUY tiếp phải có tín hiệu mới; không mua khi có BUY/SELL đang chờ. Mỗi lượt mới có giá vốn/SL/ARM/E riêng.\nVí dụ hạn mức 15 triệu, mỗi lần 50%, MAX 2: mỗi lần ≤ 7,5 triệu, tổng ≤ 15 triệu gồm phí. Chỉ áp dụng khi VỐN RIÊNG ON; MANUAL không dùng giới hạn số lần BOT.")
         status = ctk.CTkLabel(top, text="", font=("Segoe UI", 12), wraplength=368)
         status.grid(row=5, column=0, columnspan=2, sticky="ew", padx=16, pady=(12, 8))
 
@@ -2048,7 +2131,7 @@ class ConnectionPopup:
                 if symbol not in self.priority_picker.get():
                     raise ValueError("Mã đã bị bỏ khỏi Priority.")
                 self._priority_allocations[symbol] = allocation
-                if bot_enabled.get():
+                if bot_mode.get() == "AUTO":
                     self._priority_alert_symbols.discard(symbol)
                 else:
                     self._priority_alert_symbols.add(symbol)
@@ -2059,7 +2142,7 @@ class ConnectionPopup:
                 top.destroy()
             except (ValueError, TypeError) as exc:
                 status.configure(text=str(exc), text_color=self.RED)
-        ctk.CTkButton(top, text="ÁP DỤNG", height=32, command=apply).grid(
+        ctk.CTkButton(top, text="ÁP DỤNG", height=32, command=apply, text_color="#FFFFFF").grid(
             row=6, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 12))
 
     @staticmethod
@@ -2074,11 +2157,13 @@ class ConnectionPopup:
         symbols = list(dict.fromkeys(self.watchlist_picker.get() + priority))
         try:
             from ..rules.business import StaticRuleParameters
-            if len(priority) > StaticRuleParameters.from_dict(self.settings.rule_parameters).max_positions:
-                raise ValueError("Số mã Priority vượt số mã BOT tối đa trong RULE.")
             enabled = bool(self.priority_capital_enabled.get())
             total = self._priority_total_vnd() if enabled else config.finite_nonnegative(self.priority_total.get()) * 1_000_000
             allocations = config.normalize_priority_allocations(self._priority_allocations, priority)
+            trading_count = len(config.priority_slot_symbols(
+                priority, self._priority_alert_symbols, enabled, allocations))
+            if trading_count > StaticRuleParameters.from_dict(self.settings.rule_parameters).max_positions:
+                raise ValueError("Số mã Priority có vốn và Bật vượt số mã BOT tối đa trong RULE.")
             if enabled:
                 config.validate_priority_capital(total, priority, allocations)
             self.settings.priority_capital_enabled = enabled
@@ -2091,8 +2176,11 @@ class ConnectionPopup:
         except Exception as exc:
             self.priority_status.configure(text=f"LƯU THẤT BẠI · {exc}", text_color=self.RED)
             return
+        alert_count = len(set(priority) & self._priority_alert_symbols)
+        unfunded = len(priority) - trading_count - alert_count
         self.priority_status.configure(
-            text=f"ĐÃ LƯU {len(priority)} MÃ · GIỮ {len(priority)} SLOT TRONG HẠN MỨC BOT",
+            text=(f"ĐÃ LƯU {len(priority)} MÃ · GIỮ {trading_count} SLOT · {alert_count} ALERT"
+                  + (f" · {unfunded} VỐN 0" if unfunded else "")),
             text_color=self.GREEN,
         )
 
@@ -2265,6 +2353,7 @@ class ConnectionPopup:
                 return
             cooldowns[key] = value
         self.settings.telegram_enabled = bool(self.tele_enabled.get())
+        self.settings.telegram_replay_missed = bool(self.tele_replay_missed.get())
         self.settings.telegram_chat_id = chat_id
         self.settings.telegram_buy_delivery_mode = delivery_mode
         self.settings.telegram_buy_batch_minutes = batch_minutes

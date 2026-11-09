@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 import tkinter as tk
 from tkinter import messagebox
 import uuid
 import customtkinter as ctk
 
 from ..config import save_settings
-from ..services.runtime import RuntimeConfig
 from ..trading.position_controls import position_exit_params, save_position_controls
 from .view import COL_GRAY, COL_GREEN, COL_TEXT, _compact_vnd, _display_price, _number, _price_unit
 from .windows import HINT_FONT, _HoverHint, _window
+from .window_tasks import window_task
 
 
 def _read_position_context(app, action: dict):
@@ -27,7 +28,7 @@ def _position_window(app):
     top = _window(app, "Quản lý vị thế", "640x300")
     top.minsize(620, 1)
     top.resizable(True, False)
-    top.configure(fg_color="#181B20")
+    top.configure(fg_color="#FFFFFF")
     top.transient(app)
     top.grab_set()
     top.grid_columnconfigure((0, 1), weight=1, uniform="position-panels")
@@ -48,7 +49,7 @@ def show_position_management(app, action: dict) -> None:
     loading = ctk.CTkLabel(top, text="ĐANG ĐỌC VỊ THẾ…", font=("Segoe UI", 14, "bold"))
     loading.grid(row=0, column=0, columnspan=2, pady=40)
     close = ctk.CTkButton(top, text="ĐÓNG", width=90, height=32,
-                         fg_color="#3A3F47", command=top.destroy)
+                         fg_color="#DBEAFE", command=top.destroy, text_color="#172B4D")
     close.grid(row=1, column=0, columnspan=2, sticky="e", padx=12, pady=12)
     future = executor.submit(_read_position_context, app, action)
     top._viking_load_future = future
@@ -62,7 +63,7 @@ def show_position_management(app, action: dict) -> None:
         try:
             context = future.result()
         except Exception:
-            loading.configure(text="KHÔNG ĐỌC ĐƯỢC VỊ THẾ · ĐÓNG VÀ MỞ LẠI", text_color="#EF4444")
+            loading.configure(text="KHÔNG ĐỌC ĐƯỢC VỊ THẾ · ĐÓNG VÀ MỞ LẠI", text_color="#DC2626")
             logger = getattr(app, "logger", None)
             if logger is not None:
                 logger.exception("Position display read failed")
@@ -97,18 +98,18 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
     capital = cycle.buy_notional if cycle else entry * quantity * 1000
     def hint(widget, text):
         return _HoverHint(widget, text, placement="inside", font=HINT_FONT,
-                          max_width=round(580 * top._get_window_scaling()), padding=(14, 10))
+                          max_width=580, padding=(14, 10))
     def hint_icon(parent, text):
         icon = ctk.CTkLabel(parent, text="?", width=22, height=22, corner_radius=11,
-                           fg_color="#2B6CB0", text_color="#E8EBEF", cursor="hand2",
+                           fg_color="#1D4ED8", text_color="#172B4D", cursor="hand2",
                            font=("Segoe UI", 12, "bold"))
         hint(icon, text)
         return icon
-    position_panel = ctk.CTkFrame(top, fg_color="#22262D", corner_radius=8,
-                                border_width=1, border_color="#30353D", width=1, height=1)
+    position_panel = ctk.CTkFrame(top, fg_color="#F1F5F9", corner_radius=8,
+                                border_width=1, border_color="#CBD5E1", width=1, height=1)
     position_panel.grid(row=0, column=0, sticky="nsew", padx=(12, 4), pady=(10, 4))
-    exit_panel = ctk.CTkFrame(top, fg_color="#22262D", corner_radius=8,
-                            border_width=1, border_color="#30353D", width=1, height=1)
+    exit_panel = ctk.CTkFrame(top, fg_color="#F1F5F9", corner_radius=8,
+                            border_width=1, border_color="#CBD5E1", width=1, height=1)
     exit_panel.grid(row=0, column=1, sticky="nsew", padx=(4, 12), pady=(10, 4))
     header = ctk.CTkFrame(position_panel, fg_color="transparent", height=1)
     header.pack(fill="x", padx=10, pady=(8, 4))
@@ -132,7 +133,7 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
         bot_button.configure(
             text="BOT · ON" if enabled else "BOT · OFF",
             fg_color=COL_GREEN if enabled else COL_GRAY,
-            hover_color="#16A34A" if enabled else "#4B515B",
+            hover_color="#16A34A" if enabled else "#BFDBFE",
         )
     bot_on.trace_add("write", refresh_bot)
     refresh_bot()
@@ -144,7 +145,7 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
     ctk.CTkLabel(summary, text=f"Vốn {_display_price(entry)} · Giá {_display_price(price)}",
                  height=20, font=("Segoe UI", 12), anchor="w").pack(fill="x")
     ctk.CTkLabel(summary, text=f"PnL {_compact_vnd(pnl)} ({pnl / capital * 100 if capital else 0:+.2f}%)",
-                 height=20, font=("Segoe UI", 12, "bold"), text_color="#22C55E" if pnl >= 0 else "#EF4444", anchor="w").pack(fill="x")
+                 height=20, font=("Segoe UI", 12, "bold"), text_color="#15803D" if pnl >= 0 else "#DC2626", anchor="w").pack(fill="x")
     ctk.CTkLabel(summary, text=f"Bán được {sellable:,} · Chờ về {quantity - sellable:,} CP" +
                  (f" · {row.get('settleDate', '')[:10]}" if quantity > sellable and row.get("settleDate") else ""),
                  height=20, font=("Segoe UI", 12), anchor="w").pack(fill="x")
@@ -154,7 +155,7 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
     tp_on = tk.BooleanVar(master=top, value=bool(cycle and (cycle.tp_mode != "NONE" or "TP" in modes)))
     sl_on = tk.BooleanVar(master=top, value=cycle.sl_enabled if cycle else True)
     switches, entries, previews = {}, {}, {}
-    for label, column, variable, color in (("TP", 0, tp_on, "#22C55E"), ("SL", 1, sl_on, "#EF4444")):
+    for label, column, variable, color in (("TP", 0, tp_on, "#15803D"), ("SL", 1, sl_on, "#DC2626")):
         cell = ctk.CTkFrame(targets, fg_color="transparent", width=1, height=1)
         cell.grid(row=column, column=0, sticky="ew", pady=(4, 2))
         cell.grid_columnconfigure(1, weight=1)
@@ -196,7 +197,7 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
         return {
         "ARM": f"ARM +{params.get('normal_arm_pct', 7):g}% · Lùi {params.get('normal_giveback_pct', 2.5):g}% · Bán {params.get('normal_sell_pct', 100):g}%",
         "DYN": f"ATR ×{params.get('normal_atr_activation_multiplier', .55):g}/{params.get('normal_atr_multiplier', .8):g} · Giữ {params.get('normal_retention_pct', 72):g}%",
-        "E": f"EMA {params.get('sell_ema_fast', 3)}/{params.get('sell_ema_slow', 6)} · RSI {params.get('rsi_period', 14)} · Bán 100%",
+        "E": f"EMA {params.get('sell_ema_fast', 3)}/{params.get('sell_ema_slow', 6)} · RSI {params.get('rsi_period', 14)} · Bán {params.get('indicator_exit_sell_pct', 100):g}%",
         }
     summaries = rule_summaries()
     policy_refreshers = []
@@ -239,10 +240,10 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
                             switch_key in overrides or "NORMAL" in modes or
                             "NORMAL" in default_modes and (stage != "DYN" or rule_params["normal_dynamic_enabled"]))
             detail.configure(text=f"RULE {inherited} · {summaries[stage]}",
-                             text_color="#F59E0B" if explicit else "#E8EBEF")
-            menu_for_policy.configure(fg_color="#F59E0B" if explicit else "#2B6CB0",
-                                     button_color="#D97706" if explicit else "#245C92",
-                                     text_color="#171B21" if explicit else "#E8EBEF")
+                             text_color="#B45309" if explicit else "#172B4D")
+            menu_for_policy.configure(fg_color="#B45309" if explicit else "#1D4ED8",
+                                     button_color="#D97706" if explicit else "#1E40AF",
+                                     text_color="#FFFFFF" if explicit else "#172B4D")
         variable._viking_menu = menu
         variable.trace_add("write", show_policy)
         policy_refreshers.append(show_policy)
@@ -254,12 +255,12 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
         detail_hint = lambda stage=stage: rule_summaries()[stage] + "\nNguồn: RULE → E/M.\n" + policy_hint
         hint(detail, detail_hint)
         hint_icon(group, detail_hint).grid(row=0, column=2)
-    status = ctk.CTkLabel(top, text="", width=1, height=20, font=("Segoe UI", 12), text_color="#F59E0B",
+    status = ctk.CTkLabel(top, text="", width=1, height=20, font=("Segoe UI", 12), text_color="#B45309",
                          anchor="w", justify="left", wraplength=600)
     status.grid(row=1, column=0, columnspan=2, sticky="ew", padx=12, pady=(2, 0))
     status.grid_remove()
-    history_text, history_color = "", "#F59E0B"
-    def show_status(text, color="#F59E0B"):
+    history_text, history_color = "", "#B45309"
+    def show_status(text, color="#B45309"):
         status.configure(text=text, text_color=color)
         if text:
             status.grid()
@@ -293,10 +294,10 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
                 base = rule_params["take_profit_pct" if label == "TP" else "reentry_sl_pct" if cycle and cycle.is_reentry else "initial_sl_pct"]
                 previews[label].configure(text=(f"{_display_price(level)} · {_compact_vnd((level - entry) * quantity * 1000)}" if variable.get() else f"{label} OFF") +
                                           f" · RULE {base:+g}%",
-                                          text_color="#F59E0B" if changed else "#22C55E" if label == "TP" else "#EF4444")
-                entries[label].configure(text_color="#F59E0B" if explicit else "#E8EBEF",
-                                         border_color="#F59E0B" if explicit else "#565B5E")
-                switches[label].configure(text_color="#F59E0B" if changed else "#22C55E" if label == "TP" else "#EF4444")
+                                          text_color="#B45309" if changed else "#15803D" if label == "TP" else "#DC2626")
+                entries[label].configure(text_color="#B45309" if explicit else "#172B4D",
+                                         border_color="#B45309" if explicit else "#64748B")
+                switches[label].configure(text_color="#B45309" if changed else "#15803D" if label == "TP" else "#DC2626")
             show_status(history_text, history_color)
         except (ValueError, TypeError, OverflowError):
             show_status("TP hoặc SL không hợp lệ.")
@@ -341,8 +342,11 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
             tactic = "IND_EXIT" if stage == "E" else "NORMAL"
             variable.set("Theo RULE" if tactic in modes else "OFF")
         refresh()
+    saving = False
     def save():
-        nonlocal cycle
+        nonlocal saving
+        if saving:
+            return
         try:
             sl_mode, sl_value, _ = target(entries["SL"].get(), True)
             tp_mode, tp_value, _ = target(entries["TP"].get(), False)
@@ -386,28 +390,49 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
                 return
             if not messagebox.askyesno("Bắt đầu quản lý", f"Đưa vị thế {symbol} vào quản lý?", parent=top):
                 return
-            cycle = app.trade_state.create(symbol, mode, source="EXTERNAL_DNSE", trade_id=uuid.uuid4().hex,
-                em_modes=sorted(selected), sl_enabled=sl_on.get(), auto_sell_enabled=bot_on.get(), bot_trade_enabled=bot_on.get(),
-                sl_mode=sl_mode, sl_value=sl_value, tp_mode=tp_mode, tp_value=tp_value,
-                loan_package_id=str(row.get("loanPackageId", "")), deal_id=str(row.get("id", "")))
-            app.trade_state.record_buy_fill(cycle.id, quantity, entry, 0.)
-            if symbol not in app.settings.watchlist:
-                app.settings.watchlist.append(symbol)
-                save_settings(app.settings, app.account_id)
-                current = app.bridge.read_config()
-                app.bridge.write_config(RuntimeConfig(app.settings.watchlist, current.paper_mode, current.bot_enabled))
-        try:
-            cycle, broker_pending = save_position_controls(app.trade_state, app.queue, cycle.id,
-                em_modes=sorted(selected), sl_enabled=sl_on.get(), auto_sell_enabled=bot_on.get(), bot_trade_enabled=bot_on.get(),
-                sl_mode=sl_mode, sl_value=sl_value, tp_mode=tp_mode, tp_value=tp_value, exit_rule_overrides=saved_overrides)
-        except ValueError as exc:
-            show_status(str(exc))
-            return
-        if broker_pending:
-            messagebox.showwarning("Lệnh tại DNSE", "Đã chặn lệnh tự động mới. Còn lệnh broker cần kiểm tra/hủy riêng.", parent=top)
-        app._log(f"{symbol} · Đã lưu TP/SL và chế độ ARM/DYNAMIC/E")
-        app._refresh_local()
-        top.destroy()
+        # Read every Tk variable before handing persistence to the worker.
+        changes = dict(em_modes=sorted(selected), sl_enabled=sl_on.get(),
+            auto_sell_enabled=bot_on.get(), bot_trade_enabled=bot_on.get(),
+            sl_mode=sl_mode, sl_value=sl_value, tp_mode=tp_mode, tp_value=tp_value)
+        current_cycle = cycle
+        created_cycle = None
+
+        def persist():
+            nonlocal created_cycle
+            saved = current_cycle
+            if saved is None:
+                saved = app.trade_state.create(symbol, mode, source="EXTERNAL_DNSE", trade_id=uuid.uuid4().hex,
+                    **changes, loan_package_id=str(row.get("loanPackageId", "")), deal_id=str(row.get("id", "")))
+                created_cycle = saved
+                app.trade_state.record_buy_fill(saved.id, quantity, entry, 0.)
+                if symbol not in app.settings.watchlist:
+                    app.settings.watchlist.append(symbol)
+                    save_settings(app.settings, app.account_id)
+                    current = app.bridge.read_config()
+                    app.bridge.write_config(replace(current, watchlist=app.settings.watchlist))
+            return save_position_controls(app.trade_state, app.queue, saved.id,
+                                          **changes, exit_rule_overrides=saved_overrides)
+
+        def finished(result):
+            _saved, broker_pending = result
+            if broker_pending:
+                messagebox.showwarning("Lệnh tại DNSE", "Đã chặn lệnh tự động mới. Còn lệnh broker cần kiểm tra/hủy riêng.", parent=top)
+            app._log(f"{symbol} · Đã lưu TP/SL và chế độ ARM/DYNAMIC/E")
+            app._refresh_local()
+            top.destroy()
+
+        def failed(exc):
+            nonlocal saving, cycle
+            if created_cycle is not None:
+                cycle = created_cycle
+            saving = False
+            save_button.configure(state="normal")
+            show_status(str(exc) if isinstance(exc, ValueError) else "Không lưu được; kiểm tra trạng thái rồi thử lại.")
+
+        saving = True
+        save_button.configure(state="disabled")
+        show_status("ĐANG LƯU…")
+        window_task(top, getattr(app, "_io_executor", None), persist, finished, failed, cancel_on_close=False)
     footer = ctk.CTkFrame(top, fg_color="transparent")
     footer.grid(row=2, column=0, columnspan=2, sticky="ew", padx=12, pady=(4, 10))
     footer.grid_columnconfigure(1, weight=1)
@@ -419,7 +444,7 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
             if not top.winfo_exists():
                 return
             history_text = text
-            history_color = "#22C55E" if state == "complete" else "#EF4444" if state == "error" else "#F59E0B"
+            history_color = "#15803D" if state == "complete" else "#DC2626" if state == "error" else "#B45309"
             busy = state == "loading"
             repair.configure(text="Đang tải…" if busy else "Đo lại MAE/MFE", state="disabled" if busy else "normal")
             session_entry.configure(state="disabled" if busy else "normal")
@@ -436,8 +461,8 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
                 return
             app._restart_position_metrics({**action, "trade_id": cycle.id}, sessions=count,
                                           on_progress=history_progress, parent=top)
-        repair = ctk.CTkButton(repair_row, text="Đo lại MAE/MFE", width=114, height=28, font=("Segoe UI", 11), fg_color="#3A3F47",
-                              command=reload_history)
+        repair = ctk.CTkButton(repair_row, text="Đo lại MAE/MFE", width=114, height=28, font=("Segoe UI", 11), fg_color="#DBEAFE",
+                              command=reload_history, text_color="#172B4D")
         repair.pack(side="left")
         ctk.CTkLabel(repair_row, text="Số phiên:", font=("Segoe UI", 11), height=28).pack(side="left", padx=(8, 4))
         session_entry = ctk.CTkEntry(repair_row, width=40, height=28, font=("Segoe UI", 12), justify="center")
@@ -458,10 +483,11 @@ def _populate_position_management(app, action: dict, top, cycle, tick) -> None:
                 if not request.get("accepted"):
                     requests.pop(cycle.id, None)
         top.bind("<Destroy>", detach_history, add="+")
-    reset = ctk.CTkButton(footer, text="VỀ RULE", width=90, height=28, font=("Segoe UI", 11), fg_color="#3A3F47", command=reset_to_rule)
+    reset = ctk.CTkButton(footer, text="VỀ RULE", width=90, height=28, font=("Segoe UI", 11), fg_color="#DBEAFE", command=reset_to_rule, text_color="#172B4D")
     reset.grid(row=0, column=1, sticky="w", padx=(6, 8))
-    ctk.CTkButton(footer, text="LƯU", width=90, height=28, font=("Segoe UI", 12, "bold"), fg_color="#16A34A", command=save).grid(row=0, column=2)
-    ctk.CTkButton(footer, text="ĐÓNG", width=80, height=28, font=("Segoe UI", 11), fg_color="#3A3F47", command=top.destroy).grid(row=0, column=3, padx=(8, 0))
+    save_button = ctk.CTkButton(footer, text="LƯU", width=90, height=28, font=("Segoe UI", 12, "bold"), fg_color="#16A34A", command=save, text_color="#FFFFFF")
+    save_button.grid(row=0, column=2)
+    ctk.CTkButton(footer, text="ĐÓNG", width=80, height=28, font=("Segoe UI", 11), fg_color="#DBEAFE", command=top.destroy, text_color="#172B4D").grid(row=0, column=3, padx=(8, 0))
     layout_job = None
     def fit_height():
         nonlocal layout_job

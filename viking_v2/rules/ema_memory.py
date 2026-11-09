@@ -20,7 +20,106 @@ def lookback_start(now, count, working_dates=None, holidays=None):
     return None
 
 
+def recent_session_start(now, count, exchange, *, working_dates=None, holidays=None, closed=False):
+    """Start of exactly X recent sessions, including the current one once open."""
+    from ..trading.market import exchange_sessions
+    boundary = exchange_close_minute(exchange) if closed else exchange_sessions(exchange)[0][0]
+    current = is_working_day(now.date(), working_dates, holidays) and now.hour * 60 + now.minute >= boundary
+    prior = count - int(current)
+    return (lookback_start(now, prior, working_dates, holidays) if prior else
+            now.replace(hour=0, minute=0, second=0, microsecond=0))
+
+
+def adopt_history_cross(row, candidate):
+    """Merge verified history without replaying a consumed or rounded live event."""
+    row, candidate = dict(row), dict(candidate or {})
+    if not candidate:
+        return row
+    def stamp(item, key="cross_at"):
+        try:
+            at = datetime.fromisoformat(str(item[key]))
+            return (at.replace(tzinfo=VN_TZ) if at.tzinfo is None else at.astimezone(VN_TZ)).timestamp()
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+    at = stamp(candidate)
+    if at is None:
+        return row
+    previous = row if row.get("cross_id") else row.get("lookback_cross") or {}
+    prior_at = stamp(previous)
+    if prior_at is not None and at <= (int(prior_at) // 60 + 1) * 60:
+        # Keep the original ID/consumption when one tick event is reconstructed
+        # at the close of its minute, or the scan only found an older event.
+        return row
+    used_at = stamp(row, "used_at")
+    if used_at is not None and at <= (int(used_at) // 60 + 1) * 60:
+        candidate["used"] = True
+    elif row.get("used") and used_at is None:
+        candidate["used"] = True  # Old consumption without a timestamp is ambiguous.
+    for key in _CROSS_KEYS:
+        row.pop(key, None)
+    row.pop("cross_source", None)
+    row["lookback_cross"] = candidate
+    return row
+
+
 _CROSS_KEYS = ("cross_id", "cross_at", "cross_timestamp", "previous_fast", "previous_slow", "used")
+
+
+def consume_cross(row, *, now, order_id="", side="BUY"):
+    """Commit an actual fill; keep lifetime audit/IDs, restart the VA scan count."""
+    row = {**row, "used": True, "used_at": now.isoformat(),
+           "used_order_id": str(order_id), "used_side": side, "used_phase": "FILLED"}
+    row["last_fill"] = {"at": now.isoformat(), "order_id": str(order_id), "side": side}
+    if row.get("valid"):
+        row["state"] = "SESSION_USED"
+    if row.get("mode", "VA") == "VA":
+        row["va_count_reset"] = {"at": now.isoformat(), "up": int(row.get("up_count", 0)),
+                                 "down": int(row.get("down_count", 0)), "cross_id": row.get("cross_id", "")}
+    return row
+
+
+def reprofile_memory(row, pair, now):
+    """Change the calculation, retaining the admitted epoch and actual-fill cutoff."""
+    row = dict(row or {})
+    if row.get("tracking_version") == 2 and row.get("profile") in {None, "", pair}:
+        return row
+    if row.get("tracking_version") != 2 or row.get("profile") == "RESET:MODE":
+        return {"tracking_version": 2, "profile": pair, "watch_id": f"{pair}:{now.timestamp()}",
+                "started_at": now.isoformat(), "started_at_epoch": now.timestamp(),
+                "up_count": 0, "down_count": 0, "initialized": False,
+                **({"profile_reset_reason": "OBSERVATION_MODE"} if row.get("profile") == "RESET:MODE" else {})}
+    started = row.get("started_at") or now.isoformat()
+    last_fill = row.get("last_fill") or {}
+    if not last_fill:
+        at = row.get("used_at") or (row.get("va_count_reset") or {}).get("at")
+        if at:
+            last_fill = {"at": at, "order_id": row.get("used_order_id", ""), "side": row.get("used_side", "BUY")}
+    rebuild_from = max(started, str(last_fill.get("at") or started))
+    return {"tracking_version": 2, "profile": pair,
+            "watch_id": row.get("watch_id") or f"{pair}:{now.timestamp()}",
+            "watch_active": row.get("watch_active", True),
+            "started_at": started, "started_at_epoch": row.get("started_at_epoch", now.timestamp()),
+            "up_count": 0, "down_count": 0, "initialized": False,
+            "last_fill": dict(last_fill), "profile_rebuild_pending": True, "counts_unknown": True,
+            "profile_rebuild_from": rebuild_from, "previous_profile": row.get("profile", ""),
+            "exchange": row.get("exchange", "")}
+
+
+def va_scan_counts(row):
+    """Crossings since admission or the latest actual fill, never a session window."""
+    reset = row.get("va_count_reset") or {}
+    if reset:
+        return {"up": max(0, int(row.get("up_count", 0)) - int(reset["up"])),
+                "down": max(0, int(row.get("down_count", 0)) - int(reset["down"])),
+                "from": reset["at"]}
+    if row.get("used") or row.get("counts_unknown"):
+        # Old runtimes did not save counters at approval. A lifetime total is
+        # not evidence of the number of crossings since that BUY.
+        return {"up": None, "down": None, "from": ""}
+    historical = bool(row.get("va_lookback_enabled"))
+    up, down = crossing_totals(row)
+    return {"up": up, "down": down,
+            "from": (row.get("lookback_started_at") if historical else None) or row.get("started_at", "")}
 
 
 def _local_day(value):
@@ -75,6 +174,21 @@ def memory_window_counts(row, *, now, prior_sessions=0, working_dates=None, holi
     if start is None:
         return {**result, "up": None, "down": None}
     start_day = result["start"]
+    if (row.get("lookback_full_window") and row.get("lookback_ready")
+            and (row.get("mode") == "SESSIONS" or row.get("va_lookback_enabled"))):
+        scanned = row.get("lookback_count_days") or {}
+        snapshots = row.get("lookback_live_days") or {}
+        live = dict(row.get("count_days") or {})
+        day = _local_day(row.get("daily_count_day"))
+        if day:
+            live[day] = {"up": row.get("daily_up_count", 0), "down": row.get("daily_down_count", 0)}
+        totals = {key: sum(int(value.get(key, 0)) for day, value in scanned.items()
+                           if start_day <= day <= today) for key in ("up", "down")}
+        for day, value in live.items():
+            if start_day <= day <= today:
+                for key in totals:
+                    totals[key] += max(0, int(value.get(key, 0)) - int(snapshots.get(day, {}).get(key, 0)))
+        return {**result, **totals, "partial": False}
 
     def count(ledger, up, down, first, last):
         ledger = dict(ledger or {})
@@ -123,7 +237,7 @@ def memory_window_counts(row, *, now, prior_sessions=0, working_dates=None, holi
     return {**result, "up": up, "down": down, "partial": False}
 
 
-def seed_lookback(row, observations, *, start, now, **args):
+def seed_lookback(row, observations, *, start, now, full_window=False, **args):
     """Keep pre-admission evidence separate so VA and consumed live IDs survive toggles."""
     row = dict(row or {})
     history = {"tracking_version": 2, "watch_id": row.get("watch_id", str(now.timestamp())),
@@ -135,11 +249,44 @@ def seed_lookback(row, observations, *, start, now, **args):
     cross = {key: history[key] for key in _CROSS_KEYS if key in history}
     if cross:
         cross["cross_id"] = f"EMA:HISTORY:{history['watch_id']}:{args['pair']}:{cross['cross_timestamp']}"
-    return {**row, "lookback_ready": True, "lookback_started_at": start.isoformat(),
+    result = {**row, "lookback_ready": True, "lookback_started_at": start.isoformat(),
             "lookback_up_count": history.get("up_count", 0),
             "lookback_down_count": history.get("down_count", 0),
             "lookback_last_down_at": history.get("last_down_at", ""),
             "lookback_count_days": history.get("count_days", {}), "lookback_cross": cross}
+    # Merge against the original event before replacing the historical slot.
+    merged = adopt_history_cross(row, cross)
+    for key in _CROSS_KEYS:
+        if key in merged:
+            result[key] = merged[key]
+        else:
+            result.pop(key, None)
+    if "cross_source" in merged:
+        result["cross_source"] = merged["cross_source"]
+    else:
+        result.pop("cross_source", None)
+    result["lookback_cross"] = merged.get("lookback_cross", cross)
+    if full_window:
+        live_days = dict(row.get("count_days") or {})
+        day = _local_day(row.get("daily_count_day"))
+        if day:
+            live_days[day] = {"up": row.get("daily_up_count", 0), "down": row.get("daily_down_count", 0)}
+        result.update(lookback_full_window=True,
+                      lookback_live_days=live_days,
+                      lookback_live_counts={"up": int(row.get("up_count", 0)),
+                                            "down": int(row.get("down_count", 0))})
+    return result
+
+
+def crossing_totals(row):
+    """A recovered full window plus later live events, without counting both twice."""
+    historical = row.get("mode") == "SESSIONS" or row.get("va_lookback_enabled")
+    snapshot = row.get("lookback_live_counts") or {}
+    return tuple(int(row.get("lookback_" + name + "_count", 0)) +
+                 max(0, int(row.get(name + "_count", 0)) - int(snapshot.get(name, 0)))
+                 if historical and row.get("lookback_full_window") else
+                 int(row.get(name + "_count", 0)) + (int(row.get("lookback_" + name + "_count", 0)) if historical else 0)
+                 for name in ("up", "down"))
 
 
 def memory_deadline(cross_at, count, exchange, working_dates=None, holidays=None):
@@ -175,6 +322,7 @@ def refresh_memory(row, *, now, mode, sessions, exchange, working_dates=None, ho
     expired = bool(expires and now.timestamp() >= expires)
     calendar_ready = mode == "VA" or not row.get("cross_id") or bool(expires)
     ready = bool(row.get("initialized") and row.get("current_ready") and calendar_ready
+                 and not row.get("profile_rebuild_pending")
                  and row.get("watch_active", True)
                   and (not historical or row.get("lookback_ready") is not False
                       or row.get("cross_source") == "LIVE"))
@@ -206,9 +354,7 @@ def advance_memory(row, current, *, now, pair, mode, sessions, exchange,
     if not ready:
         return {**row, "current_ready": False, "ready": False, "valid": False, "state": "UNKNOWN"}
     if row.get("profile") not in {None, "", pair} or not row.get("tracking_version") == 2:
-        row = {"tracking_version": 2, "profile": pair, "watch_id": f"{pair}:{now.timestamp()}",
-               "started_at": now.isoformat(), "started_at_epoch": now.timestamp(),
-               "up_count": 0, "down_count": 0, "initialized": False}
+        row = reprofile_memory(row, pair, now)
     if row.get("initialized") and now.timestamp() <= float(row.get("observed_at_epoch", 0)):
         return refresh_memory(row, now=now, mode=mode, sessions=sessions, exchange=exchange,
                               working_dates=working_dates, holidays=holidays,
@@ -224,6 +370,8 @@ def advance_memory(row, current, *, now, pair, mode, sessions, exchange,
                daily_count_from=daily["from"] or now.isoformat(),
                daily_count_partial=daily["partial"] or daily["up"] is None)
     row["profile"] = pair
+    events = [event for event in row.get("recent_cross_events", [])
+              if 0 <= now.timestamp() - float(event.get("timestamp", 0)) <= 180]
     previous_fast, previous_slow = row.get("current_fast"), row.get("current_slow")
     if row.get("initialized") and now.timestamp() > float(row.get("observed_at_epoch", 0)):
         # Count strict sign changes. Touching equality is neutral: it cannot
@@ -237,17 +385,24 @@ def advance_memory(row, current, *, now, pair, mode, sessions, exchange,
                        cross_id=f"EMA:{row['watch_id']}:{row['up_count']}:{now.timestamp()}",
                        previous_fast=previous_fast, previous_slow=previous_slow)
             row["cross_source"] = "LIVE"
+            row.pop("cross_replayed", None)
+            events.append({"timestamp": now.timestamp(), "direction": "UP"})
+            row.pop("used_at", None)
+            row.pop("used_order_id", None)
+            row.pop("used_phase", None)
+            row.pop("used_side", None)
         elif relation == -1 and previous_relation == 1:
             row["down_count"] = int(row.get("down_count", 0)) + 1
             row["daily_down_count"] += 1
             row["last_down_at"] = now.isoformat()
+            events.append({"timestamp": now.timestamp(), "direction": "DOWN"})
         if relation:
             row["last_relation"] = relation
     else:
         row["last_relation"] = 1 if fast > slow else -1 if fast < slow else 0
         row["baseline"] = {"at": now.isoformat(), "buy_ema_fast": fast, "buy_ema_slow": slow}
     row.update(initialized=True, current_ready=True, current_fast=float(fast), current_slow=float(slow),
-               observed_at_epoch=now.timestamp(), observed_at=now.isoformat())
+               observed_at_epoch=now.timestamp(), observed_at=now.isoformat(), recent_cross_events=events)
     count_days[daily["day"]] = {"up": row["daily_up_count"], "down": row["daily_down_count"],
                                 "partial": row["daily_count_partial"]}
     # Only the display ledger is bounded; retained VA evidence and used IDs are unchanged.
@@ -261,12 +416,16 @@ def advance_memory(row, current, *, now, pair, mode, sessions, exchange,
 
 def memory_caption(row):
     mode = (f"∞+{row.get('sessions', 3)}P" if row.get("va_lookback_enabled") else "∞") if row.get("mode", "VA") == "VA" else f"⏳{row.get('remaining_sessions', 0)}/{row.get('sessions', 3)}P"
-    symbol = {"SESSION_ACTIVE": "ĐÃ CẮT LÊN", "SESSION_USED": "ĐÃ DÙNG", "EXPIRED": "HẾT HẠN",
+    symbol = {"SESSION_ACTIVE": "ĐÃ CẮT LÊN", "SESSION_USED": "ĐÃ KHỚP" if row.get("used_phase") == "FILLED" else "CHỜ ĐỐI SOÁT", "EXPIRED": "HẾT HẠN",
               "WAIT_UP": "CHỜ CẮT LÊN", "WAIT_DOWN": "CHỜ XUỐNG RỒI LÊN",
               "UNKNOWN": "CHỜ DỮ LIỆU"}.get(row.get("state"), "CHỜ")
     historical = row.get("mode") == "SESSIONS" or row.get("va_lookback_enabled")
-    up = int(row.get('up_count', 0)) + (int(row.get('lookback_up_count', 0)) if historical else 0)
-    down = int(row.get('down_count', 0)) + (int(row.get('lookback_down_count', 0)) if historical else 0)
+    if row.get("mode", "VA") == "VA":
+        counts = va_scan_counts(row)
+        up, down = counts["up"], counts["down"]
+        up, down = ("—", "—") if up is None else (up, down)
+    else:
+        up, down = crossing_totals(row)
     return f"{mode} · ↑{up} ↓{down} · {symbol}"
 
 
@@ -277,6 +436,8 @@ def memory_count_scope(row, *, holidays=None, working_dates=None):
     historical = row.get("mode") == "SESSIONS" or bool(row.get("va_lookback_enabled"))
     start = (row.get("lookback_started_at") if historical and row.get("lookback_ready") is True else None)
     start = start or row.get("started_at") or (row.get("baseline") or {}).get("at")
+    if row.get("mode", "VA") == "VA":
+        start = va_scan_counts(row)["from"]
     end = row.get("observed_at")
     if not start or not end:
         return None
@@ -296,20 +457,28 @@ def memory_count_scope(row, *, holidays=None, working_dates=None):
 
 
 def memory_hint(row, *, holidays=None, working_dates=None):
-    history = ("⏳: quét X phiên trước khi bắt đầu theo dõi mã; giữ X phiên từ lần cắt (tính cả phiên cắt).\n"
+    history = ("⏳: dùng cắt lên trong X phiên gần nhất, gồm phiên hiện tại khi đã mở; giữ X phiên từ lần cắt (tính cả phiên cắt).\n"
                if row.get("mode") == "SESSIONS" else
-               "∞ VA + quét: lấy lần cắt trong X phiên trước khi bắt đầu theo dõi mã, rồi nhớ tới khi dùng.\n"
+               "∞ VA + quét: lấy lần cắt trong X phiên gần nhất, rồi nhớ tới khi dùng.\n"
                if row.get("va_lookback_enabled") else "∞: chỉ ghi nhận từ khi thêm mã, nhớ tới khi dùng.\n")
     scan_start = row.get("lookback_started_at") if row.get("mode") == "SESSIONS" or row.get("va_lookback_enabled") else None
     scope = memory_count_scope(row, holidays=holidays, working_dates=working_dates)
     fields = memory_fields(row)
-    up = int(fields["ema_memory_up_count"])
-    down = int(fields["ema_memory_down_count"])
-    period = (f"{up + down} lần cắt = {up} lên + {down} xuống. "
+    up, down = fields["ema_memory_up_count"], fields["ema_memory_down_count"]
+    period = ("Chưa lưu mốc reset của BUY cũ; không dùng tổng cắt cũ làm số cắt còn hiệu lực.\n"
+              if up == "" or down == "" else
+              f"{up + down} lần cắt = {up} lên + {down} xuống. "
               f"Phạm vi đếm: {scope['start']} → {scope['end']} · {scope['sessions']} phiên giao dịch theo lịch. "
               "Bộ đếm là tích lũy trong phạm vi này, không phải số lần cắt của từng phiên.\n"
               if scope else f"{up + down} lần cắt = {up} lên + {down} xuống. Phạm vi đếm: chưa có đủ mốc thời gian đã lưu.\n")
-    return (history + period + "↑↓: số lần EMA 1D tạm tính đổi phía theo mẫu giá app nhận trong phiên; có thể cắt nhiều lần cùng ngày. Quét trước tái dựng từ giá đóng mỗi phút, không phát lại từng tick; ⏳: phiên còn/tổng.\n"
+    if row.get("mode", "VA") == "VA":
+        period += "VA đếm từ lúc theo dõi mã; BUY có khớp hoặc SELL hết cổ mới reset về 0. SELL một phần còn cổ, xếp lệnh, LO chưa khớp, hủy khớp 0, qua ngày và chờ RSI/giờ/vốn không reset.\n"
+    if row.get("used_order_id"):
+        label = "Đã khớp" if row.get("used_phase") == "FILLED" else "Chờ đối soát lệnh cũ"
+        period += f"{label} {row.get('used_side', 'BUY')} #{row['used_order_id'][:8]} · {row.get('used_at', '—')}.\n"
+    rebuilding = (f"Đang tính lại EMA {row.get('profile', '')} từ mốc đã theo dõi {row.get('profile_rebuild_from', '—')}; chờ đủ dữ liệu.\n"
+                  if row.get("profile_rebuild_pending") else "")
+    return (rebuilding + history + period + "↑↓: số lần EMA 1D tạm tính đổi phía theo mẫu giá app nhận trong phiên; có thể cắt nhiều lần cùng ngày. Quét trước tái dựng từ giá đóng mỗi phút, không phát lại từng tick; ⏳: phiên còn/tổng.\n"
             "EMA nhanh < EMA chậm: chỉ chờ cắt LÊN, không cần xuống thêm lần nữa. "
             "EMA bằng nhau là trung tính, chưa ghi nhận cắt lên. "
             "Nếu bắt đầu theo dõi khi EMA nhanh đã ở trên mà chưa có lần cắt hợp lệ: chờ xuống rồi lên.\n"
@@ -322,22 +491,29 @@ def memory_hint(row, *, holidays=None, working_dates=None):
 def memory_fields(row):
     """Flat metadata survives both CSV events and periodic TRACE exports."""
     values = {key: row.get(key, "") for key in
-              ("tracking_version", "mode", "sessions", "remaining_sessions", "up_count", "down_count", "started_at")}
+              ("tracking_version", "mode", "sessions", "remaining_sessions", "up_count", "down_count", "started_at",
+               "used_phase", "used_side", "used_order_id", "used_at")}
     if row.get("mode") == "SESSIONS" or row.get("va_lookback_enabled"):
-        for key in ("up_count", "down_count"):
-            values[key] = int(row.get(key, 0)) + int(row.get("lookback_" + key, 0))
+        values["up_count"], values["down_count"] = crossing_totals(row)
         values["started_at"] = row.get("lookback_started_at") or values["started_at"]
+    if row.get("mode", "VA") == "VA":
+        counts = va_scan_counts(row)
+        values.update(up_count=counts["up"] if counts["up"] is not None else "",
+                      down_count=counts["down"] if counts["down"] is not None else "", started_at=counts["from"])
     return {"ema_memory_" + key: value for key, value in values.items()}
 
 
 def memory_from_fields(raw):
     row = {key: raw.get("ema_memory_" + key) for key in
-           ("tracking_version", "mode", "sessions", "remaining_sessions", "up_count", "down_count", "started_at")}
+           ("tracking_version", "mode", "sessions", "remaining_sessions", "up_count", "down_count", "started_at",
+            "used_phase", "used_side", "used_order_id", "used_at")}
     for key in ("tracking_version", "sessions", "remaining_sessions", "up_count", "down_count"):
         try:
             row[key] = int(row[key] or 0)
         except (ValueError, TypeError):
             row[key] = 0
     row.update(state=raw.get("ema_cross_state", "UNKNOWN"), cross_at=raw.get("ema_cross_at", ""),
-               required=str(raw.get("ema_cross_required", "")).lower() == "true")
+               required=str(raw.get("ema_cross_required", "")).lower() == "true",
+               counts_unknown=raw.get("ema_memory_up_count") in {None, ""}
+                              or raw.get("ema_memory_down_count") in {None, ""})
     return row

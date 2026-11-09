@@ -268,7 +268,19 @@ class SignalTraceStore:
         self._last_capture = signature
         return inserted
 
-    def read(self, *, day: str = "", symbol: str = "", mode: str = "", limit: int = 2000) -> list[dict]:
+    def signature(self) -> tuple:
+        """Observe committed data changes, including a live uncheckpointed WAL."""
+        result = []
+        for path in (self.path, Path(str(self.path) + "-wal")):
+            try:
+                stat = path.stat()
+                result.append((stat.st_mtime_ns, stat.st_size))
+            except FileNotFoundError:
+                result.append(None)
+        return tuple(result)
+
+    def read(self, *, day: str = "", symbol: str = "", mode: str = "", limit: int = 2000,
+             days: Iterable[str] | None = None) -> list[dict]:
         if not self.path.exists():
             return []
         filters, args = [], []
@@ -276,6 +288,12 @@ class SignalTraceStore:
             if value:
                 filters.append(f"{key} = ?")
                 args.append(value)
+        if days is not None:
+            selected = sorted(set(days))
+            if not selected:
+                return []
+            filters.append("day IN (" + ",".join("?" for _ in selected) + ")")
+            args.extend(selected)
         where = " WHERE " + " AND ".join(filters) if filters else ""
         with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
             return [json.loads(row[0]) for row in db.execute(

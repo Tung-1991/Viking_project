@@ -1,4 +1,17 @@
-# Money Hunter — đọc nhanh để vận hành
+# VIKING — lưu ý vận hành
+
+Chạy VIKING ở PAPER (mô phỏng); DNSE chỉ cấp dữ liệu, không gửi lệnh thật hoặc OTP.
+RULE nội bộ không mở trên UI. Telegram và số liệu danh mục đều là mô phỏng/tham chiếu,
+không xác nhận đã giao dịch tại NSI. Không dùng các hướng dẫn REAL kế thừa bên dưới
+để vận hành VIKING; chúng chỉ còn phục vụ bảo trì lõi.
+
+---
+
+# VIKING — đọc nhanh để vận hành
+
+Mẫu báo cáo khi nhờ chạy backtest: [BACKTEST_SAMPLE.md](BACKTEST_SAMPLE.md).
+Mỗi mã một file/một sheet, bảng lệnh CTS và các mốc có ngày giờ, EMA, RSI,
+WHIPSAW cùng quyết định thực tế. Chỉ nhận Excel cuối; không cần các file trung gian.
 
 ## Cài / cập nhật / mở
 
@@ -8,6 +21,13 @@
 - **2** kiểm tra GitHub; có bản mới thì backup và ghi đè source. Đóng app trước.
   Bản ZIP thiếu `.git` được tự nối repo; mất mạng lúc nối thì chọn 2 lại để tiếp tục.
   `.env`, runtime và venv giữ tại máy; backup ở `.artifacts/update-backups/`, không lên Git.
+  Giữ tối đa 3 bản cập nhật hoàn chỉnh gần nhất; chỉ dọn bản cũ sau khi sao lưu mới thành công.
+  Launcher cũng dọn các bản dư khi mở app; lỗi dọn backup không chặn khởi động.
+  VPS còn trỏ repo Viking: đóng app, chép đè bộ cập nhật gồm `START_SYSTEM.bat`,
+  `support/launcher.ps1`, `support/repository.json` vào đúng thư mục app rồi chọn **2**.
+  Launcher chỉ tự chuyển các repo cũ có trong `previous_urls`; repo khác vẫn dừng để kiểm tra.
+  Git yêu cầu đăng nhập trên VPS nếu chưa có quyền đọc repo private. Tải/xác thực thất bại
+  thì chưa đổi origin hoặc source; đăng nhập/khắc phục kết nối rồi chọn **2** lại.
 - **1** khởi động, giữ console xem log. Đóng app hoặc Ctrl+C để dừng.
   Giữ PC/VM bật, không sleep/logoff. Ngắt RDP không phải đăng xuất.
 - **5 Chẩn đoán → 2** mở thư mục log bằng Explorer; nhiều tài khoản thì chọn đúng ID.
@@ -16,7 +36,18 @@
   ghi giờ, API gây lỗi và đường dẫn; đối chiếu `daemon.log` / `ui.log` theo giờ đó.
 - **5 → 1** kiểm tra môi trường; **5 → 3** kiểm tra cấu trúc dữ liệu local, chỉ đọc.
 
-## Trước khi bật BUY BOT
+## Trước khi bật BOT
+
+**BOT OFF** dừng cả mua và bán tự động (SL/TP/E/ARM/DYNAMIC) ở REAL/PAPER;
+hủy yêu cầu tự động chưa gửi. Lệnh tay, dữ liệu và đối soát vẫn hoạt động.
+Lệnh đã gửi DNSE cần kiểm tra/hủy riêng. **BOT CHỜ** sau bán tay chỉ khóa mua;
+**BOT ON** vẫn phải đủ RULE và quyền riêng của vị thế mới được tự giao dịch.
+
+Xem khóa lỗ ngay **P3 · VỐN & KHÓA**: `LỖ 2/3 · 24h` là chuỗi/ngưỡng và thời gian
+nghỉ đã đặt; khi khóa hiện gọn `LỖ 3/3 · 5h20` hoặc `LỖ 3/3 · KHÓA`.
+Rê chuột để xem mã, REAL/PAPER, kiểu khóa và mốc giờ. Nút **Mở** ngay cạnh chỉ mở mã/sổ
+đang hiển thị, sau xác nhận; không cần reset thống kê toàn sổ, không đổi tiền/cổ/lịch sử.
+Mở khóa không gửi lại lệnh cũ, BOT vẫn phải ON và đủ điều kiện mua.
 
 1. KẾT NỐI → DNSE: nhập API, **TEST → kiểm tra đúng tài khoản → LƯU API**.
 2. EMAIL OTP/SMART OTP đúng phương thức DNSE đang dùng → nhập mã → XÁC THỰC.
@@ -32,13 +63,28 @@
    danh mục thực tế. VỐN AUTO là ngân sách gợi ý cho mã đang chọn, không ép lệnh MANUAL.
    Hover P1 xem số tiền; hover P2/ATR xem nguồn nến. Chưa có quyết định thì chỉ số
    vẫn có preview từ nến đã tải, không tạo lệnh. ATR chỉ dùng nến ngày đã đóng.
-   ⇄ ở P2 chỉ đổi góc xem VA/X phiên. Góc xem X phiên tự tải lịch sử nếu thiếu;
+   ↻ ở P2 tải lại lịch sử; mode VA/X phiên chỉ đổi trong RULE. Lịch sử tự tải nếu thiếu;
    `ĐANG TẢI`/`—` là chưa có kết quả, không phải 0 lần cắt. RULE vẫn giữ mode giao dịch đã chọn.
    XÁC NHẬN GIẢM 1/3 PHIÊN: đang kiểm tra đổi trạng thái; vẫn dùng P1 đã xác nhận,
    không phải chờ giá giảm để mua/bán. Hover dòng/ⓘ xem trạng thái và tỷ trọng trước/sau.
 5. Lệnh REAL đầu tiên đối chiếu ID, khớp/còn lại, giá vốn và phí trước khi tăng quy mô.
 
 ## Quản lý vị thế và lịch sử MAE/MFE
+
+Dòng **THAM KHẢO** của BUY khớp 0 có giá **LO GĐ**, PnL, MAE/MFE, phí và mốc SL/TP/Protect
+giả định. Mốc giá lấy LO gốc hoặc giá tín hiệu; thiếu giá cũ dùng mẫu giá khớp G1 đầu tiên
+và ghi rõ trong hover. Chuột phải → **Giá LO giả định…** để chọn mốc khác; đổi giá sẽ đo lại.
+MAE/MFE chỉ gồm các mẫu đã quan sát sau lệnh gốc/lần đổi mốc, lưu khi restart; không tự
+khôi phục đỉnh/đáy lúc app chưa theo dõi. PnL dự kiến trừ phí/thuế; MAE/MFE trước phí.
+Mốc chạm SL/TP/Protect chỉ để đánh giá. Muốn gửi BUY thật vẫn phải chọn **Bật mua…** và
+xác nhận LO/KL ở popup riêng; dữ liệu giả định không trở thành dữ liệu của vị thế thật.
+Chọn dòng tham khảo → **HỦY LỆNH CHỜ** hoặc chuột phải → **Hủy lệnh chờ** để bỏ dòng,
+không cần OTP. Dòng không hiện lại sau restart; lịch sử lệnh vẫn giữ nguyên.
+BUY khớp 0 đã hủy/hết hạn/từ chối/thất bại cũng dùng nút này để bỏ khỏi bảng,
+kể cả yêu cầu chưa gửi sàn bị BOT OFF. Nếu chưa bỏ, kết quả local chỉ hiện trong
+ngày kết thúc; bản ghi queue được dọn sau 24 giờ, lịch sử giao dịch vẫn giữ.
+BUY BOT đã thử đặt nhưng khớp 0 không tự đặt lại/báo lại cùng tín hiệu sau hủy/từ chối/
+hết hiệu lực. Muốn thử tiếp cần tín hiệu mới hoặc xác nhận **Bật mua…** riêng.
 
 Chuột phải vị thế → **Mở bảng**: dropdown ARM/DYNAMIC/E hiển thị chế độ thực tế
 `AUTO/ALERT/OFF · RULE` khi kế thừa cấu hình chính. **VỀ RULE** chỉ bỏ cấu hình riêng,
@@ -57,51 +103,95 @@ nến, app có thể dựng các phiên trước sau xác nhận rồi tự bổ
 Lịch DNSE từ hiện tại không đủ để đếm phiên cũ thì dùng ngày có nến VNINDEX làm lịch;
 đỉnh/đáy vẫn lấy nến của chính mã đang đo, không dùng giá VNINDEX.
 
-## Bộ thử MSN / CTS / HDB / IDC
+## Bộ thử MSN / VIX / VPB / IDC; HCM, CTS và QCG Alert
 
-Thiết lập khi đây đúng là vốn dành cho bộ thử: watchlist/Priority gồm 4 mã;
+Từ 20/10/2026 thay HDB đã thoát hết bằng VPB, giữ nguyên cap 15 triệu, dùng 100%,
+MAX LỆNH 1. Chỉ đổi danh sách/hạn mức; giữ lịch sử HDB và xét tín hiệu VPB riêng.
+
+Từ 04/11/2026, HCM thay CTS nhận đủ hạn mức 12 triệu; CTS chuyển Alert, vốn 0.
+Từ 05/11/2026, VIX thay HCM nhận đủ 12 triệu, AUTO, MAX LỆNH 1; HCM về Alert, vốn 0.
+Preset nạp rõ EMA BUY 2/6 và bật khung mua từ 13:15 cho tất cả mã (từ 05/11/2026).
+Thiết lập khi đây đúng là vốn dành cho bộ thử: watchlist/Priority gồm 4 mã AUTO và 3 mã Alert;
 **Nạp nhanh:** đóng app → BAT **3** → kiểm tra tài khoản trên máy đó → **y** → **1**.
 VPS chọn **2 → 3 → y → 1** để cập nhật rồi nạp bộ setting này.
 Preset đi cùng Git; không tự đồng bộ mọi chỉnh sửa UI trên máy khác. Giữ API/token/
-Telegram tổng/token/chat, chu kỳ EMA/RSI, giờ mua, các mốc SL/TP/PROTECT của máy đó.
-Preset bật yêu cầu cắt lên, chọn ∞ VA; đặt ARM và DYNAMIC **33% GỐC, REPEAT ON** riêng;
+chat Telegram, EMA SELL/RSI, SL đầu và các mốc chưa được preset quy định của máy đó.
+Từ 05/11/2026 preset bật TP +9%, bán 35% GỐC và chờ bán theo RECHECK. TP có ô
+**Bán TP (% GỐC)** riêng trong RULE → PHASE 3; tỷ lệ ARM/DYNAMIC/E giữ riêng.
+TP chỉ có một lượt đã khớp mỗi trade; không bán thêm liên tục khi giá vẫn trên +9%.
+Preset gắn TP cho trade BOT mới; vị thế đang giữ muốn dùng TP thì bật riêng tại vị thế.
+Từ 21/10/2026 preset nạp rõ **SL vào lại −2,8%**, **Lùi đỉnh 2,8%** (gồm bước LẶP ARM/DYNAMIC).
+Hai trường trước đây không có trong preset nên nạp vẫn giữ giá trị cũ trên máy.
+Preset bật yêu cầu cắt lên, chọn ∞ VA; từ 03/11/2026 đặt ARM và DYNAMIC **35% GỐC, REPEAT ON** riêng;
+VA QUÉT TRƯỚC ON, lùi một phiên giao dịch: X=2 tính cả phiên hôm nay khi đã mở.
+P2 ghi **LÙI 1 PHIÊN**; thêm mã ngày 20/10 được xét cả giao cắt 19/10.
 **ARM AUTO, DYNAMIC ALERT, E AUTO**; bật E mặc định cho BOT.
 Không tự bật PROTECT trên giao dịch đang giữ.
 Preset bật các loại tin Telegram gốc của bộ thử, BUY gửi ngay, BUY kỹ thuật/MẤT BUY giãn 60 phút, hệ thống 30 phút.
 Các công tắc nhóm và lựa chọn riêng của nhánh tin mới giữ theo máy.
-Không tự bật công tắc Telegram tổng nếu máy đang OFF; các khoảng giãn khác giữ lựa chọn tại máy.
-Backup setting cũ nằm cạnh `settings.json` (`settings.before-va-*.bak`), không lên Git.
-Preset bật **TRACE ON, 14:00–14:30, mỗi 2 phút** cho **MSN / CTS / HDB / IDC**.
-Có cả mốc 14:30: **16 mẫu/mã/sổ, 64 mẫu cho bốn mã mỗi sổ**, kể cả không BUY.
+Từ 22/10/2026 preset đặt **Telegram ON, GỬI BÙ TIN CŨ OFF**; không thay token/chat ID.
+Máy chưa có token/chat cần điền trước khi có thể gửi; các khoảng giãn khác giữ lựa chọn tại máy.
+Backup setting nằm trong `backups/`, giữ tối đa **3 bản cấu hình khác nhau gần nhất**.
+Mở app tự gom/dọn các `settings.before-va-*.bak` cũ; nạp lại preset không đổi cấu hình
+không sinh backup. Không dọn sổ giao dịch, bộ nhớ EMA hay lịch sử để giảm số file.
+Thư mục tài khoản được gom thành `state/` (trạng thái), `cache/` (giá/nến),
+`history/` (CSV, journal và Excel), `logs/`, `backups/`. Cấu hình, SQLite và khóa
+tiến trình giữ tại gốc. App tự chuyển các file cũ khi GUI/daemon đã dừng; không
+reset lệnh, vị thế hay EMA. Không tự di chuyển SQLite/WAL/SHM bằng tay.
+Preset bật **TRACE ON, 14:00–14:30, mỗi 2 phút** cho **MSN / VIX / VPB / IDC / HCM / CTS / QCG**.
+Có cả mốc 14:30: **16 mẫu/mã/sổ, 112 mẫu cho bảy mã mỗi sổ**, kể cả không BUY.
 App phải chạy suốt khung giờ; mở muộn không bù mốc đã bỏ lỡ. Xem ở
 **LỊCH SỬ → TÍN HIỆU → LÀM MỚI → Ngày → Mã → ĐỊNH KỲ**.
-Ghi chú preset: [VA — lịch ghi bốn mã](../presets/README.md).
+Ghi chú preset: [VA — cấu hình và lịch ghi bảy mã](../presets/README.md).
 RULE → P1 bật OVERRIDE, CP **100%**; tối đa mã BOT **4**.
-KẾT NỐI → MÃ CK → VỐN RIÊNG ON, tổng **50 triệu**, ⚙ từng mã:
+KẾT NỐI → MÃ CK → VỐN RIÊNG ON, tổng **60 triệu** (từ 29/10/2026), ⚙ từng mã:
 
 | Mã | Hạn mức | Sử dụng | Mua tối đa gồm phí | Giữ tiền |
 |---|---:|---:|---:|---:|
 | MSN | 16 triệu | 100% | 16 triệu | 0 |
-| CTS | 12 triệu | 100% | 12 triệu | 0 |
-| HDB | 15 triệu | 100% | 15 triệu | 0 |
-| IDC | 7 triệu | 100% | 7 triệu | 0 |
+| VIX | 12 triệu | 100% | 12 triệu | 0 |
+| VPB | 15 triệu | 100% | 15 triệu | 0 |
+| IDC | 17 triệu | 100% | 17 triệu | 0 |
+| HCM · Alert | 0 | 100% | 0 | 0 |
+| CTS · Alert | 0 | 100% | 0 | 0 |
+| QCG · Alert | 0 | 100% | 0 | 0 |
 
-**LƯU PRIORITY**. Tổng được mua **50 triệu**, không giữ lại 25 triệu như bản cũ.
+**LƯU PRIORITY**. Tổng hạn mức được mua **60 triệu**, IDC = 60 − 16 − 12 − 15 = 17 triệu.
 MAX LỆNH **1** mỗi mã; cần tín hiệu BUY, không ép mua hết tiền ngay.
-MSN/CTS/HDB được dành tổng 43 triệu; IDC dùng **50 − 16 − 12 − 15 = 7 triệu**, không mượn
-phần ba mã kia chưa dùng. Đây là hạn mức cấu hình, không tự tăng khi nạp tiền.
-PAPER 100 triệu vẫn chịu cap này: MSN tối đa 16 triệu, IDC tối đa 7 triệu gồm phí.
+Mã mua trước dùng tối đa hạn mức riêng và tiền còn lại; mã mua sau có thể mua ít hơn
+hoặc hết tiền. Không giữ cứng phần được mua nhưng chưa dùng của các mã khác.
+Ví dụ tiền mặt 41 triệu, VPB mua trước vẫn được tính tối đa 15 triệu gồm phí;
+VIX mua tiếp tối đa 12 triệu nếu tiền còn đủ. IDC vẫn không vượt cap 17 triệu.
+Đây là hạn mức cấu hình, không tự tăng khi nạp tiền. Phần để dành/chưa chia vẫn giữ.
+VỐN RIÊNG ON: cap 7 triệu vẫn tối đa 7 triệu dù bán được 9 triệu; lượt trước chỉ
+mua 3,45 triệu không làm co cap còn 3,45 triệu. Lãi/lỗ thay đổi tiền khả dụng,
+không tự đổi cap. Vẫn trừ vốn đang giữ/BUY chờ, phí và xét % sử dụng, MAX LỆNH, P1.
+Mã không có cap riêng giữ cách KHÔNG COMPOUND cũ: vốn gốc không tăng theo lãi và trừ lỗ.
+PAPER 100 triệu vẫn chịu cap này: MSN tối đa 16 triệu, IDC tối đa 17 triệu gồm phí.
 Nếu 100 CP theo giá trần + phí vượt cap, MARKET AUTO không mua; xem hint KL để biết số tiền cần.
-Có thêm 10 triệu: đổi tổng thành 60, cap **IDC** thành 17 rồi lưu; không tự mua bù.
+Preset đã tăng tổng 50 → 60 triệu, cap **IDC** 7 → 17 triệu; nạp trên máy đích mới áp dụng,
+không tự mua bù.
 CHIA HẠN MỨC thay các cap nháp bằng Tổng / số mã, không mua lệnh. Khối lượng thực tế
 làm tròn lô/dự phòng giá trần nên tiền dùng thấp hơn trần. IDC không mượn cap mã khác.
 MANUAL có thể nhập số lượng tay nhưng vẫn bị chặn nếu vượt vốn được dùng sau khi giữ Priority/phần để dành.
 Không tự co/chia lại hạn mức để cho một lệnh MANUAL vượt qua; MARKET dự trù giá trần + phí, LO theo giá nhập + phí.
 Preview hiện NAV/tiền khả dụng, tổng quỹ, đã/chưa chia và phần giữ tiền.
 CÒN HẠN MỨC trừ vốn cổ đang giữ + BUY chờ, không phải tiền khả dụng.
-LỆNH **1/2** = đã dùng/đang chờ 1 lượt BUY BOT trên tối đa 2; khớp từng phần tính 1, bán hết đếm lại. REAL/PAPER đếm riêng.
+LỆNH **1/2** = còn giữ/đang chờ 1 lượt BUY BOT trên tối đa 2; khớp từng phần tính 1,
+đóng hết vị thế nào trả lượt của vị thế đó. REAL/PAPER đếm riêng.
+Mỗi lượt BUY mới là một dòng vị thế riêng với giá vốn/ARM/SL/E riêng. SELL dòng 1
+chỉ giảm cổ của dòng 1, không thay giá vốn hoặc trạng thái bảo vệ dòng 2. Cùng cặp
+EMA E vẫn có thể khiến hai dòng cùng đạt điều kiện thoát; mỗi dòng được xét riêng.
+BUY lượt sau cần cắt lên mới chưa dùng, không chỉ EMA nhanh đang lớn hơn chậm.
+Preset giữ MAX=1; muốn cho hai vị thế đồng thời phải đặt MAX=2 và còn hạn mức/vốn.
+Không tăng tổng hạn mức khi tăng MAX. Mua 100% cap ở lượt đầu có thể không còn room
+cho lượt tiếp. BUY dư của cùng lệnh không tạo vị thế mới.
+Vị thế cũ đã gộp được giữ nguyên; bản cập nhật không tự tách lại giá vốn lịch sử.
+Nếu có nhiều vị thế cùng mã, chọn đúng dòng trong LỆNH ĐANG CHẠY để bán/quản lý;
+ô SELL theo mã trên màn hình chính yêu cầu chọn vị thế thay vì tự chọn dòng đầu.
 TRẠNG THÁI: **Chờ** / **Vào lệnh**, theo BUY BOT chờ hoặc đã khớp trong vị thế hiện tại.
-Trong bánh răng mỗi mã, chọn BOT **Bật** / **Alert**, bấm **ÁP DỤNG** rồi **LƯU PRIORITY**.
+Trong bánh răng mỗi mã, chọn **AUTO / ALERT**, bấm **ÁP DỤNG** rồi **LƯU PRIORITY**.
+Mục ALERT được tô rõ là đang theo dõi; không phải ngừng theo dõi mã.
 Alert vẫn tính tín hiệu/gửi Telegram theo cấu hình, chặn BUY/SELL tự động trong cả REAL và PAPER,
 kể cả lệnh local chưa gửi. Lệnh broker đã nhận vẫn được đối soát; MANUAL vẫn theo thao tác người dùng.
 VỐN RIÊNG OFF dùng ngân sách P1 / số mã BOT như cũ, bỏ qua cap/% nháp.
@@ -112,11 +202,30 @@ VỐN RIÊNG OFF dùng ngân sách P1 / số mã BOT như cũ, bỏ qua cap/% nh
   MANUAL vẫn chạy. Muốn dừng app thì đóng app.
 - MUA AUTO ON cho phép BUY tự động ở sổ đang chọn khi đủ tín hiệu, vốn và điều kiện an toàn.
   OFF vẫn tính chỉ báo/lưu lịch sử; tin BUY không thực hiện chỉ gửi nếu bật TÍN HIỆU.
-- SL → TP → E AUTO → PROTECT là thứ tự ưu tiên; E AUTO bán 100% cổ còn lại.
+- SL → TP 100% → E AUTO → TP một phần → PROTECT là thứ tự ưu tiên. TP bán theo
+  % GỐC của tổng CP mua đã khớp, làm tròn lô và giới hạn theo cổ còn giữ; TP bán
+  một phần không reset ARM. Chờ T+2 theo RECHECK: cổ bán được mà giá vẫn từ ngưỡng
+  TP trở lên thì bán; dưới ngưỡng thì bỏ TP chưa gửi, ARM tiếp tục xét điều kiện.
+  Ví dụ đỉnh +9%, giá +8% chưa đủ lùi 2,8 điểm; về +5% thì ARM đã đủ điều kiện.
+  TP chờ bị hủy chưa khớp chưa tiêu lượt; khớp từng phần chỉ hoàn tất cùng yêu cầu,
+  không mở lượt TP mới. KEEP vẫn giữ yêu cầu cũ dù mất điều kiện.
+  E AUTO bán theo ô **BÁN (%)**
+  cạnh tiêu đề E, mặc định 100%. Cuối thẻ có GỐC/CÒN LẠI và LẶP, thay phần chú thích cũ.
+  GỐC tính % CP mua đã khớp; CÒN LẠI tính % CP chưa bán. Mặc định CÒN LẠI, LẶP ON.
+  LẶP ON: phải hết điều kiện rồi xuất hiện E mới mới bán tiếp; không bán nốt ở tick sau.
+  LẶP OFF: chỉ một lượt E đã khớp cho cả trade. Khớp/cổ về từng phần vẫn hoàn tất cùng
+  lệnh; hủy chưa khớp không tiêu lượt. Không dùng bước giảm 2,8% của ARM cho E.
+  E mặc định dùng EMA SELL nhanh dưới chậm, không cần thêm lần cắt xuống: còn dưới thì
+  RECHECK giữ yêu cầu chờ cổ; đủ cổ bán được thì gửi. Hồi trên thì hủy yêu cầu chưa gửi.
+  RULE → E/M → E có **E CŨ**, mặc định OFF trong preset VA. ON chỉ nhận lần cắt xuống mới;
+  với RECHECK có thể mất yêu cầu trước T+2 dù EMA vẫn dưới. Chi tiết trong hint khi rê chuột.
   ARM và DYNAMIC có AUTO/ALERT, % bán, GỐC/CÒN LẠI, REPEAT riêng.
   GỐC = % tổng cổ mua đã khớp của giao dịch; CÒN LẠI = % cổ chưa bán. Làm tròn lô, giới hạn theo cổ bán được.
   1.000 CP và 33%: GỐC bán 300 → 300 → 300; CÒN LẠI bán 300 → 200 → 100.
-  REPEAT ON: hồi trên mốc rồi chạm lại, hoặc giảm tiếp đạt bảo vệ thì bán thêm. Không cần đỉnh mới;
+  Preset VA: ARM từ +4,5%, lùi 2,8 điểm % lãi từ đỉnh thì bán 35% GỐC. Không phải giảm về lãi +2,8%.
+  REPEAT ON: giảm thêm đủ 2,8% từ giá hoàn tất lượt trước mới bán tiếp. Hồi rồi chạm lại không đủ;
+  ARM/DYNAMIC chỉ chốt khi giá còn trên vốn. Bước lặp xuống hòa vốn/âm thì dừng PROTECT;
+  E/SL/TP vẫn xử lý bình thường. Không cần đỉnh mới;
   giá đứng yên không lặp, lệnh đang chờ/UNKNOWN không tạo lượt bán tiếp. Một ý định khớp nhiều phần chỉ tính một lượt.
   100% không lặp; ALERT chỉ ghi nhận, không gửi lệnh.
   Chờ giờ mua hoặc xác nhận BUY thêm không trì hoãn SELL, ARM hay ALERT của vị thế đang giữ.
@@ -151,22 +260,30 @@ VỐN RIÊNG OFF dùng ngân sách P1 / số mã BOT như cũ, bỏ qua cap/% nh
   Chưa có lần cắt hợp lệ, EMA nhanh đã trên: chờ xuống rồi lên; dưới/bằng: chờ lên.
   OFF chỉ đòi EMA nhanh hiện tại > chậm. RSI, giờ mua, vốn/slot, WHIPSAW và token vẫn kiểm tra.
   **∞ VA** chỉ ghi nhận từ khi thêm mã, giữ qua các phiên đến khi dùng.
-  **⏳ X PHIÊN** quét thêm X phiên giao dịch trước và phần phiên hiện tại khi bắt đầu;
+  **⏳ X PHIÊN** dùng giao cắt được xác minh trong đúng X phiên giao dịch gần nhất,
+  gồm phiên hiện tại khi đã mở. X=3 vào thứ Hai: thứ Năm, thứ Sáu, thứ Hai;
+  trước giờ mở dùng ba phiên đã qua. Đang trên và có cắt lên chưa dùng trong cửa sổ thì đạt;
   giữ X phiên tính cả phiên cắt, bỏ ngày nghỉ. Ví dụ cắt thứ Ba, X=3: hết hạn khi đóng phiên thứ Năm;
   mở app thứ Sáu không làm mới tuổi của lần cắt đó.
   EMA xuống/bằng không xóa ghi nhận, nhưng không được BUY; cắt lên mới tính lại hạn.
   ATC ngày 1 cắt lên, chiều ngày 2 vẫn trên và RSI đạt thì có thể BUY; chiều ngày 2 xuống thì chờ.
-  Một lần cắt chỉ tạo một ý định mua. Restart/tắt bật BOT không xóa ghi nhận hoặc dùng lại lần đã tiêu thụ.
+  BUY khớp lần đầu hoặc SELL khớp hết cổ mới tiêu thụ lần cắt. SELL một phần còn cổ
+  giữ nguyên bộ nhớ/đếm EMA, kể cả ARM 33%; không tự cấp thêm lượt BUY.
+  Lệnh chờ chặn đặt trùng, hủy khớp 0 không tiêu thụ.
+  Restart/tắt bật BOT không xóa ghi nhận hoặc dùng lại lần đã tiêu thụ.
   Xóa rồi thêm lại mã, đổi cặp EMA hoặc chế độ quan sát tạo baseline mới.
   Mã đã có từ bản cũ bắt đầu baseline mới khi nhận mẫu hợp lệ sau cập nhật; X PHIÊN có thể dùng lịch sử xác minh được.
   REALTIME vẫn dùng EMA trên nến ngày tạm tính; dữ liệu phút khôi phục phần thiếu và lịch sử X phiên.
   CLOSED chỉ ghi nhận từ nến ngày đã đóng; không tái tạo giao cắt trong phiên.
   Cache dùng chung REAL/PAPER, chỉ tải khoảng chưa có. Thiếu lịch sử không cho dùng giao cắt cũ chưa xác minh;
   lần cắt mới đã quan sát hợp lệ vẫn dùng được. Backtest REPLAY cần dữ liệu 1 phút FULL để quét các phiên trước,
-  không suy ra giao cắt phút từ nến ngày hoặc 2 phút. Popup gom mode và ô X vào nhóm EMA; ∞ VA ẩn ô X.
-  Preview: **∞ · ↑3 ↓2 · ✓** hoặc **⏳2/3P · ↑3 ↓2 · ⏸**.
-  ↑↓ là số lần giao cắt đã quan sát từ khi thêm mã; ✓/⏸ theo EMA hiện tại, không suy từ bộ đếm.
-  ☑ đã dùng, ⌛ hết hạn, ? thiếu dữ liệu. Rê chuột xem mốc bắt đầu và cắt lên gần nhất.
+  không suy ra giao cắt phút từ nến ngày hoặc 2 phút. Ô X luôn sửa được vì cũng dùng cho preview.
+  P2 luôn tự tải đúng X phiên gần nhất (mặc định 3), cả VA không dùng lịch sử.
+  Máy mới có kết nối DNSE vẫn hiện EMA/RSI, tổng số cắt và ngày giờ cắt, không cần dữ liệu lưu cũ.
+  Xanh ✓: cắt lên hợp lệ chưa dùng, còn lượt mua; đỏ ×: chưa có cắt hợp lệ;
+  vàng =: có lệnh chờ/đã mua hoặc đủ MAX. Nhanh > chậm một mình không chứng minh đã cắt.
+  Số CẮT cộng cả lên/xuống trong cửa sổ, độc lập điều kiện BUY. Nút ↻ chỉ tải lại; mode chọn trong RULE.
+  Bấm ⓘ xem phạm vi/mẫu giá, nguồn cache/API, lý do chặn và mốc cắt.
   WHIPSAW vẫn đếm giao cắt từ chuỗi nến ngày trong X phiên; bộ đếm ↑↓ mới không thay đổi bộ lọc đó.
   Ngoài phiên chỉ hiển thị mốc EMA đã lưu trước đóng cửa hoặc nến ngày đóng; không tạo BUY/MẤT BUY Telegram.
   **CHƯA CÓ CỔ** ở ô E nghĩa là sổ đang chọn chưa có cổ của mã đó; REAL là cổ thật, PAPER là cổ mô phỏng.
@@ -182,6 +299,18 @@ VỐN RIÊNG OFF dùng ngân sách P1 / số mã BOT như cũ, bỏ qua cap/% nh
 - BLOCK phải **MỞ BLOCK** đúng mã/sổ. ↻ reset thống kê/khóa chờ, không mở BLOCK,
   không xóa vị thế. THEO NGÀY chốt đúng giờ GMT+7; CỘNG DỒN từ lần ↻ gần nhất.
 - Telegram: GOM chờ gom tin BUY, không chờ đặt lệnh; GIÃN hạn chế tin mới cùng mã/loại.
+  Tiến độ BUY/SELL gom trạng thái chờ trong 10 giây: khớp nhanh chỉ báo kết quả;
+  chờ lâu giữ một tin trạng thái và cập nhật tin đó khi khớp một phần/qua phiên.
+  Khớp đủ, hủy hoặc lỗi báo tin mới ngay. SELL cuối đóng hết vị thế BOT dùng tin
+  tổng kết có PnL, không báo thêm KHỚP ĐỦ. Thời gian gom không trì hoãn gửi lệnh.
+  SELL hiện thêm giá mua BQ, giá bán BQ và PnL tiền/% đúng phần khớp. Thiếu phí ghi
+  TRƯỚC PHÍ, đủ xác nhận ghi SAU PHÍ; thiếu giá vốn/khớp ghi chưa đủ dữ liệu.
+  Cache ghi CHƯA GỬI SÀN, chờ hết ATO/ATC và RECHECK nếu có; PnL dự kiến chưa phải
+  PnL đã chốt. Tin chờ cũ chỉ dẫn tới kết quả mới, không thành bản sao của kết quả.
+  LỊCH SỬ có thanh tổng PNL đã chốt, phí/thuế, khớp mua/bán và phạm vi các ngày
+  đang xem. Tổng không cộng lại nhóm con; * hoặc + CHỜ là còn thiếu chi phí.
+  LỖI API trong cột phí là lỗi truy vấn phí, không phải lỗ giao dịch. Chọn dòng
+  lệnh → Ctrl+C hoặc chuột phải Sao chép chi tiết để lấy mã HTTP/lý do DNSE.
   Tin BUY kỹ thuật/MẤT BUY chỉ đánh dấu đã gửi sau khi thành công. Tin lỗi lưu trên đĩa,
   thử lại sau 60 giây với số liệu gốc kể cả sau restart; tắt nhóm/tổng hoặc đổi nơi nhận hủy tin chờ.
   0 phút vẫn chống tin trùng. 1 TIN/VỊ THẾ = tổng kết khi BOT bán hết, không phải mỗi lần khớp.
@@ -198,7 +327,10 @@ VỐN RIÊNG OFF dùng ngân sách P1 / số mã BOT như cũ, bỏ qua cap/% nh
   PROTECT, E ALERT, CLOSED và lỗi hệ thống gửi riêng. Checkbox mặc định OFF để giữ lựa chọn cũ;
   chọn GỬI NGAY hoặc tắt checkbox sẽ gửi riêng các tín hiệu còn chờ, vẫn giữ công tắc từng loại.
   GỬI NGAY lỗi mạng giữ tin BUY đã xếp để thử lại sau 60 giây khi app còn chạy;
-  tin thử lại vẫn riêng từng lệnh, chỉ thử lại tin thất bại. Tắt nhóm/Telegram hoặc đổi nơi gửi hủy tin chờ.
+  tin thử lại vẫn riêng từng lệnh, chỉ thử lại tin thất bại. Tắt nhóm hoặc đổi nơi gửi hủy tin chờ.
+  **GỬI BÙ TIN CŨ mặc định OFF:** tắt Telegram bỏ tin chưa gửi; bật lại chỉ nhận sự kiện mới.
+  Bật GỬI BÙ sẽ giữ hàng đợi qua OFF/restart và cho phép phát snapshot còn lưu khi bật Telegram lại.
+  Không khôi phục sự kiện đã bị bỏ/không được lưu; vẫn chống trùng, xét loại tin và không chuyển tin cũ sang chat khác.
   Giãn mặc định: BUY EMA/RSI 60 phút, MẤT BUY 60, E ALERT 30, hệ thống 30, lịch 1440;
   PROTECT/SELL ngoài app 0 phút nhưng vẫn chống trùng sự kiện. CLOSED 1 tin/vị thế đã bán hết.
   PROTECT ARM/DYNAMIC/E/SL/TP dùng cùng cooldown với tin chờ cổ về/tạm dừng của đúng
@@ -229,6 +361,12 @@ VỐN RIÊNG OFF dùng ngân sách P1 / số mã BOT như cũ, bỏ qua cap/% nh
   kiểm tra mỗi vòng như trước. Mở popup để Tk xử lý layout ở vòng sự kiện bình thường,
   tránh ép vẽ lại các cửa sổ khác ngay trong lúc dựng popup. Lần mở đầu vẫn phải tạo widget;
   mở lại popup còn tồn tại dùng cùng cửa sổ đã tạo.
+- INFO chỉ dựng lại trang có cấu hình/kịch bản/kết quả thay đổi; mở lại không đổi dữ liệu
+  giữ các widget đã dựng. Không ép xử lý toàn bộ callback layout trước khi mở INFO.
+- Lịch sử chỉ làm mới tab đang xem khi bấm nút, đổi tab hoặc nhận kết quả DNSE.
+  Mẫu TRACE được lọc theo 7 ngày trước khi giải mã; dữ liệu không đổi không đọc lại TRACE
+  hoặc xóa/dựng lại bảng. Làm mới khi đang xem giữ vị trí cuộn và dòng chọn.
+  Mở lại lịch sử giao dịch vẫn thu gọn các nhóm theo quy ước hiện có.
 - RULE đọc danh sách khóa lỗ ở nền. Trong lúc chờ DB, nút mở khóa bị vô hiệu hóa
   và hiện “ĐANG ĐỌC KHÓA LỖ”; đọc lỗi hiện “KHÔNG ĐỌC ĐƯỢC KHÓA”, không coi là không có khóa.
   Việc tính rule và ghi/mở khóa trong ledger giữ nguyên cơ chế hiện có.
@@ -241,6 +379,8 @@ VỐN RIÊNG OFF dùng ngân sách P1 / số mã BOT như cũ, bỏ qua cap/% nh
   100% là lựa chọn dễ đối chiếu. Đổi DNS không xử lý được vòng vẽ UI.
 - Khi app báo Not responding, ghi lại thời điểm/nút vừa bấm và các dòng cuối của log UI;
   lỗi DNS và lỗi UI cần đối chiếu riêng. Kiểm thử đổi DPI không thay thế quan sát phiên remote thực tế.
+  Lỗi callback Tk được ghi kèm traceback trong `logs/<ngày>/ui.log` với nhãn `Tk callback failed`,
+  kể cả khi thông báo trên console đã trôi qua.
 
 ## Lịch sử tín hiệu / đối chiếu
 
@@ -298,6 +438,26 @@ VỐN RIÊNG OFF dùng ngân sách P1 / số mã BOT như cũ, bỏ qua cap/% nh
 ## TRACE / kiểm tra ENTRY trong phiên
 
 - **LỊCH SỬ → CKCS REAL/PAPER**: ngày → giao dịch → lệnh tổng hợp. Xổ lệnh để xem các lần gửi/khớp/đối soát; giờ Việt Nam, nguồn DNSE cùng ID được ghép với sổ app.
+- Lịch sử REAL lấy thêm phí từ diễn biến từng lệnh vì API danh sách lịch sử không có phí.
+  Chọn ngày/trade/lệnh xem phí DNSE, phí Sở và thuế; cột tổng không cộng Sở hai lần.
+  Đủ phí mua phân bổ và phí/thuế bán thì PNL CHỐT là sau phí; còn dấu `*` là thiếu chi phí.
+  Nguồn tỷ lệ của lệnh và sai số làm tròn được ghi trong chi tiết. `LỖI API PHÍ` có HTTP/nguyên nhân;
+  LÀM MỚI thử lại sau cache lỗi 30 giây, dữ liệu đủ phí cache 5 phút. Tải ở nền, không đổi lệnh/vị thế.
+  Chẩn đoán chỉ đọc trên máy có quyền tài khoản:
+  `python support/tools/order_cost_payload.py --account <account> --from YYYY-MM-DD --to YYYY-MM-DD`.
+  Tool chỉ GET lịch sử/diễn biến lệnh và in trường tài chính được phép, không ghi runtime/in khóa/token.
+- **LỊCH SỬ → CKCS REAL → NẠP PHÍ SAO KÊ**: chọn CSV/TSV UTF-8 hoặc XLSX (sheet đầu).
+  Cần cột Ngày GD, Mã/Tiền mặt, Lệnh (M=mua, B=bán), Khối lượng đã khớp, Giá khớp,
+  Phí DNSE, Phí trả Sở, Thuế; có Order ID/tài khoản thì giữ nguyên. Giá 72.90 được
+  hiểu là 72.900đ; số 0 phải ghi rõ. App báo số dòng đã ghép/chưa đủ thông tin.
+  Nhập lặp không cộng thêm phí. Lệnh giống nhau nhưng phí khác cần Order ID để ghép.
+  Phí đã ghép lưu ở `history/statement_fees.json` (layout cũ: ngay thư mục tài khoản),
+  giữ qua restart; nguồn SAO KÊ DNSE hiện trong chi tiết. Không sửa khớp/queue/vị thế.
+  Đủ phí mua phân bổ + phí/thuế bán thì lịch sử và PnL main hiện sau phí dù API thiếu.
+  Bản sao kê Kaiser đã gửi được kèm ở `support/presets/dnse_statement_0004018061.csv`:
+  pull và mở app tài khoản 0004018061 sẽ tự nạp một lần ở nền, không áp dụng tài khoản khác.
+  SELL MSN 29/10 chỉ ghép sau khi nhật ký/API có đúng lệnh; không dựng lệnh còn thiếu.
+  Tổng từng dòng là 156.697đ, lệch 1đ so với header 156.696đ; giữ số từng lệnh Ngài đã gửi.
 - **PHÍ NGÀY** dùng phí đã ghi nhận. `CHỜ DNSE` là chưa có phí; `~` ở bảng lệnh là ước tính. Số lớn ưu tiên NAV broker báo; khi tự tính từ tổng tiền + giá trị cổ − tổng nợ thì ghi **NAV ƯỚC TÍNH**. Thiếu dữ liệu tính NAV thì ghi **TIỀN KHẢ DỤNG**. Rê chuột lên số lớn để xem nguồn và các số thành phần; NAV ước tính có thể khác ứng dụng DNSE.
 - App không còn cấu hình phí/thuế nhập tay trong RULE, INFO hoặc AppSettings. Phí/thuế đã ghi của REAL lấy từ dữ liệu lệnh broker; thiếu thì chờ DNSE. PAPER dùng mức phí nội bộ; dự trù vốn dùng mức nội bộ khi chưa có tỷ lệ DNSE, kiểm tra cuối trước gửi REAL dùng tỷ lệ gói tài khoản DNSE. Ba khóa phí cũ trong setting được bỏ qua khi đọc và bỏ khỏi file ở lần lưu tiếp theo. BACKTEST giữ cấu hình phí riêng để mô phỏng; lấy tham số từ bot không ghi đè phí mô phỏng.
 - **API CUỐI NGÀY**: DNSE báo tạm ngừng đọc danh sách lệnh để xử lý cuối ngày. Tiền/cổ vẫn hiện khi hai phần này đọc được; đối soát lệnh chờ API hoạt động lại. Tiền/cổ giữ từ lần đọc trước khi đồng bộ lỗi được tô màu cảnh báo, có giải thích khi rê chuột.
@@ -336,7 +496,7 @@ với `LEGACY_FILL_ACCOUNTING_UNVERIFIED`; cần đối soát sổ vị thế, k
 Cap danh mục của BOT xét cả fill đã xác nhận chưa có trong snapshot broker và
 các BUY đang chờ; MARKET REAL tính biên vốn bằng giá trần trước khi gửi.
 Sửa lệnh bị từ chối chắc chắn trả quyền sửa/hủy lệnh gốc; UNKNOWN tiếp tục chờ đối soát.
-Chi tiết sửa và regression: [SAFETY_FIXES_2026-10-10.md](SAFETY_FIXES_2026-10-10.md).
+Quy tắc vận hành và các bộ kiểm tra liên quan: [VIKING.md](VIKING.md).
 
 Giá cũ / HEALTH lỗi: kiểm tra mạng, daemon, DNSE và đồng hồ; không dùng giá cũ đặt tay.
 CHỜ TIỀN TÀI KHOẢN = chưa có số dư, khác TIỀN KHẢ DỤNG = 0. Hint KL ghi tiền/cap/giá tính lô.
@@ -358,8 +518,11 @@ Windows ẩn đuôi `.log` có thể hiện tên `daemon`, `ui`, `daemon-process
 | `daemon.log` | Backend giá/chỉ báo/tài khoản; ưu tiên gửi khi lỗi DNSE hoặc bot không ra quyết định |
 | `ui.log` | Giao diện, đồng bộ tài khoản và xử lý lệnh phía app; gửi thêm khi lỗi thao tác/gửi lệnh |
 | `daemon-process.log` | stdout/stderr tiến trình daemon; cần khi daemon không khởi động hoặc bị dừng/crash |
-| `daemon.jsonl`, `ui.jsonl` | Cùng log ở dạng JSON từng dòng để công cụ đọc; thường chỉ cần gửi bản `.log` |
 
-File có đuôi ngày (ví dụ `.2026-10-08`) là log ngày cũ; chọn đúng ngày xảy ra lỗi.
+Log ở `logs/YYYY-MM-DD/`, mỗi ngày tối đa ba file trong bảng trên. Ghi nối trong
+cùng file; giữ hôm nay và 29 ngày trước, tự dọn ngày quá hạn và tự đổi thư mục
+khi qua ngày. Không chia theo dung lượng hoặc tạo JSONL trùng. Log text cũ được
+gom vào thư mục ngày khi logger mở; JSONL trùng được dọn sau khi chuyển đuôi UI.
+Nhật ký giao dịch giữ riêng. Bảng UI chỉ đọc đuôi log cần thiết để tránh nạp cả file lớn.
 Gửi đoạn có giờ và chi tiết ngay sau lỗi, không chỉ dòng console lặp; không gửi `.env`/API Secret/token/OTP.
 Giá màn hình không bảo đảm là giá khớp.

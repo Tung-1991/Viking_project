@@ -110,12 +110,16 @@ class MonthlyExcelArchive:
                         str(cell.value or "") for cell in sheet[1]
                     )
                     if existing_headers != self.fields:
-                        if existing_headers != self.fields[:len(existing_headers)]:
+                        if (len(set(existing_headers)) != len(existing_headers) or
+                                tuple(field for field in self.fields if field in existing_headers) != existing_headers):
                             raise ValueError("Excel archive schema does not match current fields")
+                        # Audit columns can be inserted between old fields. Shift
+                        # existing cells as well; never relabel old data as a new field.
+                        for index, field in enumerate(self.fields, start=1):
+                            if field not in existing_headers:
+                                sheet.insert_cols(index)
                         header_fill = PatternFill("solid", fgColor="1B1F25")
-                        for index, field in enumerate(
-                            self.fields[len(existing_headers):], start=len(existing_headers) + 1,
-                        ):
+                        for index, field in enumerate(self.fields, start=1):
                             cell = sheet.cell(row=1, column=index, value=field)
                             cell.fill = header_fill
                             cell.font = Font(color="FFFFFF", bold=True)
@@ -315,6 +319,7 @@ class SignalLog:
         "ema_previous_fast", "ema_previous_slow",
         "ema_memory_tracking_version", "ema_memory_mode", "ema_memory_sessions",
         "ema_memory_remaining_sessions", "ema_memory_up_count", "ema_memory_down_count", "ema_memory_started_at",
+        "ema_memory_used_phase", "ema_memory_used_side", "ema_memory_used_order_id", "ema_memory_used_at",
         "signal_ready", "indicator_observed_at", "indicator_price",
         "record_id",
     )
@@ -521,6 +526,7 @@ class CSVOrderJournal:
         "fee_known", "tax_known",
         "fill_price_vnd",
         "fill_delta_quantity", "broker_quantity",
+        "reason",
     )
     RECENT_CSV_ROWS = 1000
 
@@ -556,6 +562,7 @@ class CSVOrderJournal:
             "filled_quantity": intent.get("filled_quantity", 0),
             "remaining_quantity": intent.get("remaining_quantity", 0),
             "source": intent.get("source", ""),
+            "reason": intent.get("reason", ""),
             "queue_status": event.get("queue_status", ""),
             "broker_status": result.get("status", ""),
             "fee": body.get("fee", body.get("totalFee", 0)) if isinstance(body, dict) else 0,
@@ -849,12 +856,12 @@ class DailyFeeTracker:
                     self.state.write(state)
             elif daily and self.normalize_reset_time(reset_time) == "15:00":
                 start = max(start, current_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-            pending: dict[tuple[str, str], bool] = {}
+            pending: dict[tuple[str, str], dict[str, Any]] = {}
             for item in self.history.read_all():
                 if str(item.get("execution_mode", "")).upper() != selected_mode:
                     continue
                 timestamp = self._timestamp(item.get("timestamp"))
-                if timestamp <= start or timestamp > current:
+                if timestamp > current:
                     continue
                 key = str(item.get("cache_id") or "") + "|" + str(item.get("broker_order_id") or timestamp), str(item.get("side", ""))
                 try:
@@ -862,12 +869,26 @@ class DailyFeeTracker:
                     filled = float(item.get("filled_quantity", 0) or 0)
                 except (TypeError, ValueError):
                     continue
-                known = str(item.get("fee_known", "")).lower() in {"true", "1"} or fee != 0
-                if known:
-                    pending[key] = False
-                elif key not in pending and filled > 0:
-                    pending[key] = True
-            result["fees_pending"] = sum(pending.values()) if selected_mode == "REAL" else 0
+                correction = str(item.get("broker_status", "")).upper() == "COST_ADJUSTMENT"
+                if filled <= 0 and not correction:
+                    continue  # Pending-order zero is not a final cost confirmation.
+                if key not in pending and filled <= 0:
+                    continue
+                entry = pending.setdefault(key, {"at": timestamp, "missing": set()})
+                for field in ("fee", "tax") if str(item.get("side", "")).upper() == "SELL" else ("fee",):
+                    flag = item.get(field + "_known")
+                    try:
+                        known = str(flag).lower() in {"true", "1"} if flag not in (None, "") else float(item.get(field, 0) or 0) != 0
+                    except (TypeError, ValueError, OverflowError):
+                        known = False
+                    if correction and known:
+                        entry["missing"].discard(field)
+                    elif filled > 0 and not known:
+                        entry["missing"].add(field)
+            result["fees_pending"] = sum(bool(row["missing"]) and row["at"] > start for row in pending.values()) if selected_mode == "REAL" else 0
+            result["fees_pending_older"] = sum(bool(row["missing"]) and row["at"] <= start for row in pending.values()) if selected_mode == "REAL" else 0
+            result["display_day"] = result.get("closed_day") or current_dt.date().isoformat()
+            result.update(display_start=start, display_end=current)
             return result
 
     def reset(

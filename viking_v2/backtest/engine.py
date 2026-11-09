@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
+from decimal import Decimal, ROUND_FLOOR
 from typing import Any, Callable
+import math
 import uuid
+
+from .. import config
 
 from ..rules.business import (
     EXPOSURE_DEFAULTS,
@@ -18,8 +22,9 @@ from ..rules.business import (
     crossover_signal_from_snapshots,
 )
 from ..rules.entry_filters import apply_buy_filters
-from ..rules.ema_memory import advance_memory, lookback_start, seed_lookback
-from ..rules.protection import sale_options, sale_quantity, repeat_ready, policy_for_stage
+from ..rules.ema_memory import advance_memory, seed_lookback, recent_session_start
+from ..rules.protection import (sale_options, sale_quantity, repeat_trigger_price, policy_for_stage,
+                                observe_arm_repeat, arm_repeat_peak_key, arm_repeat_level, exit_priority)
 from ..trading.portfolio import (
     bot_slot_state,
     order_budget,
@@ -27,6 +32,7 @@ from ..trading.portfolio import (
     round_lot_down,
     sell_quantity_for_fraction,
     size_buy_order,
+    uses_no_compound_ledger,
 )
 from ..trading.market import (
     stock_is_sellable_after_settlement,
@@ -42,6 +48,71 @@ from .models import BacktestConfig, BacktestEvent, BacktestResult, BacktestScena
 from .replay import ReplayDataStore
 
 
+BUY_EXECUTION_WARNING = (
+    "BUY tại giá trần chưa có sổ lệnh: không giả định khớp. Trần HOSE/HNX suy từ "
+    "đóng cửa trước phiên theo biên độ phiên thường; không xác minh phiên chốt quyền/đặc biệt. "
+    "UPCOM thiếu tham chiếu lịch sử không suy từ giá đóng cửa. Các giá khác vẫn giả định "
+    "khớp đủ, chưa mô phỏng độ sâu, hàng đợi hoặc tác động thị trường."
+)
+
+
+class _BuyExecutionCheck:
+    """Conservative OHLC-only fill policy, separate from LIVE entry eligibility.
+
+    Historical traded volume is never treated as the available ask quantity.
+    Only preceding daily bars may supply the ordinary-session reference; today's
+    close/high/low and today's live secdef must not leak into a past fill.
+    """
+
+    def __init__(self, daily_rows, exchanges):
+        self.daily_rows = daily_rows
+        self.exchanges = exchanges
+        self.ceilings = {}
+        self.rejections = {}
+
+    def ceiling(self, symbol, day):
+        key = (symbol, day)
+        if key not in self.ceilings:
+            rows = self.daily_rows.get(symbol, {})
+            exchange = normalize_exchange(self.exchanges.get(symbol))
+            prior = max((date for date in rows if date < day), default=None)
+            result = None
+            if exchange in {"HOSE", "HNX"} and prior:
+                reference = float(rows[prior].get("close", 0) or 0)
+                if math.isfinite(reference) and reference > 0:
+                    raw = Decimal(str(reference)) * Decimal("1.07" if exchange == "HOSE" else "1.10")
+                    tick = (Decimal("0.1") if exchange == "HNX" or raw >= 50 else
+                            Decimal("0.05") if raw >= 10 else Decimal("0.01"))
+                    cap = (raw / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+                    result = {"ceiling_price": float(cap), "reference_price": reference,
+                              "reference_date": prior, "exchange": exchange,
+                              "source": "PREVIOUS_CLOSE_ORDINARY_SESSION_ASSUMPTION"}
+            self.ceilings[key] = result
+        return self.ceilings[key]
+
+    def reject(self, symbol, day, price, at):
+        ceiling = self.ceiling(symbol, day)
+        if not ceiling or not math.isclose(price, ceiling["ceiling_price"], rel_tol=0, abs_tol=1e-7):
+            return None
+        key = (symbol, day)
+        if key not in self.rejections:
+            self.rejections[key] = dict(
+                symbol=symbol, date=day, time=at, last_time=at, attempts=0,
+                reason="BUY_CEILING_LIQUIDITY_UNVERIFIED", price=price,
+                filled_quantity=0, ask_quantity=None, **ceiling,
+            )
+        row = self.rejections[key]
+        row["attempts"] += 1
+        row["last_time"] = at
+        return row
+
+    def quality(self):
+        return {"policy": "NO_ASSUMED_BUY_FILL_AT_CEILING_WITHOUT_ORDER_BOOK",
+                "ceiling_basis": "PREVIOUS_CLOSE_ORDINARY_SESSION_ASSUMPTION",
+                "unfilled_buys": list(self.rejections.values()),
+                "limitations": BUY_EXECUTION_WARNING}
+
+
 def _historical_ema_memory(row, history, params, at, exchange, holidays, *, replay=None, symbol=""):
     """Seed X-session evidence using past data only, on the live EMA price basis."""
     if params.buy_ema_cross_mode != "SESSIONS" and not (
@@ -52,20 +123,19 @@ def _historical_ema_memory(row, history, params, at, exchange, holidays, *, repl
         row = {"tracking_version": 2, "watch_id": f"{symbol}:{at.timestamp()}",
                "started_at": at.isoformat(), "started_at_epoch": at.timestamp(),
                "initialized": False, "up_count": 0, "down_count": 0}
-    key = f"ADMISSION:{params.buy_ema_fast}/{params.buy_ema_slow}:{params.buy_ema_cross_sessions}:{'REALTIME' if replay else 'CLOSED'}"
+    key = f"RECENT:{params.buy_ema_fast}/{params.buy_ema_slow}:{params.buy_ema_cross_sessions}:{'REALTIME' if replay else 'CLOSED'}:{at.date()}"
     if row.get("lookback_key") == key:
         return row
     row.update(lookback_key=key, lookback_ready=False)
-    admitted = datetime.fromisoformat(row['started_at']) if row.get('started_at') else at
-    if admitted.tzinfo is None:
-        admitted = admitted.replace(tzinfo=VN_TZ)
-    start = lookback_start(admitted, params.buy_ema_cross_sessions, holidays=holidays)
+    start = recent_session_start(at, params.buy_ema_cross_sessions, exchange,
+                                 holidays=holidays, closed=replay is None)
     if start is None:
         return row
-    row['lookback_anchor_at'] = admitted.isoformat()
+    row['lookback_anchor_at'] = at.isoformat()
     first = row.get('baseline') or {}
     first_at = datetime.fromisoformat(first['at']) if first.get('at') else None
-    cutoff = min(at.timestamp(),first_at.timestamp() if first_at else float(row['started_at_epoch']))
+    last = float(row.get('observed_at_epoch', 0) or 0)
+    cutoff = min(at.timestamp(), last) if row.get('initialized') and last else at.timestamp()
     if cutoff <= start.timestamp():
         return {**row, 'lookback_ready':True}
     prior = [bar for bar in history if bar_date(bar) < start.date()]
@@ -78,7 +148,7 @@ def _historical_ema_memory(row, history, params, at, exchange, holidays, *, repl
         from ..services.session_cross import SessionCrossService
         day = start.date()
         while day <= datetime.fromtimestamp(cutoff,VN_TZ).date():
-            if is_working_day(day, holidays=holidays) and day < at.date():
+            if is_working_day(day, holidays=holidays):
                 minutes, resolution, _ = replay.load_day(symbol,day,resolution='1',complete_only=True)
                 if not minutes or resolution != '1':
                     return row  # Cannot manufacture minute crossings from daily/2m bars.
@@ -96,7 +166,11 @@ def _historical_ema_memory(row, history, params, at, exchange, holidays, *, repl
                                                              params.buy_ema_slow,params.rsi_period)))
     if first_at and start.timestamp() <= first_at.timestamp() <= cutoff:
         observations.append((first_at,first))
-    seeded = seed_lookback(row,observations,start=start,now=at,
+    if row.get('initialized') and last and start.timestamp() <= last <= cutoff:
+        observations.append((datetime.fromtimestamp(last,VN_TZ),
+                             {'buy_ema_fast':row['current_fast'],'buy_ema_slow':row['current_slow']}))
+    observations = sorted(dict(observations).items())
+    seeded = seed_lookback(row,observations,start=start,now=at,full_window=True,
         pair=f'{params.buy_ema_fast}/{params.buy_ema_slow}',mode=params.buy_ema_cross_mode,
         sessions=params.buy_ema_cross_sessions, va_lookback_enabled=params.buy_ema_va_lookback_enabled,
         exchange=exchange,holidays=holidays)
@@ -110,6 +184,8 @@ def _historical_ema_memory(row, history, params, at, exchange, holidays, *, repl
 
 
 def _priority_budget(settings, symbol, positions, budget, minimum_room, cash, *, envelope=0.0):
+    if config.is_priority_alert(settings, symbol):
+        return 0.0, 0.0
     if not settings.priority_capital_enabled and not settings.priority_symbols:
         return budget, minimum_room
     costs = {value: item.quantity * item.avg_price * 1000.0
@@ -117,31 +193,21 @@ def _priority_budget(settings, symbol, positions, budget, minimum_room, cash, *,
              for value, item in positions.items()}
     envelope *= 1.0 + settings.buy_fee_rate
     allocations = settings.priority_allocations if settings.priority_capital_enabled else {
-        value: {"limit_vnd": envelope, "use_pct": 100.0} for value in settings.priority_symbols}
-    total = settings.priority_total_capital if settings.priority_capital_enabled else envelope * len(settings.priority_symbols)
+        value: {"limit_vnd": envelope, "use_pct": 100.0} for value in config.trading_priority_symbols(settings)}
+    total = settings.priority_total_capital if settings.priority_capital_enabled else envelope * len(config.trading_priority_symbols(settings))
     limits = priority_capital_budget(
-        symbol, total=total, symbols=settings.priority_symbols,
+        symbol, total=total, symbols=settings.priority_symbols if settings.priority_capital_enabled else config.trading_priority_symbols(settings),
         allocations=allocations, budget=budget, account_room=minimum_room,
         cash=cash, fee_rate=settings.buy_fee_rate, holding_costs=costs, pending_costs={},
+        first_come=settings.priority_capital_enabled,
     )
     return limits["budget"], limits["minimum_room"]
 
 
 UNKNOWN_SETTLE_DATE = "9999-12-31"
 
-EXIT_PRIORITY = {
-    "NORMAL_PROTECTION": 1,
-    "DYNAMIC_PROTECTION": 1,
-    "PRICE_PROTECTION": 1,
-    "INDICATOR_EXIT": 2,
-    "TAKE_PROFIT": 3,
-    "STOP_LOSS": 4,
-}
-
-
-def _exit_priority(event: str, triggered: list[str] | None = None) -> int:
-    values = [str(event or "").upper(), *[str(item or "").upper() for item in (triggered or [])]]
-    return max((EXIT_PRIORITY.get(value, 0) for value in values), default=0)
+def _exit_priority(event: str, triggered: list[str] | None = None, fraction: float = 1.0) -> int:
+    return exit_priority(event, fraction, triggered)
 
 
 def _buy_rule_text(params: StaticRuleParameters) -> str:
@@ -223,6 +289,8 @@ class _Position:
     normal_last_alert_price: float = 0.0
     normal_last_trigger_level: float = 0.0
     normal_repeat_rearmed: bool = False
+    normal_repeat_peak_price: float = 0.0
+    normal_alert_repeat_peak_price: float = 0.0
     dynamic_last_trigger_price: float = 0.0
     dynamic_last_alert_price: float = 0.0
     dynamic_last_trigger_level: float = 0.0
@@ -244,6 +312,7 @@ class _Position:
     tax: float = 0.0
     net_pnl: float = 0.0
     exit_events: list[str] = field(default_factory=list)
+    indicator_exit_state: dict[str, Any] = field(default_factory=dict)
     entry_market_state: str = ""
     entry_exposure_pct: float = 0.0
     entry_reason: str = ""
@@ -264,12 +333,30 @@ def _protect_repeat_enabled(params, stage="ARM"):
 
 
 def _auto_e_active(position, params, marks, previous):
-    return bool("IND_EXIT" in position.em_modes and params.indicator_exit_policy == "AUTO"
+    from ..rules.indicator_exit import observe_exit, exit_already_filled
+    active = bool("IND_EXIT" in position.em_modes and params.indicator_exit_policy == "AUTO"
                 and crossover_signal_from_snapshots(marks, previous, prefer="SELL",
-                    sell_use_ema=params.sell_signal_use_ema, sell_use_rsi=params.sell_signal_use_rsi) == "SELL")
+                    sell_use_ema=params.sell_signal_use_ema, sell_use_rsi=params.sell_signal_use_rsi,
+                    sell_signal_require_ema_cross=params.sell_signal_require_ema_cross) == "SELL")
+    return active and not exit_already_filled(
+        observe_exit(getattr(position, "indicator_exit_state", {}), active),
+        repeat=params.indicator_exit_repeat_enabled)
 
 
-def _protect_event_ready(position, params, *, alert=False, stage="ARM", price=0.0, level=0.0):
+def _observe_arm_round(position, *, price, entry, arm_pct):
+    state = {"normal_protection_count": position.normal_count,
+             "normal_protection_done": position.normal_done,
+             "normal_alert_count": position.normal_alert_count,
+             "normal_last_trigger_price": position.normal_last_trigger_price,
+             "normal_last_alert_price": position.normal_last_alert_price,
+             "normal_repeat_peak_price": position.normal_repeat_peak_price,
+             "normal_alert_repeat_peak_price": position.normal_alert_repeat_peak_price}
+    observe_arm_repeat(state, price=price, entry=entry, arm_pct=arm_pct)
+    position.normal_repeat_peak_price = state["normal_repeat_peak_price"]
+    position.normal_alert_repeat_peak_price = state["normal_alert_repeat_peak_price"]
+
+
+def _protect_event_state(position, *, alert=False, stage="ARM"):
     prefix = "dynamic" if stage == "DYN" else "normal"
     state = {prefix + "_protection_count": getattr(position, prefix + "_count"),
              prefix + "_alert_count": getattr(position, prefix + "_alert_count"),
@@ -278,8 +365,16 @@ def _protect_event_ready(position, params, *, alert=False, stage="ARM", price=0.
              prefix + "_last_alert_price": getattr(position, prefix + "_last_alert_price"),
              prefix + "_last_trigger_level": getattr(position, prefix + "_last_trigger_level"),
              prefix + "_repeat_rearmed": getattr(position, prefix + "_repeat_rearmed")}
-    return repeat_ready(state, stage=stage, policy="ALERT" if alert else "AUTO",
-                        repeat=_protect_repeat_enabled(params, stage), price=price, level=level)
+    if stage == "ARM":
+        state[arm_repeat_peak_key("ALERT" if alert else "AUTO")] = getattr(position, arm_repeat_peak_key("ALERT" if alert else "AUTO"))
+    return state
+
+
+def _protect_event_trigger(position, params, *, alert=False, stage="ARM", level=0.0, step_pct=0.0):
+    state = _protect_event_state(position, alert=alert, stage=stage)
+    return repeat_trigger_price(state, stage=stage, policy="ALERT" if alert else "AUTO",
+                                repeat=_protect_repeat_enabled(params, stage), level=level, step_pct=step_pct,
+                                entry_price=position.avg_price)
 
 
 def _record_protect_event(position, params, *, alert, peak_profit_pct, stage="ARM", price=0.0, level=0.0):
@@ -289,13 +384,16 @@ def _record_protect_event(position, params, *, alert, peak_profit_pct, stage="AR
     setattr(position, prefix + ("_last_alert_price" if alert else "_last_trigger_price"), price)
     setattr(position, prefix + "_last_trigger_level", level)
     setattr(position, prefix + "_repeat_rearmed", False)
+    if stage == "ARM":
+        setattr(position, arm_repeat_peak_key("ALERT" if alert else "AUTO"), 0.0)
+        position.normal_trigger_price = 0.0
     if not alert:
         setattr(position, prefix + "_done", not _protect_repeat_enabled(params, stage))
     if stage == "ARM":
         peak = max(0.0, float(peak_profit_pct or 0.0))
         setattr(position, "normal_last_alert_peak_pct" if alert else "normal_last_trigger_peak_pct", peak)
         setattr(position, "normal_alert_rearm_mfe_pct" if alert else "normal_rearm_mfe_pct",
-                protect_rearm_mfe(peak, params.normal_giveback_pct))
+                params.normal_arm_pct)
 
 
 @dataclass(slots=True)
@@ -370,7 +468,7 @@ def _pending_protect_matches(
         retention_until_enabled=params.normal_retention_until_enabled,
         previous_trigger_price=position.normal_trigger_price,
     )
-    return bool(level.active and current > 0 and current <= level.trigger_price + 1e-9)
+    return bool(level.active and current > position.avg_price and current <= level.trigger_price + 1e-9)
 
 
 def _pending_protect_stage(order: _Pending) -> str:
@@ -416,8 +514,6 @@ def _pending_matches_decision(order: _Pending, raw: Any) -> bool | None:
         return True if raw.upper() == "SELL" else False
     if not isinstance(raw, dict):
         return None
-    if str(raw.get("action", "WAIT") or "WAIT").upper() != "SELL":
-        return False
     details = raw.get("details") if isinstance(raw.get("details"), dict) else {}
     current = {
         str(raw.get("event", "") or "").upper(),
@@ -435,6 +531,12 @@ def _pending_matches_decision(order: _Pending, raw: Any) -> bool | None:
     }
     current.discard("")
     requested.discard("")
+    if "INDICATOR_EXIT" in requested and details.get("indicator_exit_condition_known") is False:
+        return None
+    if str(raw.get("action", "WAIT") or "WAIT").upper() != "SELL":
+        if "INDICATOR_EXIT" in requested and "indicator_exit_active" not in details:
+            return None
+        return False
     return bool(requested & current) if requested else True
 
 
@@ -576,11 +678,14 @@ def _normal_policy_fill(
         stage = "ARM" if peak + 1e-9 >= arm_pct else "DYN"
         policy = policy_for_stage(params, stage) if params is not None else arm_policy
         prefix = "normal" if stage == "ARM" else "dynamic"
+        arm_round = bool(position is not None and stage == "ARM" and
+                         (position.normal_alert_count if policy == "ALERT" else position.normal_count))
         if position is not None:
+            _observe_arm_round(position, price=opened, entry=entry_price, arm_pct=arm_pct)
             carried_trigger = getattr(position, prefix + "_trigger_price")
         level = protect_level(
             entry_price, peak, arm_pct, giveback_pct,
-            dynamic_enabled=dynamic_enabled, sl_price=sl_price,
+            dynamic_enabled=dynamic_enabled and not arm_round, sl_price=sl_price,
             atr_pct=atr_pct, atr_multiplier=atr_multiplier,
             atr_activation_multiplier=atr_activation_multiplier,
             atr_activation_enabled=atr_activation_enabled,
@@ -589,8 +694,11 @@ def _normal_policy_fill(
             retention_until_pct=retention_until_pct,
             retention_enabled=retention_enabled,
             retention_until_enabled=retention_until_enabled,
-            previous_trigger_price=carried_trigger,
+            previous_trigger_price=0.0 if arm_round else carried_trigger,
         )
+        if arm_round:
+            level = arm_repeat_level(level, _protect_event_state(position, alert=policy == "ALERT"),
+                policy=policy, repeat=_protect_repeat_enabled(params, "ARM"), entry_price=entry_price, step_pct=giveback_pct)
         if level.active:
             carried_trigger = max(carried_trigger, level.trigger_price)
         if position is not None and level.active:
@@ -598,10 +706,17 @@ def _normal_policy_fill(
             if opened > level.trigger_price:
                 setattr(position, prefix + "_repeat_rearmed", True)
         if level.active:
-            fill = opened if 0 < opened <= level.trigger_price else level.trigger_price if 0 < low <= level.trigger_price else 0.0
-            if fill > 0 and (position is None or _protect_event_ready(
-                    position, params, alert=policy == "ALERT", stage=stage,
-                    price=fill, level=level.trigger_price)):
+            hit_level = level.trigger_price
+            if position is not None:
+                hit_level = _protect_event_trigger(
+                    position, params, alert=policy == "ALERT", stage=stage, level=level.trigger_price,
+                    step_pct=giveback_pct,
+                )
+            fill = (opened if hit_level > 0 and 0 < opened <= hit_level + 1e-9
+                    else hit_level if hit_level > 0 and 0 < low <= hit_level + 1e-9 else 0.0)
+            profit_allowed = (not arm_round or params.normal_repeat_below_arm_enabled
+                              or fill + 1e-9 >= entry_price * (1 + arm_pct / 100))
+            if fill > entry_price and profit_allowed:
                 return _NormalObservation(
                     fill if policy == "AUTO" else 0.0,
                     True,
@@ -617,6 +732,8 @@ def _normal_policy_fill(
                 )
 
         high = float(bar.get("high", 0.0) or 0.0)
+        if position is not None:
+            _observe_arm_round(position, price=high, entry=entry_price, arm_pct=arm_pct)
         if position is not None and level.active and high > level.trigger_price:
             setattr(position, prefix + "_repeat_rearmed", True)
         if high > 0:
@@ -630,7 +747,7 @@ def _normal_policy_fill(
             mfe = max(mfe, peak)
     level = protect_level(
         entry_price, peak, arm_pct, giveback_pct,
-        dynamic_enabled=dynamic_enabled, sl_price=sl_price,
+        dynamic_enabled=dynamic_enabled and not (bars and arm_round), sl_price=sl_price,
         atr_pct=atr_pct, atr_multiplier=atr_multiplier,
         atr_activation_multiplier=atr_activation_multiplier,
         atr_activation_enabled=atr_activation_enabled,
@@ -639,8 +756,11 @@ def _normal_policy_fill(
         retention_until_pct=retention_until_pct,
         retention_enabled=retention_enabled,
         retention_until_enabled=retention_until_enabled,
-        previous_trigger_price=carried_trigger,
+        previous_trigger_price=0.0 if bars and arm_round else carried_trigger,
     )
+    if bars and arm_round:
+        level = arm_repeat_level(level, _protect_event_state(position, alert=policy == "ALERT"),
+            policy=policy, repeat=_protect_repeat_enabled(params, "ARM"), entry_price=entry_price, step_pct=giveback_pct)
     return _NormalObservation(
         0.0, False, peak, armed, armed_at, mfe, level.trigger_profit_pct,
         level.activation_mfe_pct, level.effective_trail_pct,
@@ -982,6 +1102,7 @@ class BacktestEngine:
             for symbol, rows in loaded.items()
         }
         execution_by_symbol_day: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        buy_execution = _BuyExecutionCheck(rows_by_symbol, settings.symbol_exchanges)
         for symbol, rows in execution_rows.items():
             grouped: dict[str, list[dict[str, Any]]] = {}
             for row in rows:
@@ -1036,6 +1157,10 @@ class BacktestEngine:
         loss_streaks.update(carried.get("loss_streaks") or {})
         loss_locked_until: dict[str, datetime | None] = {symbol: None for symbol in managed_symbols}
         loss_locked_until.update(carried.get("loss_locked_until") or {})
+        no_compound_symbols = {symbol for symbol in settings.symbols if uses_no_compound_ledger(
+            symbol, no_compound_enabled=params.no_compound_enabled,
+            priority_capital_enabled=settings.priority_capital_enabled, priority_symbols=settings.priority_symbols,
+        )}
         capital_ledgers: dict[str, dict[str, float]] = dict(carried.get("capital_ledgers") or {})
         cycle_numbers = {symbol: 0 for symbol in managed_symbols}
         cycle_numbers.update(carried.get("cycle_numbers") or {})
@@ -1106,13 +1231,13 @@ class BacktestEngine:
             if bars:
                 for bar in bars:
                     high = float(bar.get("high", 0.0) or 0.0)
-                    if high > 0 and high >= target:
+                    if high > 0 and high + 1e-9 >= target:
                         opened = float(bar.get("open", 0.0) or 0.0)
                         return opened if opened > target else target
                 return 0.0
             high = latest_price(symbol, day, "high")
             opened = opening_price(symbol, day)
-            if high > 0 and high >= target:
+            if high > 0 and high + 1e-9 >= target:
                 return opened if opened > target else target
             return 0.0
 
@@ -1133,6 +1258,10 @@ class BacktestEngine:
             quantity = min(max(0, int(quantity)), position.quantity)
             if quantity <= 0 or price <= 0:
                 return
+            if quantity == position.quantity and daily_memory.get(position.symbol, {}).get("initialized"):
+                from ..rules.ema_memory import consume_cross
+                daily_memory[position.symbol] = consume_cross(daily_memory[position.symbol],
+                    now=datetime.fromisoformat(day).replace(tzinfo=VN_TZ), side="SELL")
             gross = price * quantity * 1000.0
             fee = gross * settings.sell_fee_rate
             tax = gross * settings.sell_tax_rate
@@ -1144,6 +1273,10 @@ class BacktestEngine:
             position.fees += fee
             position.tax += tax
             position.net_pnl += pnl
+            if event == "INDICATOR_EXIT":
+                from ..rules.indicator_exit import record_exit_fill
+                position.indicator_exit_state = record_exit_fill(position.indicator_exit_state,
+                    (details or {}).get("indicator_exit_episode", 0))
             total_fees += fee
             total_tax += tax
             sell_count += 1
@@ -1297,7 +1430,17 @@ class BacktestEngine:
                         continue
                     open_price = opening_price(symbol, day)
                     if order.side == "BUY":
-                        if not bot_slot_state(params.max_positions, settings.priority_symbols, positions, symbol)["entry_available"]:
+                        # DAILY only promises the execution date; midnight is
+                        # the daily bar label, not a historical order timestamp.
+                        rejected = buy_execution.reject(symbol, day, open_price, day)
+                        if rejected:
+                            pending.pop(symbol, None)
+                            if rejected["attempts"] == 1:
+                                signal_history.append({"symbol": symbol, "date": day, "time": rejected["time"],
+                                    "signal": "BUY", "action": "WAIT", "reason": rejected["reason"],
+                                    "details": {**order.details, "execution_rejection": dict(rejected)}})
+                            continue
+                        if not bot_slot_state(params.max_positions, config.trading_priority_symbols(settings), positions, symbol)["entry_available"]:
                             pending.pop(symbol, None)
                             continue
                         nav, stock_value = portfolio_value(day)
@@ -1314,7 +1457,7 @@ class BacktestEngine:
                             available_cash=cash,
                             fee_rate=settings.buy_fee_rate,
                         )
-                        if params.no_compound_enabled and symbol in capital_ledgers:
+                        if symbol in no_compound_symbols and symbol in capital_ledgers:
                             budget = min(budget, capital_ledgers[symbol]["available"])
                             minimum_room = min(
                                 minimum_room,
@@ -1322,7 +1465,7 @@ class BacktestEngine:
                             )
                         budget, minimum_room = _priority_budget(settings, symbol, positions, budget, minimum_room, cash,
                                                               envelope=nav * exposure / params.max_positions)
-                        if params.no_compound_enabled and symbol in capital_ledgers:
+                        if symbol in no_compound_symbols and symbol in capital_ledgers:
                             budget = min(budget, capital_ledgers[symbol]["available"])
                             minimum_room = min(minimum_room, capital_ledgers[symbol]["available"] / (1.0 + settings.buy_fee_rate))
                         sizing = size_buy_order(
@@ -1338,6 +1481,10 @@ class BacktestEngine:
                         gross = open_price * quantity * 1000.0
                         fee = gross * settings.buy_fee_rate
                         if quantity > 0 and gross + fee <= cash:
+                            if (order.details.get("ema_cross") or {}).get("session"):
+                                from ..rules.ema_memory import consume_cross
+                                daily_memory[symbol] = consume_cross(daily_memory[symbol],
+                                    now=datetime.fromisoformat(day).replace(tzinfo=VN_TZ))
                             cash -= gross + fee
                             due_index = settlement_index[day] + 2
                             settle_day = (
@@ -1400,6 +1547,9 @@ class BacktestEngine:
                         if _is_pending_protect(order) and policy_for_stage(params, _pending_protect_stage(order)) == "ALERT":
                             pending.pop(symbol, None)
                             continue
+                        if _is_pending_protect(order) and open_price <= position.avg_price:
+                            pending.pop(symbol, None)
+                            continue
                         # DAILY has no afternoon price.  On T+2 it must not use
                         # the morning Open, so it waits for the next session;
                         # REPLAY handles the legal 13:00 boundary precisely.
@@ -1407,6 +1557,11 @@ class BacktestEngine:
                             order.settlement_waited = True
                             continue
                         _start_sellable_dynamic(position, params, open_price)
+                        if (order.event == "TAKE_PROFIT" and settings.sell_wait_policy == "RECHECK"
+                                and ("TAKE_PROFIT" in position.exit_events
+                                     or open_price + 1e-9 < position.avg_price * (1 + params.take_profit_pct / 100))):
+                            pending.pop(symbol, None)
+                            continue
                         if (
                             order.settlement_waited
                             and settings.sell_wait_policy == "RECHECK"
@@ -1487,7 +1642,14 @@ class BacktestEngine:
                     continue
                 # Stop loss keeps priority; a bar that touches both is resolved
                 # pessimistically because OHLC hides which came first.
-                if "TP" in position.em_modes and params.take_profit_pct > 0:
+                if ("TP" in position.em_modes and params.take_profit_pct > 0
+                        and "TAKE_PROFIT" not in position.exit_events
+                        and not (params.take_profit_sell_pct < 100 and _auto_e_active(
+                            position, params, indicator_snapshot(
+                                history[symbol][:-1], params.buy_ema_fast, params.buy_ema_slow, params.rsi_period,
+                                sell_fast=params.sell_ema_fast, sell_slow=params.sell_ema_slow), indicator_snapshot(
+                                history[symbol][:-2], params.buy_ema_fast, params.buy_ema_slow, params.rsi_period,
+                                sell_fast=params.sell_ema_fast, sell_slow=params.sell_ema_slow)))):
                     target = position.avg_price * (1.0 + params.take_profit_pct / 100.0)
                     fill = target_fill_price(symbol, day, target)
                     if fill > 0:
@@ -1503,17 +1665,20 @@ class BacktestEngine:
                                 sell_fast=params.sell_ema_fast, sell_slow=params.sell_ema_slow,
                             ),
                             "take_profit_pct": params.take_profit_pct,
+                            "take_profit_sell_pct": params.take_profit_sell_pct,
+                            "sell_share_pct": params.take_profit_sell_pct, "sell_basis": "ORIGINAL",
                             "target_price": target,
                         }
                         if day > position.settle_date:
                             sell_position(
-                                position, round_lot_down(position.quantity), fill, day,
+                                position, sale_quantity(position.quantity, position.entry_quantity,
+                                                        params.take_profit_sell_pct / 100, "ORIGINAL"), fill, day,
                                 "TAKE_PROFIT", current_phase, signal_date=day,
                                 reason="TAKE_PROFIT", details=details,
                             )
                         else:
                             pending[symbol] = _Pending(
-                                "SELL", symbol, day, "TAKE_PROFIT", 1.0, position.trade_id,
+                                "SELL", symbol, day, "TAKE_PROFIT", params.take_profit_sell_pct / 100, position.trade_id,
                                 current_phase, settlement_waited=True,
                                 reason="TAKE_PROFIT", details=details,
                             )
@@ -1642,9 +1807,10 @@ class BacktestEngine:
                             "normal_retention_until_enabled": params.normal_retention_until_enabled,
                             "normal_dynamic_enabled": params.normal_dynamic_enabled,
                             "normal_trigger_peak_pct": position.peak_profit_pct,
-                            "normal_rearm_after_pct": protect_rearm_mfe(
-                                position.peak_profit_pct, params.normal_giveback_pct,
-                            ),
+                            "normal_rearm_after_pct": (params.normal_arm_pct if stage == "ARM" else
+                                protect_rearm_mfe(position.peak_profit_pct, params.normal_giveback_pct)),
+                            "normal_trail_basis": "PROFIT_POINTS" if stage == "ARM" else "PRICE_PERCENT",
+                            "normal_repeat_below_arm_enabled": params.normal_repeat_below_arm_enabled,
                             "peak_profit_pct": position.peak_profit_pct,
                             "execution_resolution": execution_resolution.get(symbol),
                         }
@@ -1666,7 +1832,7 @@ class BacktestEngine:
                 # symbols reached first take the free slots and the rest are
                 # told the book is full, instead of queueing an order that
                 # would be silently dropped at tomorrow's open.
-                slots = bot_slot_state(params.max_positions, settings.priority_symbols,
+                slots = bot_slot_state(params.max_positions, config.trading_priority_symbols(settings),
                                        set(positions) | {order.symbol for order in pending.values() if order.side == "BUY"}, symbol)
                 row = rows_by_symbol.get(symbol, {}).get(day)
                 if not row or not history[symbol]:
@@ -1698,7 +1864,7 @@ class BacktestEngine:
                 budget, _ = _priority_budget(settings, symbol, positions, budget,
                                               max(0.0, nav * exposure - stock_value), cash,
                                               envelope=nav * exposure / params.max_positions)
-                if params.no_compound_enabled and symbol in capital_ledgers:
+                if symbol in no_compound_symbols and symbol in capital_ledgers:
                     budget = min(budget, capital_ledgers[symbol]["available"])
                 portfolio = {
                     "nav": nav,
@@ -1712,6 +1878,7 @@ class BacktestEngine:
                     "position_quantity": position.quantity if position else 0,
                     "position": ({
                         "quantity": position.quantity,
+                        "entry_quantity": position.entry_quantity,
                         "avg_price": position.avg_price,
                         "current_price": float(row.get("close", 0.0) or 0.0),
                         "peak_profit_pct": position.peak_profit_pct,
@@ -1720,6 +1887,8 @@ class BacktestEngine:
                         "em_modes": position.em_modes,
                         "normal_protection_done": position.normal_done,
                         "normal_execution_managed": True,
+                        "indicator_exit_state": position.indicator_exit_state,
+                        "exit_events": list(position.exit_events),
                         "managed_by_app": True,
                         "managed_by_bot": True,
                     } if position else {}),
@@ -1739,6 +1908,8 @@ class BacktestEngine:
                         "details": {},
                     },
                 }, portfolio)
+                if position and "indicator_exit_state" in decision.details:
+                    position.indicator_exit_state = decision.details["indicator_exit_state"]
 
                 if (
                     settings.export_signals
@@ -1765,7 +1936,6 @@ class BacktestEngine:
                     existing and existing.side == "SELL" and existing.settlement_waited
                     and settings.sell_wait_policy == "RECHECK"
                     and position is not None
-                    and day >= position.settle_date
                 ):
                     recheck_price = float(row.get("close", 0.0) or 0.0)
                     matches = (
@@ -1786,14 +1956,13 @@ class BacktestEngine:
                     )
                     if _exit_priority(
                         decision.event or decision.reason, triggered,
-                    ) > _exit_priority(existing.event, existing.triggered_events):
+                        fraction=float(decision.quantity_fraction or 1.0),
+                    ) > _exit_priority(existing.event, existing.triggered_events, existing.fraction):
                         pending.pop(symbol, None)
                         existing = None
                 if existing:
                     continue
                 if decision.action == "BUY" and position is None and not locked:
-                    if params.buy_signal_use_ema and params.buy_signal_require_ema_cross:
-                        daily_memory[symbol].update(used=True, state="SESSION_USED")
                     pending[symbol] = _Pending(
                         "BUY", symbol, day, decision.event or decision.reason, 1.0,
                         market_state=current_phase,
@@ -1940,10 +2109,12 @@ class BacktestEngine:
                 "daily_bars": {symbol: len(rows) for symbol, rows in loaded.items()},
                 "execution_bars": {symbol: len(rows) for symbol, rows in execution_rows.items()},
                 "order_timing": "signal at daily close; fill from next session",
+                "buy_execution": buy_execution.quality(),
             },
             warnings=[
                 "Tín hiệu được chốt theo nến ngày; lệnh hợp lệ khớp ở giá mở cửa phiên kế tiếp.",
                 "Không áp dụng thêm điều chỉnh chốt quyền ngoài dữ liệu giá DNSE trả về.",
+                BUY_EXECUTION_WARNING,
                 *data_warnings,
             ],
         )
@@ -2091,6 +2262,7 @@ class BacktestEngine:
                 + ". Hãy chọn HOSE/HNX/UPCOM khi import dữ liệu."
             )
         settings.symbol_exchanges = dict(symbol_exchanges)
+        buy_execution = _BuyExecutionCheck(rows_by_symbol, symbol_exchanges)
 
         history: dict[str, list[dict[str, Any]]] = {}
         warmup_sources: dict[str, str] = {}
@@ -2144,6 +2316,10 @@ class BacktestEngine:
         loss_streaks.update(carried.get("loss_streaks") or {})
         loss_locked_until: dict[str, datetime | None] = {symbol: None for symbol in managed_symbols}
         loss_locked_until.update(carried.get("loss_locked_until") or {})
+        no_compound_symbols = {symbol for symbol in settings.symbols if uses_no_compound_ledger(
+            symbol, no_compound_enabled=params.no_compound_enabled,
+            priority_capital_enabled=settings.priority_capital_enabled, priority_symbols=settings.priority_symbols,
+        )}
         capital_ledgers: dict[str, dict[str, float]] = dict(carried.get("capital_ledgers") or {})
         cycle_numbers = {symbol: 0 for symbol in managed_symbols}
         cycle_numbers.update(carried.get("cycle_numbers") or {})
@@ -2187,6 +2363,10 @@ class BacktestEngine:
             quantity = min(max(0, int(quantity)), position.quantity)
             if quantity <= 0 or price <= 0:
                 return
+            if quantity == position.quantity and session_crosses.get(position.symbol, {}).get("initialized"):
+                from ..rules.ema_memory import consume_cross
+                session_crosses[position.symbol] = consume_cross(session_crosses[position.symbol],
+                    now=datetime.fromtimestamp(stamp, VN_TZ), side="SELL")
             gross = price * quantity * 1000.0
             fee = gross * settings.sell_fee_rate
             tax = gross * settings.sell_tax_rate
@@ -2198,6 +2378,10 @@ class BacktestEngine:
             position.fees += fee
             position.tax += tax
             position.net_pnl += pnl
+            if event == "INDICATOR_EXIT":
+                from ..rules.indicator_exit import record_exit_fill
+                position.indicator_exit_state = record_exit_fill(position.indicator_exit_state,
+                    (details or {}).get("indicator_exit_episode", 0))
             total_fees += fee
             total_tax += tax
             sell_count += 1
@@ -2354,7 +2538,17 @@ class BacktestEngine:
             if not order or not fill_is_eligible(order, stamp, fallback_open=fallback_open):
                 return
             if order.side == "BUY":
-                if not bot_slot_state(params.max_positions, settings.priority_symbols, positions, symbol)["entry_available"]:
+                rejected = buy_execution.reject(symbol, day, price, iso_time(stamp))
+                if rejected:
+                    pending.pop(symbol, None)
+                    if rejected["attempts"] == 1:
+                        signal_history.append({"symbol": symbol, "date": day, "time": iso_time(stamp),
+                            "signal_time": order.created_time, "decision_time": iso_time(stamp),
+                            "signal": "BUY", "action": "WAIT", "reason": rejected["reason"],
+                            "details": {**order.details, "execution_rejection": dict(rejected)},
+                            "simulation_mode": settings.simulation_mode})
+                    return
+                if not bot_slot_state(params.max_positions, config.trading_priority_symbols(settings), positions, symbol)["entry_available"]:
                     pending.pop(symbol, None)
                     return
                 nav, stock_value = portfolio_value()
@@ -2366,7 +2560,7 @@ class BacktestEngine:
                     current_stock_value=stock_value, pending_buy_value=0.0,
                     available_cash=cash, fee_rate=settings.buy_fee_rate,
                 )
-                if params.no_compound_enabled and symbol in capital_ledgers:
+                if symbol in no_compound_symbols and symbol in capital_ledgers:
                     budget = min(budget, capital_ledgers[symbol]["available"])
                     minimum_room = min(
                         minimum_room,
@@ -2374,7 +2568,7 @@ class BacktestEngine:
                     )
                 budget, minimum_room = _priority_budget(settings, symbol, positions, budget, minimum_room, cash,
                                                       envelope=nav * exposure / params.max_positions)
-                if params.no_compound_enabled and symbol in capital_ledgers:
+                if symbol in no_compound_symbols and symbol in capital_ledgers:
                     budget = min(budget, capital_ledgers[symbol]["available"])
                     minimum_room = min(minimum_room, capital_ledgers[symbol]["available"] / (1.0 + settings.buy_fee_rate))
                 sizing = size_buy_order(
@@ -2387,6 +2581,10 @@ class BacktestEngine:
                 gross = price * quantity * 1000.0
                 fee = gross * settings.buy_fee_rate
                 if quantity > 0 and gross + fee <= cash:
+                    if (order.details.get("ema_cross") or {}).get("session"):
+                        from ..rules.ema_memory import consume_cross
+                        session_crosses[symbol] = consume_cross(session_crosses[symbol],
+                            now=datetime.fromtimestamp(stamp, VN_TZ))
                     cash -= gross + fee
                     due_index = settlement_index.get(day, 0) + 2
                     settle_day = (
@@ -2449,12 +2647,20 @@ class BacktestEngine:
             if _is_pending_protect(order) and policy_for_stage(params, _pending_protect_stage(order)) == "ALERT":
                 pending.pop(symbol, None)
                 return
+            if _is_pending_protect(order) and price <= position.avg_price:
+                pending.pop(symbol, None)
+                return
             if not stock_is_sellable_after_settlement(
                 position.settle_date, datetime.fromtimestamp(stamp, VN_TZ),
             ):
                 order.settlement_waited = True
                 return
             _start_sellable_dynamic(position, params, price)
+            if (order.event == "TAKE_PROFIT" and settings.sell_wait_policy == "RECHECK"
+                    and ("TAKE_PROFIT" in position.exit_events
+                         or price + 1e-9 < position.avg_price * (1 + params.take_profit_pct / 100))):
+                pending.pop(symbol, None)
+                return
             if (
                 order.settlement_waited and settings.sell_wait_policy == "RECHECK"
             ):
@@ -2468,6 +2674,8 @@ class BacktestEngine:
                 )
                 if matches is False:
                     pending.pop(symbol, None)
+                    return
+                if matches is None:
                     return
             quantity = sale_quantity(position.quantity, position.entry_quantity, order.fraction,
                                      order.details.get("sell_basis", "REMAINING"))
@@ -2650,7 +2858,10 @@ class BacktestEngine:
                             position = positions.get(symbol)
                         elif (
                             position and "TP" in position.em_modes and params.take_profit_pct > 0
-                            and high >= position.avg_price * (1.0 + params.take_profit_pct / 100.0)
+                            and "TAKE_PROFIT" not in position.exit_events
+                            and not (params.take_profit_sell_pct < 100
+                                     and _auto_e_active(position, params, current_indicators, previous_indicators))
+                            and high + 1e-9 >= position.avg_price * (1.0 + params.take_profit_pct / 100.0)
                         ):
                             target = position.avg_price * (1.0 + params.take_profit_pct / 100.0)
                             fill = opened if opened > target else target
@@ -2659,19 +2870,22 @@ class BacktestEngine:
                                 (fill / position.avg_price - 1.0) * 100.0,
                             )
                             _record_normal_telemetry(position, params, iso_time(stamp))
-                            details.update(take_profit_pct=params.take_profit_pct, target_price=target)
+                            details.update(take_profit_pct=params.take_profit_pct, target_price=target,
+                                           take_profit_sell_pct=params.take_profit_sell_pct,
+                                           sell_share_pct=params.take_profit_sell_pct, sell_basis="ORIGINAL")
                             if stock_is_sellable_after_settlement(
                                 position.settle_date, datetime.fromtimestamp(stamp, VN_TZ),
                             ):
                                 sell_position(
-                                    position, round_lot_down(position.quantity), fill, day,
+                                    position, sale_quantity(position.quantity, position.entry_quantity,
+                                                            params.take_profit_sell_pct / 100, "ORIGINAL"), fill, day,
                                     "TAKE_PROFIT", stamp=stamp, signal_time=iso_time(stamp),
                                     reason="TAKE_PROFIT", details=details,
                                     resolution=resolution, quality=quality,
                                 )
                             else:
                                 pending[symbol] = _Pending(
-                                    "SELL", symbol, day, "TAKE_PROFIT", 1.0, position.trade_id,
+                                    "SELL", symbol, day, "TAKE_PROFIT", params.take_profit_sell_pct / 100, position.trade_id,
                                     current_phase, settlement_waited=True, reason="TAKE_PROFIT",
                                     details=details, created_time=iso_time(stamp),
                                     source_resolution=resolution, data_quality=quality,
@@ -2800,9 +3014,10 @@ class BacktestEngine:
                                     normal_retention_until_enabled=params.normal_retention_until_enabled,
                                     normal_dynamic_enabled=params.normal_dynamic_enabled,
                                     normal_trigger_peak_pct=position.peak_profit_pct,
-                                    normal_rearm_after_pct=protect_rearm_mfe(
-                                        position.peak_profit_pct, params.normal_giveback_pct,
-                                    ),
+                                    normal_rearm_after_pct=(params.normal_arm_pct if stage == "ARM" else
+                                        protect_rearm_mfe(position.peak_profit_pct, params.normal_giveback_pct)),
+                                    normal_trail_basis="PROFIT_POINTS" if stage == "ARM" else "PRICE_PERCENT",
+                                    normal_repeat_below_arm_enabled=params.normal_repeat_below_arm_enabled,
                                     peak_profit_pct=position.peak_profit_pct,
                                 )
                                 if quantity > 0 and stock_is_sellable_after_settlement(
@@ -2844,7 +3059,7 @@ class BacktestEngine:
                     if until and not locked:
                         loss_streaks[symbol] = 0
                         loss_locked_until[symbol] = None
-                    slots = bot_slot_state(params.max_positions, settings.priority_symbols,
+                    slots = bot_slot_state(params.max_positions, config.trading_priority_symbols(settings),
                                            set(positions) | {item.symbol for item in pending.values() if item.side == "BUY"}, symbol)
                     exposure = params.exposure.get(current_phase, 0.0)
                     budget = order_budget(
@@ -2854,7 +3069,7 @@ class BacktestEngine:
                     budget, _ = _priority_budget(settings, symbol, positions, budget,
                                                   max(0.0, nav * exposure - stock_value), cash,
                                                   envelope=nav * exposure / params.max_positions)
-                    if params.no_compound_enabled and symbol in capital_ledgers:
+                    if symbol in no_compound_symbols and symbol in capital_ledgers:
                         budget = min(budget, capital_ledgers[symbol]["available"])
                     rule_context = {
                         "symbol": symbol,
@@ -2881,16 +3096,21 @@ class BacktestEngine:
                         "position_quantity": position.quantity if position else 0,
                         "position": ({
                             "quantity": position.quantity, "avg_price": position.avg_price,
+                            "entry_quantity": position.entry_quantity,
                             "current_price": float(partial["close"]),
                             "peak_profit_pct": position.peak_profit_pct,
                             "sellable": stock_is_sellable_after_settlement(position.settle_date, now),
                             "is_reentry": position.is_reentry, "em_modes": position.em_modes,
                             "normal_protection_done": position.normal_done,
                             "normal_execution_managed": True,
+                            "indicator_exit_state": position.indicator_exit_state,
+                            "exit_events": list(position.exit_events),
                             "managed_by_app": True, "managed_by_bot": True,
                         } if position else {}),
                     }
                     decision = rule.evaluate(rule_context, portfolio_context)
+                    if position and "indicator_exit_state" in decision.details:
+                        position.indicator_exit_state = decision.details["indicator_exit_state"]
                     next_filters = {}
                     if params.buy_window_enabled or params.buy_confirmation_enabled:
                         next_filters, decision = apply_buy_filters(
@@ -2938,9 +3158,6 @@ class BacktestEngine:
                         existing and existing.side == "SELL" and existing.settlement_waited
                         and settings.sell_wait_policy == "RECHECK"
                         and position is not None
-                        and stock_is_sellable_after_settlement(
-                            position.settle_date, datetime.fromtimestamp(stamp, VN_TZ),
-                        )
                     ):
                         matches = (
                             _pending_protect_matches(
@@ -2957,15 +3174,13 @@ class BacktestEngine:
                         triggered = details.get("triggered_events", [])
                         if _exit_priority(
                             decision.event or decision.reason, triggered,
-                        ) > _exit_priority(existing.event, existing.triggered_events):
+                            fraction=float(decision.quantity_fraction or 1.0),
+                        ) > _exit_priority(existing.event, existing.triggered_events, existing.fraction):
                             pending.pop(symbol, None)
                             existing = None
                     if existing:
                         continue
                     if decision.action == "BUY" and position is None and not locked:
-                        if (details.get("ema_cross") or {}).get("session"):
-                            session_crosses[symbol]["used"] = True
-                            session_crosses[symbol]["state"] = "SESSION_USED"
                         pending[symbol] = _Pending(
                             "BUY", symbol, day, decision.event or decision.reason, 1.0,
                             market_state=current_phase, reason=decision.reason, details=details,
@@ -3086,6 +3301,7 @@ class BacktestEngine:
         }
         warnings = [
             "REPLAY không có bid/ask, order book, trượt giá hoặc thanh khoản khớp lệnh.",
+            BUY_EXECUTION_WARNING,
             "Không biết thứ tự High/Low trong cùng một nến; khi SL và TP cùng chạm, SL được ưu tiên.",
         ]
         if fallback_days:
@@ -3114,6 +3330,7 @@ class BacktestEngine:
                 "symbol_exchanges": symbol_exchanges,
                 "fallback_count": len(fallback_days),
                 "order_timing": "signal after source close; fill at next eligible source open",
+                "buy_execution": buy_execution.quality(),
             },
             warnings=warnings,
         )

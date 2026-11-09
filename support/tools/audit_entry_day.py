@@ -15,6 +15,7 @@ from viking_v2.backtest.data import normalize_ohlc
 from viking_v2.backtest.entry_audit import audit_entry_day
 from viking_v2.connections.dnse.client import DNSEClient
 from viking_v2.services.signal_trace import export_trace
+from viking_v2.services.account_layout import account_file
 from viking_v2.trading.market import VN_TZ
 
 
@@ -34,7 +35,7 @@ def main() -> int:
         parser.error("Dùng --allow-api để xác nhận chỉ đọc lịch sử DNSE.")
     root = config.account_root(args.account)
     settings = config.load_settings(args.account)
-    cache = json.loads((root / "market_bars.json").read_text(encoding="utf-8-sig"))
+    cache = json.loads(account_file(root, "market_bars.json").read_text(encoding="utf-8-sig"))
     symbol = args.symbol.strip().upper()
     cached_daily = cache.get("symbols", {}).get(symbol, [])
     start = int(datetime.combine(args.date, datetime.min.time(), VN_TZ).timestamp())

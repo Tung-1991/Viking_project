@@ -4,28 +4,28 @@ import math
 import time
 from typing import Any
 
-COL_GREEN = "#22C55E"
-COL_RED = "#EF4444"
-COL_GRAY = "#3A3F47"
-COL_WARN = "#F59E0B"
-COL_SETTLEMENT_BG = "#39254F"
-COL_SETTLEMENT_TEXT = "#E9D5FF"
-COL_RUNNING_SELECTED = "#334155"
-COL_BUY_REFERENCE_BG = "#42351B"
-COL_BUY_REFERENCE_TEXT = "#FDE68A"
-COL_BUY_ARMED_BG = "#164E45"
-COL_BUY_ARMED_TEXT = "#CCFBF1"
-COL_BUY_HISTORY_BG = "#2B3038"
-COL_BUY_HISTORY_TEXT = "#B9C1CC"
-COL_TEXT = "#F2F4F7"
-COL_MUTED = "#C5CBD4"
-COL_SURFACE = "#181B20"
-COL_SURFACE_2 = "#22262D"
-COL_BORDER = "#30353D"
-COL_PREVIEW_TEXT = "#D6DAE1"
+COL_GREEN = "#15803D"
+COL_RED = "#DC2626"
+COL_GRAY = "#DBEAFE"
+COL_WARN = "#B45309"
+COL_SETTLEMENT_BG = "#F3E8FF"
+COL_SETTLEMENT_TEXT = "#6B21A8"
+COL_RUNNING_SELECTED = "#1D4ED8"
+COL_BUY_REFERENCE_BG = "#FEF3C7"
+COL_BUY_REFERENCE_TEXT = "#92400E"
+COL_BUY_ARMED_BG = "#CCFBF1"
+COL_BUY_ARMED_TEXT = "#115E59"
+COL_BUY_HISTORY_BG = "#E2E8F0"
+COL_BUY_HISTORY_TEXT = "#475569"
+COL_TEXT = "#172B4D"
+COL_MUTED = "#475569"
+COL_SURFACE = "#FFFFFF"
+COL_SURFACE_2 = "#F1F5F9"
+COL_BORDER = "#CBD5E1"
+COL_PREVIEW_TEXT = "#334155"
 # Neutral titles/keys stay subordinate to actionable values and status colours.
 # It remains below COL_TEXT while keeping keys easy to distinguish from the panel.
-COL_TITLE = "#BABEC5"
+COL_TITLE = "#475569"
 FONT_BOLD = ("Segoe UI", 14)
 FONT_PREVIEW_TITLE = ("Segoe UI", 14, "bold", "italic")
 FONT_PREVIEW_VALUE = ("Cascadia Mono", 14)
@@ -37,6 +37,20 @@ def _order_form_key(subject: Any) -> tuple[str, ...]:
         str(getattr(subject, name).get()) if hasattr(subject, name) else ""
         for name in ("mode", "symbol", "order_type", "quantity", "price", "sl", "tp")
     )
+
+
+def short_order_reason(reason: str) -> str:
+    return {
+        "VỐN ĐÃ GIỮ CHO PRIORITY": "GIỮ VỐN",
+        "THIẾU VỐN SAU KHI GIỮ PRIORITY": "GIỮ VỐN",
+        "HẾT HẠN MỨC MÃ": "HẾT HẠN MỨC",
+        "HẠN MỨC CHƯA ĐỦ 100 CP": "CHƯA ĐỦ 100 CP",
+        "VỐN AUTO CHƯA ĐỦ 100 CP": "CHƯA ĐỦ 100 CP",
+        "CHỜ TIỀN TÀI KHOẢN": "CHỜ TÀI KHOẢN",
+        "CHỜ GIÁ TRẦN TÍNH KL": "CHỜ GIÁ TRẦN",
+        "TIỀN KHẢ DỤNG = 0": "TIỀN = 0",
+        "P1 CHƯA CHO PHÉP MUA": "P1 CHẶN",
+    }.get(reason, reason)
 
 
 def _active_order_notice(subject: Any) -> dict[str, Any]:
@@ -55,8 +69,8 @@ def _render_order_notice(subject: Any) -> None:
     if not notice:
         return
     badge, background, foreground = (
-        ("CHỜ", "#4A3B16", "#FFF3B0") if notice.get("level") == "WARNING"
-        else ("CHẶN", "#5A1E1E", "#FFCDD2")
+        ("CHỜ", "#FEF3C7", "#92400E") if notice.get("level") == "WARNING"
+        else ("CHẶN", "#FEE2E2", "#991B1B")
     )
     label = getattr(subject, "preview_status_reason", None)
     if label is not None:

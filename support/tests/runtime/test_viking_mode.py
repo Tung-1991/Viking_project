@@ -1,0 +1,146 @@
+"""Production Viking capability checks; all brokers/transports are local fakes."""
+from copy import deepcopy
+import os
+from pathlib import Path
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+from viking_v2 import config
+from viking_v2.connections.dnse.client import DNSEClient
+from viking_v2.connections.dnse.paper import PaperBroker
+from viking_v2.connections.telegram import SignalTelegramService
+from viking_v2.models import OrderIntent, RuntimeConfig
+from viking_v2.storage import JSONLineJournal
+from viking_v2.trading.execution import ExecutionService
+from viking_v2.trading.orders import OrderQueue
+
+
+def test_viking_cannot_restore_live_mode_or_ui_bypass_from_old_settings():
+    assert config.VIKING_MODE is True
+    settings = config.AppSettings(paper_mode=False)
+    rules = deepcopy(settings.rule_parameters)
+    assert settings.normalize().paper_mode is True
+    assert settings.rule_parameters == rules
+    raw = {"watchlist": ["MSN"], "paper_mode": False,
+           "ema_cross_overrides": {"REAL|MSN": "old-bypass"}}
+    runtime = RuntimeConfig.from_dict(raw)
+    assert runtime.paper_mode is True and not runtime.ema_cross_overrides
+    runtime.paper_mode = False
+    assert runtime.to_dict()["paper_mode"] is True
+
+
+@pytest.mark.parametrize("operation", ["place", "replace", "cancel"])
+def test_viking_rejects_live_operations_even_with_a_valid_token(monkeypatch, operation):
+    client = DNSEClient(api_key="test", api_secret="test", account_no="test")
+    client.trading_token = "local-token"
+    client.trading_token_expires_at = 10**12
+    monkeypatch.setattr(client, "has_trading_token", lambda: True)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Viking must reject before any broker I/O")
+    monkeypatch.setattr(client, "_request", forbidden)
+    monkeypatch.setattr(client, "get_order_detail", forbidden)
+    monkeypatch.setattr(client, "cash_package", forbidden)
+    intent = OrderIntent.create("MSN", "BUY", 100, "LO", limit_price=70, execution_mode="REAL")
+    result = (client.place_order(intent) if operation == "place" else
+              client.replace_order("old", price=70, quantity=100) if operation == "replace" else
+              client.cancel_order("old"))
+    assert not result.ok and result.error == config.REAL_DISABLED
+    assert not intent.details.get("broker_post_attempted")
+
+
+@pytest.mark.parametrize("method,path", [("POST", "/accounts/test/orders"),
+    ("PUT", "/accounts/test/orders/old"), ("DELETE", "/accounts/test/orders/old"),
+    ("POST", "/registration/send-email-otp"), ("POST", "/registration/trading-token")])
+def test_viking_transport_rejects_mutation_before_network(monkeypatch, method, path):
+    client = DNSEClient(api_key="test", api_secret="test", account_no="test")
+    def forbidden(*args, **kwargs):
+        raise AssertionError("No broker network request is allowed")
+    monkeypatch.setattr(client.session, "request", forbidden)
+    assert client._request(method, path) == (False, None, 403, config.REAL_DISABLED)
+
+
+def test_viking_execution_rejects_new_and_restored_live_orders(tmp_path):
+    class ForbiddenBroker:
+        def __getattr__(self, name):
+            raise AssertionError("Live broker accessed: " + name)
+    paper = PaperBroker(tmp_path / "paper.json", initial_balance=100_000_000)
+    queue = OrderQueue(tmp_path / "orders.json")
+    engine = ExecutionService(ForbiddenBroker(), paper, queue, JSONLineJournal(tmp_path / "journal.jsonl"))
+    intent = OrderIntent.create("MSN", "BUY", 100, "LO", limit_price=70, execution_mode="REAL")
+    assert engine.submit(intent).status == "REJECTED"
+    restored = OrderIntent.create("MSN", "SELL", 100, "LO", limit_price=70, execution_mode="REAL")
+    queue.add(restored)
+    assert engine.process_due(phase="OPEN", execution_mode="REAL") == []
+    assert engine.reconcile_working("REAL") == []
+    assert engine.account_snapshot("REAL", force=True) == ({}, [], [])
+    assert engine.reconcile_external_sells([], []) == []
+    assert engine.account_snapshot("PAPER")[0] == paper.get_balance()
+
+
+def test_viking_brand_preserves_message_lines_and_progress_receipts():
+    class Transport:
+        def __init__(self): self.sent, self.edited = [], []
+        def send_message(self, chat, text): self.sent.append(text); return {"message_id": 7}
+        def edit_message(self, chat, message, text): self.edited.append(text); return {"message_id": message}
+    transport = Transport()
+    service = SignalTelegramService(transport, chat_id="local")
+    original = "MSN PAPER · TÍN HIỆU BUY\nGiá 70.000đ"
+    assert service._send(original)
+    assert len(transport.sent[0].splitlines()) == len(original.splitlines())
+    assert transport.sent[0].startswith("VIKING · MÔ PHỎNG | ")
+    receipt = {}
+    assert service._send_progress(original, message_id=7, new_message=False, receipt=receipt)
+    assert receipt["message_id"] == 7
+    assert transport.edited[0].endswith(original)
+    assert service._viking_text(transport.edited[0]) == transport.edited[0]
+
+
+def test_viking_dashboard_is_paper_only_and_rule_is_inaccessible(tmp_path):
+    root = Path(__file__).resolve().parents[3]
+    script = textwrap.dedent('''
+        import os, socket, subprocess, tempfile
+        from pathlib import Path
+        import dotenv
+        dotenv.load_dotenv = lambda *a, **k: False
+        for key in list(os.environ):
+            if key.startswith(('DNSE_', 'TELE_', 'TELEGRAM_')): os.environ.pop(key)
+        def forbidden(*a, **k): raise AssertionError('Unexpected network/service')
+        socket.socket.connect = socket.socket.connect_ex = socket.create_connection = forbidden
+        subprocess.Popen = forbidden
+        import customtkinter as ctk
+        ctk.set_appearance_mode('Light')
+        from viking_v2 import config
+        config.RUNTIME_ROOT = Path(os.environ['VIKING_UI_TMP'])
+        config.ACCOUNTS_ROOT = config.RUNTIME_ROOT / 'accounts'
+        from viking_v2.dashboard.window import VikingApp
+        for method in ('_start_services','_poll_runtime','_process_orders','_refresh_snapshots'):
+            setattr(VikingApp, method, lambda self: None)
+        app = VikingApp(account_id='PAPER')
+        try:
+            app.update_idletasks()
+            assert app.title().startswith('VIKING')
+            assert app.mode.get() == 'PAPER'
+            assert set(app.trees) == {'PAPER'}
+            assert not getattr(app, 'rule_button', None)
+            assert not app.preview_ema_override.winfo_manager()
+            assert app._rule_preload_after is None
+            app._rule_settings(); app._preload_rule_settings()
+            assert app._rule_settings_popup is None
+            assert app.cget('fg_color') == '#F4F7FB'
+            from viking_v2.connections.window import ConnectionPopup
+            popup = ConnectionPopup(app, app.settings, 'PAPER', app.real, lambda: None)
+            app.update_idletasks()
+            assert not popup.otp_card.winfo_manager()
+            popup._close()
+            print('VIKING_UI_OK')
+        finally:
+            app.close()
+    ''')
+    result = subprocess.run([sys.executable, "-c", script], cwd=root,
+        env={**os.environ, "VIKING_UI_TMP": str(tmp_path), "PYTHONIOENCODING": "utf-8"},
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "VIKING_UI_OK" in result.stdout

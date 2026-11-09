@@ -335,6 +335,22 @@ def is_working_day(
     known = {str(item)[:10] for item in working_dates}
     return value.isoformat() in known
 
+def history_working_dates(working_dates, bars, now):
+    """Extend a forward-only calendar with past sessions proved by daily bars."""
+    if working_dates is None:
+        return None
+    known = {str(item)[:10] for item in working_dates}
+    first = min(known) if known else now.date().isoformat()
+    for row in bars:
+        try:
+            day = datetime.fromtimestamp(float(row["time"]), VN_TZ).date()
+            if day <= now.date() and day.isoformat() < first and float(row["close"]) > 0:
+                known.add(day.isoformat())
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+    return sorted(known)
+
+
 def previous_working_day(ex_date: str | date | datetime, working_dates: Iterable[str] | None = None) -> date:
     current = _as_date(ex_date) - timedelta(days=1)
     for _index in range(370):

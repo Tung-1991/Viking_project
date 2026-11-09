@@ -55,7 +55,8 @@ def audit_entry_day(symbol: str, day: date, daily: list[dict], intraday: list[di
         rows = [*base, dict(running)]
         current = marks(rows)
         arguments = {"buy_use_ema": params.buy_signal_use_ema, "buy_use_rsi": params.buy_signal_use_rsi,
-                     "sell_use_ema": params.sell_signal_use_ema, "sell_use_rsi": params.sell_signal_use_rsi}
+                     "sell_use_ema": params.sell_signal_use_ema, "sell_use_rsi": params.sell_signal_use_rsi,
+                     "sell_signal_require_ema_cross": params.sell_signal_require_ema_cross}
         level_signal = crossover_signal_from_snapshots(current, previous, buy_signal_require_ema_cross=False, **arguments)
         cross_signal = crossover_signal_from_snapshots(current, previous, buy_signal_require_ema_cross=True, **arguments)
         selected = cross_signal if params.buy_signal_require_ema_cross else level_signal

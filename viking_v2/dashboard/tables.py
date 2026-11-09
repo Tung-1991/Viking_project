@@ -1,23 +1,26 @@
 from __future__ import annotations
 
 from datetime import datetime
+from copy import deepcopy
 import math
 import time
 import tkinter as tk
-from tkinter import font as tkfont
 from tkinter import ttk
 from typing import Any
 from customtkinter.windows.widgets.scaling.scaling_tracker import ScalingTracker
 
 from .. import config
 from ..services.runtime import recent_ui_logs
-from ..trading.orders import CLAIMABLE_STATUSES, FINAL_STATUSES, LOCALLY_CONTROLLABLE_STATUSES
+from ..services.position_break_even import position_break_even
+from ..trading.orders import CLAIMABLE_STATUSES, FINAL_STATUSES, LOCALLY_CONTROLLABLE_STATUSES, retained_sell_result
 from ..trading.market import VN_TZ
-from ..trading.buy_watch import watch_visible, watch_armable, submitted_day
+from ..trading.buy_watch import watch_visible, watch_armable, submitted_day, dismissible_buy_result
 from ..trading.portfolio import account_price
 from ..trading.validation import decision_is_fresh, decisions_for_mode
 from .view import _compact_vnd, _display_price, _number, _price_unit
-from .account_money import displayed_account_snapshot
+from .account_money import account_valuation_quotes, displayed_account_snapshot, quote_time_hint
+from .position_value import position_mark
+from .ui_compat import NativeFontMetrics
 
 
 RUNNING_COLUMNS = (
@@ -40,7 +43,7 @@ RUNNING_HEADERS = {
     "Targets": "SL / TP / PROTECT",
     "CostInfo": "Phí mua / bán",
     "RR": "Rủi ro/Kỳ vọng (%)",
-    "PnL_MAE_MFE": "PnL · MAE / MFE",
+    "PnL_MAE_MFE": "PnL giữ / chốt · MAE / MFE",
     "Status": "Trạng thái",
     "Bot": "BOT",
     "Override": "Override",
@@ -49,29 +52,31 @@ RUNNING_HEADERS = {
 RUNNING_WIDTHS = {
     "Ticket": 170,
     "Time": 150,
-    "Order": 245,
-    "Targets": 270,
-    "CostInfo": 125,
+    "Order": 240,
+    "Targets": 285,
+    "CostInfo": 145,
     "RR": 310,
-    "PnL_MAE_MFE": 270,
-    "Status": 520,
-    "Bot": 85,
-    "Override": 80,
-    "STT": 52,
+    "PnL_MAE_MFE": 250,
+    "Status": 500,
+    "Bot": 100,
+    "Override": 76,
+    "STT": 40,
 }
-RUNNING_FONT = ("Segoe UI", 14)
-RUNNING_HEADING_FONT = ("Segoe UI", 14, "bold")
-RUNNING_COLUMN_PADDING = 20
+RUNNING_FONT = ("Segoe UI", 12)
+RUNNING_HEADING_FONT = ("Segoe UI", 12, "bold")
+# Canvas text reserves 8px per side plus its 2px column rule.
+RUNNING_COLUMN_PADDING = 18
 # Measure representative cells with the same font that operators see. In
 # particular, PNL/MAE/MFE must have room for all three amounts and percentages.
 RUNNING_SAMPLES = {
     "Ticket": "#b7d6775a40d9",
     "Time": "13/10/2026 14:09:45",
-    "Order": "BUY HDB · KL 600 @ 23,150\nREAL · BOT · 13/10 14:09\nARM 24,236 · START 22,939",
-    "Targets": "SL -3.5% -317.1K @ 21,857\nTP +7% +634.2K @ 24,236\nPROTECT DYN 23,046 · ALERT",
-    "CostInfo": "MUA ~16.3K\nBÁN ~16.7K",
+    "Order": "BUY HDB · KL 400/600 @ 23,150 · 9.26tr\nREAL · BOT · 13/10 14:09\nARM 24,236 · START 22,939",
+    "Targets": "SL -3.5% -317.1K @ 21,857\nTP +7% +634.2K @ 24,236\nPROTECT ARM CHỜ DỮ LIỆU · AUTO",
+    "CostInfo": "ĐÃ GHI 16.3K + THIẾU PHÍ\nBÁN DỰ KIẾN ~10.6K\nTHIẾU PHÍ THỰC THU",
+    "Bot": "Chưa bật mua",
     "RR": "R 3.50% · E 7.00% · 1:2.00",
-    "PnL_MAE_MFE": "PnL +300.0K (+2.21%)\nMAE -0.88% · 22,450 · -80.0K\nMFE +3.53% · 23,450 · +320.0K",
+    "PnL_MAE_MFE": "PnL GIỮ ▼-200,000đ (-2.21%) · TRƯỚC PHÍ\nMAE GIÁ -2.21% · 22,150 · QĐ -200,000đ\nMFE GIÁ +3.53% · 23,450 · QĐ +320,000đ",
     "Status": "BÁN ĐƯỢC 400 CP · CHỜ VỀ 100 CP · 15/10 13:00 · CÒN 1g20p\nARM AUTO: CHỜ 76,398 · DYN ALERT: START 72,374 · E AUTO: CHỜ\nGIỮ 72%: 23,046 · ATR TRAIL: 22,769 · Cách mốc 54đ/CP",
 }
 RUNNING_ANCHORS = {
@@ -94,6 +99,11 @@ def _trade_money(value: float, *, signed: bool = False) -> str:
     return f"{float(value) / 1000:+,.1f}K" if signed else f"{float(value) / 1000:,.1f}K"
 
 
+def _pnl_money(value: float) -> str:
+    # Round only at presentation, never the break-even price used in the math.
+    return f"{round(value):+,}đ"
+
+
 def _running_scale(root) -> float:
     try:
         return ScalingTracker.get_widget_scaling(root)
@@ -108,11 +118,12 @@ def running_font(root, *, heading=False) -> tuple:
 
 
 def running_row_height(root) -> int:
-    return max(round(56 * _running_scale(root)),
-               tkfont.Font(root=root, font=running_font(root)).metrics("linespace") * 3 + round(8 * _running_scale(root)))
+    return max(round(52 * _running_scale(root)),
+               NativeFontMetrics(root, running_font(root)).metrics("linespace") * 3 + round(8 * _running_scale(root)))
 
 
-def _order_caption(mode: str, source: str, side: str, symbol: str, quantity: int, price: str, opened: str) -> str:
+def _order_caption(mode: str, source: str, side: str, symbol: str, quantity: int, price: str, opened: str,
+                   *, notional: float | None = None, entry_quantity: int | None = None) -> str:
     source = source.replace("EXTERNAL_DNSE", "DNSE").replace("MANUAL_APP", "TAY")
     clock = str(opened or "")
     for pattern in ("%d/%m/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
@@ -121,11 +132,110 @@ def _order_caption(mode: str, source: str, side: str, symbol: str, quantity: int
             break
         except ValueError:
             continue
-    return (f"{side} {symbol} · KL {quantity:,} @ {price}\n{mode} · {source}"
+    money = " · " + _compact_vnd(notional).replace(" tr", "tr") if notional is not None and math.isfinite(notional) and notional > 0 else ""
+    quantity_text = f"{quantity:,}/{entry_quantity:,}" if entry_quantity is not None else f"{quantity:,}"
+    return (f"{side} {symbol} · KL {quantity_text} @ {price}{money}\n{mode} · {source}"
             + (f" · {clock}" if clock and clock not in {"--", "None"} else ""))
 
 
 class DashboardTablesMixin:
+    def _running_sell_results(self, local_items, cycles, visible_items=None):
+        """Load/project accounting in the existing IO worker, never block Tk."""
+        from .sell_pnl import sell_pnl_projection
+        sales = [item for item in (local_items if visible_items is None else visible_items) if item.side == "SELL" and item.filled_quantity > 0]
+        if not sales:
+            self._running_pnl_requested_key = None
+            return {}, False
+        trade_ids = {item.trade_id for item in sales}
+        parents = [cycle for cycle in cycles if cycle.id in trade_ids]
+        key = repr(([item.to_dict() for item in sales], [cycle.to_dict() for cycle in parents],
+                    getattr(self, '_statement_revision', 0)))
+        self._running_pnl_requested_key = key
+        cached = getattr(self, "_running_pnl_values", {}) if getattr(self, "_running_pnl_value_key", None) == key else {}
+        reader = getattr(getattr(self, "daily_fees", None), "history", None)
+        executor, post_ui = getattr(self, "_io_executor", None), getattr(self, "_post_ui", None)
+        if not sales or reader is None or executor is None or not callable(post_ui) or not getattr(self, "running", True):
+            return cached, False
+        now = time.monotonic()
+        if getattr(self, "_running_pnl_busy", False) or (
+                getattr(self, "_running_pnl_job_key", None) == key and now - getattr(self, "_running_pnl_started", 0) < 5):
+            return cached, getattr(self, "_running_pnl_busy", False)
+        self._running_pnl_busy = True
+        self._running_pnl_job_key, self._running_pnl_started = key, now
+        items, parents = deepcopy(local_items), deepcopy(parents)
+        broker = {mode: deepcopy([*displayed_account_snapshot(self, mode)[2],
+            *(getattr(self, "histories", {}).get(mode) or []),
+            *(getattr(self, "_running_pnl_broker", []) if mode == "REAL" else [])]) for mode in self.trees}
+        real = getattr(self, "real", None)
+        history_loader = getattr(real, "get_order_history_with_costs", None) or getattr(real, "get_order_history", None)
+        can_load_history = (any(item.execution_mode == "REAL" for item in sales) and callable(history_loader)
+                            and now - getattr(self, "_running_pnl_history_attempt", -60) >= 60)
+        if can_load_history:
+            self._running_pnl_history_attempt = now
+
+        def work():
+            journal = reader.read_all()
+            from .statement_import import statement_broker_rows
+            if 'REAL' in broker:
+                broker['REAL'] = statement_broker_rows(self, journal, broker['REAL'], parents, items)
+            values = sell_pnl_projection(journal, broker, parents, items)
+            extra = None
+            real_sales = [item for item in sales if item.execution_mode == "REAL"]
+            if can_load_history and any(("REAL", item.id) not in values or values["REAL", item.id]["pending"] for item in real_sales):
+                relevant = {item.trade_id for item in real_sales}
+                start = min((cycle.opened_at for cycle in parents if cycle.id in relevant and cycle.opened_at > 0),
+                            default=min(item.created_at for item in real_sales))
+                try:
+                    extra = list(history_loader(datetime.fromtimestamp(start, VN_TZ).date().isoformat(),
+                                                datetime.now(VN_TZ).date().isoformat()) or [])
+                    broker["REAL"] = statement_broker_rows(self, journal, [*broker.get("REAL", []), *extra], parents, items)
+                    values = sell_pnl_projection(journal, broker, parents, items)
+                except Exception:
+                    pass  # Keep known price results; an API failure is not a zero fee.
+            return values, extra
+
+        def completed(future):
+            try:
+                values, extra = future.result()
+            except Exception:
+                values, extra = {}, None
+            def apply():
+                self._running_pnl_busy = False
+                if not getattr(self, "running", True) or self._running_pnl_requested_key != key:
+                    return
+                self._running_pnl_values, self._running_pnl_value_key = values, key
+                if extra is not None:
+                    self._running_pnl_broker = extra
+                self._render_tables()
+            post_ui(apply)
+        try:
+            executor.submit(work).add_done_callback(completed)
+        except RuntimeError:
+            self._running_pnl_busy = False
+            return cached, False
+        return cached, True
+
+    @staticmethod
+    def _fit_running_columns(tree: ttk.Treeview) -> None:
+        """Keep readable widths; use horizontal scrolling instead of squeezing."""
+        # Unmapped trees must keep their requested size; fitting them to their
+        # own request can repeatedly shrink the surrounding layout.
+        if tree.winfo_width() <= 1 or not tree.winfo_ismapped():
+            return
+        shown = tuple(tree["displaycolumns"])
+        columns = tuple(tree["columns"]) if shown == ("#all",) else shown
+        preferred = getattr(tree, "_viking_preferred_widths", {})
+        if not preferred:
+            return
+        gutter = int(tree.column("#0", "width")) if "tree" in tree.tk.splitlist(tree.cget("show")) else 0
+        available = max(0, tree.winfo_width() - gutter - 4)
+        widths = {key: preferred[key] for key in columns}
+        if "Status" in widths:
+            widths["Status"] += max(0, available - sum(widths.values()))
+        for key in columns:
+            if int(tree.column(key, "width")) != widths[key] or int(tree.column(key, "minwidth")) != preferred[key]:
+                tree.column(key, width=widths[key], minwidth=preferred[key])
+
     @staticmethod
     def _running_column_width(tree: ttk.Treeview, column: str) -> int:
         """Fit the header and representative content without reducing the font."""
@@ -133,8 +243,8 @@ class DashboardTablesMixin:
         try:
             root = tree.winfo_toplevel()
             scale = _running_scale(root)
-            heading = tkfont.Font(root=root, font=running_font(root, heading=True))
-            body = tkfont.Font(root=root, font=running_font(root))
+            heading = NativeFontMetrics(root, running_font(root, heading=True))
+            body = NativeFontMetrics(root, running_font(root))
             measured = max(heading.measure(RUNNING_HEADERS.get(column, column)),
                            *(body.measure(line) for line in RUNNING_SAMPLES.get(column, "").split("\n")))
             return max(round(configured * scale), measured + round(RUNNING_COLUMN_PADDING * scale))
@@ -190,14 +300,12 @@ class DashboardTablesMixin:
         if isinstance(tree, ttk.Treeview) and not hasattr(tree, "_viking_column_hint"):
             from .running_hints import RunningTableHint
             tree._viking_column_hint = RunningTableHint(tree, columns)
-        if isinstance(tree, ttk.Treeview) and not hasattr(tree, "_viking_override_cells"):
-            from .override_cells import OverrideCells
-            tree._viking_override_cells = OverrideCells(tree)
         if isinstance(tree, ttk.Treeview) and not hasattr(tree, "_viking_table_cells"):
             from .table_cells import RunningTableCells
             tree._viking_table_cells = RunningTableCells(tree)
         if isinstance(tree, ttk.Treeview) and not hasattr(tree, "_viking_running_scaling"):
             def rescale(*_scaling):
+                tree._viking_column_hint.hide()
                 root = tree.winfo_toplevel()
                 name = str(tree.cget("style")) or "Running.Treeview"
                 tree.configure(style=name)
@@ -206,14 +314,19 @@ class DashboardTablesMixin:
                 scale = _running_scale(root)
                 style.configure(name + ".Heading", font=running_font(root, heading=True),
                                 padding=(round(8 * scale), round(5 * scale)))
+                tree._viking_preferred_widths = {}
                 for key in columns:
                     width = DashboardTablesMixin._running_column_width(tree, key)
+                    tree._viking_preferred_widths[key] = width
                     tree.column(key, width=width, minwidth=width)
+                DashboardTablesMixin._fit_running_columns(tree)
                 tree._viking_table_cells.schedule()
             tree._viking_running_scaling = rescale
             ScalingTracker.add_widget(rescale, tree)
             tree.bind("<Destroy>", lambda event: ScalingTracker.remove_widget(rescale, tree)
                       if event.widget is tree else None, add="+")
+            tree.bind("<Configure>", lambda _event: DashboardTablesMixin._fit_running_columns(tree), add="+")
+            tree.bind("<Map>", lambda _event: DashboardTablesMixin._fit_running_columns(tree), add="+")
             rescale()
 
     @staticmethod
@@ -265,26 +378,50 @@ class DashboardTablesMixin:
     def _render_tables(self, runtime_status: dict[str, Any] | None = None) -> None:
         runtime_status = runtime_status if isinstance(runtime_status, dict) else self.bridge.read_status()
         runtime_ticks = runtime_status.get("ticks") if isinstance(runtime_status.get("ticks"), dict) else {}
+        valuation_ticks = account_valuation_quotes(runtime_status, getattr(self, "_account_close_quotes", {}))
         self._last_running_render = time.time()
         columns = RUNNING_COLUMNS
         local_by_mode = {"REAL": [], "PAPER": []}
         local_items = self.queue.list_all()
+        pending_cost_trades = set()
+        for item in local_items:
+            progress = (item.details or {}).get("broker_progress") or {}
+            if not isinstance(progress, dict):
+                continue
+            if any(isinstance(row, dict) and _number(row.get("filled")) > 0
+                   and (str(row.get("fee_known")).lower() not in {"true", "1"}
+                        or item.side == "SELL" and str(row.get("tax_known")).lower() not in {"true", "1"})
+                   for row in progress.values()):
+                pending_cost_trades.add((item.execution_mode, item.trade_id))
         if hasattr(self, "_order_log_states"):
             self._sync_order_progress(local_items)
-        for item in local_items:
-            finished = float(item.details.get("finished_at") or item.handed_off_at or item.claimed_at or item.created_at)
-            show_result = (item.status in FINAL_STATUSES - {"FILLED"}
-                           and datetime.fromtimestamp(finished, VN_TZ).date() == datetime.now(VN_TZ).date())
-            if item.status.upper() not in FINAL_STATUSES or show_result or watch_visible(item, time.time()):
-                local_by_mode[item.execution_mode].append(item)
-        # One fresh read per render, not one full ledger decode per visible row.
-        # These indexes are local display snapshots; no trading decision uses them.
-        needs_cycles = (
-            any(displayed_account_snapshot(self, mode)[1] for mode in self.trees)
-            or any(local_by_mode.values())
-        )
+        # One fresh parent snapshot per render, including old completed SELLs.
+        # Rendering this snapshot never changes trading or queue state.
+        needs_cycles = any(displayed_account_snapshot(self, mode)[1] for mode in self.trees) or bool(local_items)
         cycles = self.trade_state.list_cycles() if needs_cycles else []
         cycles_by_id = {cycle.id: cycle for cycle in cycles}
+        for item in local_items:
+            if (item.side == "BUY" and item.filled_quantity == 0 and item.status in FINAL_STATUSES
+                    and (item.details.get("buy_watch") or {}).get("dismissed_at")):
+                continue
+            finished = float(item.details.get("finished_at") or item.handed_off_at or item.claimed_at or item.created_at)
+            show_result = (item.status in FINAL_STATUSES and (item.status != "FILLED" or item.side == "SELL")
+                           and datetime.fromtimestamp(finished, VN_TZ).date() == datetime.now(VN_TZ).date())
+            # Local automatic exits cancelled by RECHECK/replacement are audit
+            # records, not working instructions. Progress was observed above;
+            # keep their queue/journal evidence without piling up dead SELLs.
+            if (item.side == "SELL" and item.source == "EM" and item.status == "CANCELLED"
+                    and item.filled_quantity == 0 and not item.broker_order_id and not item.handed_off_at):
+                show_result = False
+            if (item.status.upper() not in FINAL_STATUSES or show_result
+                    or retained_sell_result(item, cycles_by_id.get(item.trade_id)) or watch_visible(item, time.time())):
+                local_by_mode[item.execution_mode].append(item)
+        for mode, items in local_by_mode.items():
+            local_by_mode[mode] = [item for item in items if (
+                item.status != "FILLED" and not (item.side == "SELL" and item.filled_quantity > 0 and item.status in FINAL_STATUSES))
+                or retained_sell_result(item, cycles_by_id.get(item.trade_id))]
+        sell_results, pnl_loading = self._running_sell_results(local_items, cycles,
+            [item for items in local_by_mode.values() for item in items])
         active_cycles: dict[tuple[str, ...], Any] = {}
         for cycle in cycles:
             if cycle.status == "OPEN":
@@ -294,6 +431,7 @@ class DashboardTablesMixin:
         for mode, tree in self.trees.items():
             tree._viking_row_hints = {}
             tree._viking_override_rows = {}
+            tree._viking_sell_pnl = {}
             runtime_decisions = decisions_for_mode(
                 runtime_status, mode, default_paper=getattr(self.settings, "paper_mode", True),
             )
@@ -308,11 +446,12 @@ class DashboardTablesMixin:
             if tuple(tree["columns"]) != columns:
                 self._configure_tree(tree, columns)
             balance, positions, broker_orders = displayed_account_snapshot(self, mode)
+            from ..trading.position_book import position_rows, position_decision
+            positions = position_rows(positions, cycles, mode, orders=local_items)
             params = self.settings.rule_parameters if isinstance(self.settings.rule_parameters, dict) else {}
             take_profit_pct = float(params.get("take_profit_pct", 7.0) or 7.0)
             normal_tp = float(params.get("normal_arm_pct", 7.0) or 7.0)
             close_items = [item for item in local_by_mode[mode] if item.action == "CLOSE" and item.status not in FINAL_STATUSES]
-            consumed_close_ids: set[str] = set()
             position_ids: dict[str, int] = {}
 
             for index, row in enumerate(positions):
@@ -322,23 +461,12 @@ class DashboardTablesMixin:
                     continue
                 sellable = int(_number(row.get("tradeQuantity", row.get("sellableQuantity", 0))))
                 avg_price = account_price(row, row.get("costPrice", row.get("averagePrice", 0)))
-                tick = runtime_ticks.get(symbol) if isinstance(runtime_ticks.get(symbol), dict) else {}
-                tick_price = _price_unit(
-                    tick.get("price")
-                    or tick.get("lastPrice")
-                    or tick.get("matchPrice")
-                    or tick.get("expected_price")
-                    or tick.get("bid")
-                    or tick.get("ask")
-                    or 0
-                )
-                market_price = tick_price or account_price(row, row.get("marketPrice", row.get("price", 0))) or avg_price
                 trade_id = str(row.get("tradeId", row.get("positionId", "")) or "")
                 cycle = cycles_by_id.get(trade_id) if trade_id else None
                 if cycle and (cycle.execution_mode != mode or cycle.symbol != symbol):
                     cycle = None
                     trade_id = ""
-                if not cycle:
+                if not cycle and not row.get("_external_position"):
                     package_id = str(row.get("loanPackageId", "") or "")
                     key = (symbol, mode, package_id) if package_id else (symbol, mode)
                     cycle = active_cycles.get(key)
@@ -347,6 +475,10 @@ class DashboardTablesMixin:
                 from ..trading.position_controls import position_exit_params
                 params = position_exit_params(self.settings.rule_parameters, cycle)
                 metrics = self.rule_state.position_metrics(symbol, trade_id) if trade_id else {}
+                metrics["take_profit_done"] = bool(cycle and "TAKE_PROFIT" in cycle.exit_events)
+                market_price, mark_source = position_mark(symbol, row, valuation_ticks.get(symbol), metrics, now=time.time())
+                if cycle and cycle.open_quantity == quantity and cycle.avg_entry_price > 0:
+                    avg_price = cycle.avg_entry_price
                 cycle_modes = set(cycle.em_modes if cycle else [])
                 sl_enabled = bool(cycle.sl_enabled) if cycle else False
                 if not sl_enabled:
@@ -388,37 +520,74 @@ class DashboardTablesMixin:
                 buy_fee = float(fee_value) if fee_known else 0.0
                 buy_fee_text = f"PHÍ MUA {_compact_vnd(buy_fee)}"
                 if mode == "PAPER":
-                    estimated_exit_cost = market_value * (
-                        config.PAPER_SELL_FEE_RATE + config.PAPER_SELL_TAX_RATE
-                    )
+                    sell_rate = config.PAPER_SELL_FEE_RATE
+                    sell_tax_rate = config.PAPER_SELL_TAX_RATE
+                    if cycle and cycle.fees_paid > 0:
+                        buy_fee_text = f"PHÍ ĐÃ GHI {_compact_vnd(cycle.fees_paid)}"
                 else:
                     buy_rate = self._cached_fee_rate(symbol, "BUY")
                     sell_rate = self._cached_fee_rate(symbol, "SELL")
+                    # DNSE brokerFirmSellingFeeRate is commission only. Use
+                    # the same provisional tax as the reference BUY preview;
+                    # actual order fees/taxes and broker break-even stay intact.
+                    sell_tax_rate = config.DEFAULT_SELL_TAX_PCT / 100.0
                     if not fee_known and buy_rate is not None:
                         buy_fee = gross * buy_rate
-                        buy_fee_text = f"PHÍ MUA ~{_compact_vnd(buy_fee)}"
+                        buy_fee_text = f"PHÍ MUA CÒN GIỮ ~{_compact_vnd(buy_fee)}"
                     elif not fee_known:
-                        buy_fee_text = "PHÍ MUA CHỜ DNSE"
+                        buy_fee_text = "PHÍ MUA CHƯA XÁC NHẬN"
                     if cycle and cycle.fees_paid > 0:
                         buy_fee_text = f"PHÍ ĐÃ GHI {_compact_vnd(cycle.fees_paid)}"
-                    estimated_exit_cost = market_value * sell_rate if sell_rate is not None else 0.0
-                fallback_pnl = (
-                    float(cycle.net_pnl) if cycle else -abs(buy_fee)
-                ) + (market_price - avg_price) * quantity * 1000.0 - estimated_exit_cost
-                pnl = float(metrics.get("current_net_pnl", fallback_pnl) or 0.0)
-                basis = (cycle.buy_notional if cycle else 0) or _number(metrics.get("entry_notional_vnd")) or gross
+                estimated_exit_fee = market_value * sell_rate if sell_rate is not None else None
+                estimated_sell_tax = market_value * sell_tax_rate
+                estimated_exit_cost = (estimated_exit_fee + estimated_sell_tax
+                                       if estimated_exit_fee is not None else 0.0)
+                sale_cost_hint = (
+                    f"Dự kiến theo {quantity:,} CP × {_display_price(market_price)} = {market_value:,.0f}đ.\n"
+                    + (f"Phí môi giới bán dự kiến {sell_rate * 100:g}%: {estimated_exit_fee:,.0f}đ.\n"
+                       if estimated_exit_fee is not None else "Phí môi giới bán chưa có phí suất; chưa xác định tổng chi phí bán.\n")
+                    + f"Thuế bán dự kiến {sell_tax_rate * 100:g}%: {estimated_sell_tax:,.0f}đ "
+                      "(mặc định nội bộ, chưa phải thực thu).\n"
+                    + (f"Tổng bán dự kiến: {estimated_exit_cost:,.0f}đ, gồm phí môi giới và thuế.\n"
+                       if estimated_exit_fee is not None else "")
+                )
+                cost_gap = bool(mode == "REAL" and cycle and (
+                    (mode, cycle.id) in pending_cost_trades or cycle.fees_paid == 0 and not fee_known))
+                if cost_gap and (cycle.fees_paid > 0 or "~" not in buy_fee_text):
+                    buy_fee_text = (f"PHÍ ĐÃ GHI {_compact_vnd(cycle.fees_paid)} + THIẾU PHÍ"
+                                    if cycle.fees_paid > 0 else "PHÍ MUA CHƯA XÁC NHẬN")
+                unrealized = (market_price - avg_price) * quantity * 1000.0
+                # Value only remaining shares at the broker's full-precision
+                # break-even. Never add realized PnL or deduct cycle fees again.
+                break_even = position_break_even(row, mode)
+                break_even_price = break_even["price"]
+                pnl = ((market_price - break_even_price) * quantity * 1000.0
+                       if break_even_price is not None else unrealized)
+                pnl_cost_basis = "SAU PHÍ" if break_even_price is not None else "TRƯỚC PHÍ"
+                pnl_wait = "CHỜ GIÁ" if market_price <= 0 or avg_price <= 0 else (
+                    "CHỜ ĐỒNG BỘ KL" if cycle and cycle.open_quantity != quantity else "")
+                if pnl_wait:
+                    pnl = 0.0  # Neutral row styling only; never displayed as a numeric zero.
+                basis = gross
                 pnl_pct = pnl / basis * 100.0 if basis > 0 else 0.0
                 history_verified = metrics.get("price_history_verified") is True
                 history_untrusted = (metrics.get("price_history_verified") is False or (
                     "peak_profit_pct" in metrics and metrics.get("market_data_policy") != "G1_MATCH_V1"))
                 extrema_text = "MAE — · MFE —\nCHỜ XÁC MINH"
-                if history_verified:
-                    mae_pct, mfe_pct = _number(metrics.get("mae_pct")), _number(metrics.get("mfe_pct"))
+                try:
+                    mae_pct, mfe_pct = float(metrics["mae_pct"]), float(metrics["mfe_pct"])
+                    extrema_available = history_verified and math.isfinite(mae_pct) and math.isfinite(mfe_pct)
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    extrema_available = False
+                if extrema_available:
+                    if not pnl_wait:
+                        current_move = (market_price / avg_price - 1) * 100
+                        mae_pct, mfe_pct = min(0., mae_pct, current_move), max(0., mfe_pct, current_move)
                     mae_price, mfe_price = avg_price * (1 + mae_pct / 100), avg_price * (1 + mfe_pct / 100)
-                    extrema_text = (f"MAE {mae_pct:+.2f}% · {_display_price(mae_price)} · "
-                                    f"{_trade_money((mae_price - avg_price) * quantity * 1000, signed=True)}\n"
-                                    f"MFE {mfe_pct:+.2f}% · {_display_price(mfe_price)} · "
-                                    f"{_trade_money((mfe_price - avg_price) * quantity * 1000, signed=True)}")
+                    mae_money = _pnl_money((mae_price - avg_price) * quantity * 1000)
+                    mfe_money = _pnl_money((mfe_price - avg_price) * quantity * 1000)
+                    extrema_text = (f"MAE GIÁ {mae_pct:+.2f}% · {_display_price(mae_price)} · QĐ {mae_money}\n"
+                                    f"MFE GIÁ {mfe_pct:+.2f}% · {_display_price(mfe_price)} · QĐ {mfe_money}")
                 pending = max(0, quantity - sellable)
                 row_source = str(row.get("source", "") or "").upper()
                 if cycle:
@@ -447,7 +616,7 @@ class DashboardTablesMixin:
                 iid = position_key if not occurrence else f"{position_key}:ROW{occurrence}"
                 normal_enabled = "NORMAL" in cycle_modes
                 indicator_enabled = "IND_EXIT" in cycle_modes
-                decision = runtime_decisions.get(symbol) if isinstance(runtime_decisions.get(symbol), dict) else {}
+                decision = position_decision(runtime_decisions.get(symbol), trade_id) or {}
                 if (not decision_is_fresh(decision, symbol, mode)
                         or ((decision.get("details") or {}).get("trade_id")
                             and (decision.get("details") or {})["trade_id"] != trade_id)):
@@ -472,16 +641,13 @@ class DashboardTablesMixin:
                                 params.get("normal_dynamic_enabled") is False))):
                     protect_mode = "OFF"
                 protect_price = decision_details.get("normal_trigger_price")
-                pending_close = next(
-                    (
-                        item for item in close_items
-                        if item.id not in consumed_close_ids
-                        and (item.trade_id == trade_id or (not item.trade_id and item.symbol == symbol))
-                    ),
-                    None,
-                )
+                linked_sells = [item for item in close_items if trade_id and item.trade_id == trade_id and item.symbol == symbol
+                                and (not item.loan_package_id or item.loan_package_id == str(
+                                    row.get("loanPackageId", cycle.loan_package_id if cycle else "")))]
+                pending_close = next(iter(linked_sells), None)
+                cancellable_sells = [item for item in linked_sells if item.status in LOCALLY_CONTROLLABLE_STATUSES
+                    or mode == "REAL" and item.broker_order_id and item.status in {"WORKING", "PARTIAL"}]
                 if pending_close:
-                    consumed_close_ids.add(pending_close.id)
                     pending_event = str(pending_close.reason or "").upper()
                     if (
                         pending_close.status.upper() == "WAITING_SETTLEMENT"
@@ -502,6 +668,8 @@ class DashboardTablesMixin:
                 else:
                     row_tag = "position_flat"
                 pnl_icon = "▲" if pnl > 0 else "▼" if pnl < 0 else "•"
+                pnl_caption = (f"PnL {pnl_wait}" if pnl_wait else
+                               f"PnL GIỮ {pnl_icon}{_pnl_money(pnl)} ({pnl_pct:+.2f}%) · {pnl_cost_basis}")
                 risk_pct = abs(sl_pct) if sl_pct else 0.0
                 reward_pct = tp_pct if tp_price > 0 else 0.0
                 rr_text = (
@@ -513,8 +681,13 @@ class DashboardTablesMixin:
                     f"SL {sl_pct:+g}% {_trade_money((sl_price - avg_price) * quantity * 1000)} @ {_display_price(sl_price)}"
                     if sl_enabled else "SL OFF"
                 )
+                from ..rules.protection import sale_quantity
+                tp_sell_pct = float(params.get("take_profit_sell_pct", 100))
+                tp_quantity = sale_quantity(quantity, cycle.entry_quantity if cycle else quantity,
+                                            tp_sell_pct / 100, "ORIGINAL")
                 target_lines = [sl_text,
-                    (f"TP +{tp_pct:g}% +{_trade_money((tp_price - avg_price) * quantity * 1000)} @ {_display_price(tp_price)}"
+                    ("TP ĐÃ BÁN · 1 LƯỢT" if metrics["take_profit_done"] else
+                     f"TP +{tp_pct:g}% +{_trade_money((tp_price - avg_price) * tp_quantity * 1000)} @ {_display_price(tp_price)}"
                      if tp_price > 0 else "TP OFF")]
                 activation_text = ""
                 if normal_enabled:
@@ -530,7 +703,16 @@ class DashboardTablesMixin:
                     stage = str(decision_details.get("protection_stage", "ARM"))
                     floor = _number(protect_price)
                     floor_text = (_display_price(floor) if floor > 0 else "CHỜ DỮ LIỆU") if not history_untrusted else "CHỜ XÁC MINH"
-                    target_lines.append(f"PROTECT {stage} {floor_text} · {protect_mode}")
+                    if decision:
+                        target_lines.append(f"PROTECT {stage} {floor_text} · {protect_mode}")
+                    else:
+                        policies = []
+                        for branch, switch in (("ARM", "normal_arm_enabled"), ("DYN", "normal_dynamic_enabled")):
+                            policy = policy_for_stage(params, branch) if params.get(switch, True) else "OFF"
+                            if policy != "OFF" and cycle and (not cycle.auto_sell_enabled or not cycle.bot_trade_enabled):
+                                policy = "ALERT"
+                            policies.append(f"{branch} {policy}")
+                        target_lines.append("PROTECT CHỜ · " + " · ".join(policies))
                 from ..trading.position_controls import position_override_items, position_bot_cell
                 override_items = position_override_items(self.settings, cycle)
                 if override_items:
@@ -539,23 +721,33 @@ class DashboardTablesMixin:
                 status_text, status_hint = position_status(
                     symbol=symbol, mode=mode, quantity=quantity, sellable=sellable,
                     settle=row.get("settleDate"), price=market_price, entry=avg_price,
+                    break_even=break_even,
                     sl_enabled=sl_enabled, sl_price=sl_price, tp_price=tp_price, tp_pct=tp_pct,
                     params=params, decision=decision, normal_enabled=normal_enabled,
                     indicator_enabled=indicator_enabled, paused=paused, protect_mode=protect_mode,
                     normal_state=normal_state, history_untrusted=history_untrusted, pending_close=pending_close, metrics=metrics,
+                    cycle=cycle, working_dates=runtime_status.get("working_dates"),
+                    holidays=getattr(self.settings, "trading_holidays", ()),
                 )
+                if row.get("_broker_shortfall"):
+                    status_text = "\n".join(["CHỜ ĐỐI SOÁT CỔ · KHÔNG GỬI SELL", *status_text.splitlines()[1:]])
+                    status_hint = "Snapshot broker thiếu tổng cổ đã khớp; giữ từng vị thế trong sổ, chờ đối soát.\n" + status_hint
                 self._update_running_row(
                     tree, existing, row_order, iid=iid, tags=(row_tag,),
                     values=(
                         f"#{(trade_id or str(row.get('positionId', index)))[:12]}",
                         self._row_time(opened),
-                        _order_caption(mode, source, "BUY", symbol, quantity, _display_price(avg_price), self._row_time(opened))
-                        + (f"\n{activation_text}" if activation_text else ""),
+                        _order_caption(mode, source, "BUY", symbol, quantity, _display_price(avg_price), self._row_time(opened), notional=gross,
+                                       entry_quantity=cycle.entry_quantity if cycle and cycle.open_quantity == quantity and cycle.entry_quantity >= quantity else None)
+                        + (f"\nMUA {cycle.entry_quantity:,} · BÁN {cycle.sold_quantity:,} · CHỜ "
+                           f"{sum(item.remaining_quantity for item in linked_sells):,} CP ({len(linked_sells)} lệnh)"
+                           if linked_sells and cycle else f"\n{activation_text}" if activation_text else ""),
                         "\n".join(target_lines),
-                        f"{buy_fee_text.replace('PHÍ MUA', 'MUA').replace('PHÍ ĐÃ GHI', 'ĐÃ GHI')}\nBÁN "
-                        + (f"~{_trade_money(estimated_exit_cost)}" if mode == "PAPER" or sell_rate is not None else "CHỜ DNSE"),
+                        f"{buy_fee_text.replace('PHÍ MUA', 'MUA').replace('PHÍ ĐÃ GHI', 'ĐÃ GHI')}\nBÁN DỰ KIẾN "
+                        + (f"~{_trade_money(estimated_exit_cost)}" if mode == "PAPER" or sell_rate is not None else "THIẾU PHÍ SUẤT")
+                        + ("\nTHIẾU PHÍ THỰC THU" if cost_gap else ""),
                         rr_text,
-                        f"PnL {pnl_icon}{_trade_money(pnl, signed=True)} ({pnl_pct:+.2f}%)\n{extrema_text}",
+                        f"{pnl_caption}\n{extrema_text}",
                         status_text,
                         position_bot_cell(self.settings, cycle),
                         "X" if override_items else "—",
@@ -572,23 +764,63 @@ class DashboardTablesMixin:
                         period += " (bỏ nến phút chứa lúc mua)"
                     if evidence.get("pending_sessions"):
                         period += f" · Chờ nến {', '.join(evidence['pending_sessions'])}; tự tải bổ sung"
+                    if cycle and _number(evidence.get("started_at")) > cycle.opened_at:
+                        period += " · Khoảng đã tải bắt đầu sau lúc mua; chưa đại diện toàn bộ thời gian giữ"
+                if pnl_wait:
+                    pnl_breakdown = (f"Sổ khớp còn {cycle.open_quantity:,} CP; DNSE {quantity:,} CP.\n"
+                                     if cycle and cycle.open_quantity != quantity else "")
+                    pnl_breakdown += f"{pnl_wait}; chờ dữ liệu hợp lệ, không coi là hòa vốn.\n"
+                else:
+                    pnl_breakdown = (
+                        f"Đang giữ trước phí: ({_display_price(market_price)} − {_display_price(avg_price)}) × {quantity:,} CP = {_pnl_money(unrealized)}\n"
+                    )
+                    if break_even_price is not None:
+                        precise_break_even = f"{break_even_price * 1000:,.8f}".rstrip("0").rstrip(".")
+                        pnl_breakdown += (
+                            f"Giá hòa vốn {break_even['source']} dùng tính toán: {precise_break_even}đ/CP (giữ phần lẻ API).\n"
+                            f"PnL theo hòa vốn: ({_display_price(market_price)} − {precise_break_even}) × {quantity:,} CP = {_pnl_money(pnl)}\n"
+                            f"Chênh do cơ sở chi phí trong giá hòa vốn: {_pnl_money(unrealized - pnl)}.\n"
+                            "SAU PHÍ gồm chi phí bán dự kiến trong giá hòa vốn; không phải toàn bộ phí đã thu. Không trừ phí lần nữa.\n"
+                        )
+                    else:
+                        pnl_breakdown += "Chưa có giá hòa vốn hợp lệ; chỉ hiện trước phí/thuế, chưa phải PnL sau phí DNSE.\n"
+                    pnl_breakdown += (f"Vốn phần còn giữ {basis:,.0f}đ; PnL / vốn còn giữ = {pnl_pct:+.2f}%.\n"
+                                      "% do app tính trên vốn còn giữ, không phải tỷ lệ DNSE trả về.\n")
+                target_capital_hint = f"Vốn phần còn giữ {gross:,.0f}đ; SL {sl_pct:+g}% × vốn này.\n"
+                if sl_enabled:
+                    target_capital_hint += f"Lỗ tại SL: {abs((sl_price - avg_price) * quantity * 1000):,.0f}đ trước phí.\n"
                 tree._viking_row_hints[iid] = {
                     "Ticket": f"Vị thế #{trade_id}\nChuột phải → Mở bảng: sửa TP/SL, ARM/DYNAMIC/E hoặc đo lại MAE/MFE.",
                     "Order": f"{mode} · {source} · {symbol}\nMở {self._row_time(opened)}\nGiá vốn {_display_price(avg_price)} · Còn {quantity:,} CP"
+                             + f"\nTiền mua phần còn giữ: {gross:,.0f}đ, chưa gồm phí."
                              + (f"\n{activation_text}" if activation_text else "")
                              + (f"\nĐã mua {cycle.entry_quantity:,} CP · Bán khớp {cycle.sold_quantity:,} CP" if cycle else ""),
                     "Targets": f"Còn {quantity:,} CP · Lãi/lỗ tại SL/TP trước phí và trượt giá.\n"
+                               + target_capital_hint +
+                               f"TP bán {tp_sell_pct:g}% GỐC · {tp_quantity:,} CP · 1 lượt/trade.\n" +
                                f"SL {_display_price(sl_price)} ({sl_pct:+g}%) · TP {_display_price(tp_price)} ({tp_pct:+g}%)\n"
                                "ARM/START bật theo dõi (xem cột Lệnh); PROTECT là mốc giá lùi để xét bán.\n"
                                + (f"{activation_text}\n" if activation_text else "") + "\n".join(target_lines[2:]),
                     "CostInfo": "Phí đã ghi theo sổ giao dịch; ~ là ước tính, CHỜ DNSE là chưa có dữ liệu.\n"
-                                "Phí bán dự kiến không đồng nghĩa đã bán, chưa tự trừ thêm vào PnL REAL.",
-                    "Bot": "Quyền tự động của vị thế. BOT chung chỉ bật/tắt BUY mới; SL/TP/PROTECT/E theo cấu hình vị thế.",
-                    "PnL_MAE_MFE": f"PnL toàn deal: đã chốt + phần còn giữ, theo phí đã ghi nhận.\nPnL {_compact_vnd(pnl)} / vốn mua gốc {_compact_vnd(basis)} = {pnl_pct:+.2f}%\n"
+                                "ĐÃ GHI là tổng chi phí đã ghi của cả lượt, gồm phần đã bán; không phải riêng phí mua cổ còn giữ.\n"
+                                f"MUA CÒN GIỮ ~ quy đổi phí mua theo {quantity:,} CP còn giữ; không phải phí mua toàn bộ ban đầu.\n"
+                                "Phí bán dự kiến áp dụng số cổ còn giữ, không phải phí của phần đã bán.\n"
+                                + sale_cost_hint +
+                                "PnL theo giá hòa vốn đã gồm cơ sở chi phí broker cung cấp; không trừ thêm ĐÃ GHI hoặc BÁN DỰ KIẾN. Thiếu hòa vốn thì chỉ hiện trước phí.\n"
+                                + ("Phí/thuế thực tế còn thiếu; chờ DNSE xác nhận." if cost_gap else ""),
+                    "Bot": "Quyền tự động của vị thế. BOT chung OFF chặn cả BUY và SELL tự động; ON vẫn cần đúng cấu hình vị thế.",
+                    "PnL_MAE_MFE": "PnL chỉ tính phần cổ đang giữ; có giá hòa vốn thì quy đổi sau phí theo giá đó.\n"
+                                    "Phần đã bán xem PNL CHỐT trong LỊCH SỬ.\n"
+                                    + f"{pnl_caption} · Giá {_display_price(market_price)} ({mark_source}).\n"
+                                    + quote_time_hint(valuation_ticks.get(symbol)) + "\n"
+                                    + pnl_breakdown +
                                     f"MAE/MFE theo giá vốn {_display_price(avg_price)}. {period}.\n"
-                                    f"Tiền MAE/MFE = chênh lệch giá × {quantity:,} CP còn giữ, trước phí; không cộng phần đã chốt.\n"
-                                    + (f"Đáy {_display_price(mae_price)} · Đỉnh {_display_price(mfe_price)}\n" if history_verified else "")
-                                    + (extrema_text if history_verified else
+                                    "MAE/MFE GIÁ đo biến động giá so với giá vốn trong khoảng đã theo dõi; không phải PnL toàn lượt.\n"
+                                    + (f"Đáy {_display_price(mae_price)} · Đỉnh {_display_price(mfe_price)}\n"
+                                       f"QĐ theo {quantity:,} CP đang giữ: đáy {mae_money}, "
+                                       f"đỉnh {mfe_money} trước phí; không phải tiền MAE/MFE lịch sử.\n"
+                                       if extrema_available else "")
+                                    + (extrema_text if extrema_available else
                                        "Lịch sử cũ chưa xác minh; không dùng cho PROTECT. Mở bảng vị thế để đo lại từ giá G1."),
                     "Status": status_hint,
                     "Override": "Cấu hình riêng của vị thế:\n" + "\n".join(override_items) +
@@ -601,12 +833,9 @@ class DashboardTablesMixin:
                     "trade_id": trade_id, "position": row,
                     "loan_package_id": str(row.get("loanPackageId", cycle.loan_package_id if cycle else "") or ""),
                     "local_id": pending_close.id if pending_close else "",
+                    "pending_local_ids": [item.id for item in cancellable_sells],
                     "broker_order_id": pending_close.broker_order_id if pending_close else "",
-                    "cancellable": bool(pending_close and (
-                        pending_close.status.upper() in LOCALLY_CONTROLLABLE_STATUSES
-                        or (mode == "REAL" and pending_close.broker_order_id
-                            and pending_close.status.upper() in {"WORKING", "PARTIAL"})
-                    )),
+                    "cancellable": bool(cancellable_sells),
                 }
 
             # Include close requests merged into a position row as well.
@@ -614,14 +843,17 @@ class DashboardTablesMixin:
                                 if not watch_visible(item, time.time()) or submitted_day(item) == datetime.now(VN_TZ).date().isoformat()
                                 for value in [item.broker_order_id, *item.broker_order_ids] if value}
             for item in reversed(local_by_mode[mode]):
-                if item.id in consumed_close_ids:
-                    continue
                 passive_watch = watch_visible(item, time.time())
                 if not passive_watch or submitted_day(item) == datetime.now(VN_TZ).date().isoformat():
                     if item.broker_order_id:
                         local_broker_ids.add(item.broker_order_id)
                     local_broker_ids.update(item.broker_order_ids)
                 price_text = _display_price(item.limit_price) if item.limit_price > 0 else item.order_type
+                reference = None
+                if passive_watch:
+                    from .buy_watch_preview import reference_cells
+                    reference = reference_cells(item, self.settings.rule_parameters, self._cached_fee_rate)
+                    price_text = reference["price_text"]
                 gross = item.limit_price * item.quantity * 1000.0 if item.limit_price > 0 else 0.0
                 cycle = cycles_by_id.get(item.trade_id) if item.trade_id else None
                 from ..trading.position_controls import position_override_items, position_bot_cell
@@ -674,7 +906,7 @@ class DashboardTablesMixin:
                 elif status_upper in FINAL_STATUSES:
                     remaining_label += " · YÊU CẦU ĐÃ KẾT THÚC"
                 is_working = status_upper in {"WORKING", "PARTIAL", "UNKNOWN", "CANCEL_PENDING", "REPLACE_PENDING"}
-                cancellable = status_upper in LOCALLY_CONTROLLABLE_STATUSES or (
+                cancellable = dismissible_buy_result(item) or status_upper in LOCALLY_CONTROLLABLE_STATUSES or (
                     mode == "REAL" and bool(item.broker_order_id) and is_working
                 )
                 if status_upper == "WAITING_REMAINDER":
@@ -686,6 +918,7 @@ class DashboardTablesMixin:
                     editable = cancellable = False
                 iid = f"LOCAL:{item.id}"
                 tag = (
+                    "filled_order" if status_upper == "FILLED" else
                     "settlement_order" if status_upper == "WAITING_SETTLEMENT" else
                     "partial_order" if status_upper == "PARTIAL" else
                     "sending_order" if status_upper == "SENDING" else
@@ -704,6 +937,7 @@ class DashboardTablesMixin:
                     "SENDING": "[DNSE] ĐANG GỬI",
                     "WORKING": "[DNSE] CHỜ KHỚP",
                     "PARTIAL": "[DNSE] KHỚP MỘT PHẦN",
+                    "FILLED": "✓ ĐÃ KHỚP ĐỦ",
                     "UNKNOWN": "[DNSE] CHƯA RÕ TRẠNG THÁI",
                     "CANCEL_PENDING": "[DNSE] CHỜ XÁC NHẬN HỦY",
                     "REPLACE_PENDING": "[DNSE] CHỜ XÁC NHẬN SỬA",
@@ -712,26 +946,46 @@ class DashboardTablesMixin:
                     status_label = status_label.replace("[DNSE]", "[PAPER]")
                 if item.side == "BUY" and item.source == "BOT" and status_upper != "WAITING_REMAINDER":
                     status_label = ("MUA NỐT PHẦN DƯ" if item.details.get("buy_remainder") else "MUA MỚI") + " · " + status_label
+                if item.side == "BUY" and item.details.get("parent_exit_order_id"):
+                    status_label = "BUY DƯ · LƯỢT MẸ ĐANG THOÁT · " + status_label
+                    remaining_label += " · KHÓA MUA NỐT"
                 watch = item.details.get("buy_watch") or {}
                 if passive_watch:
                     tag = "reference_armed_order" if watch.get("armed_order_id") else "reference_order"
                     status_label = "LƯU THAM KHẢO · " + status_label
                     remaining_label = (f"ĐÃ BẬT MUA TAY #{watch['armed_order_id'][:8]}" if watch.get("armed_order_id")
-                                       else ("CHƯA BẬT MUA" if watch.get("session_date") else "CHỜ LỊCH · CHƯA BẬT MUA")
-                                       + " · KHÔNG GIỮ VỐN/LƯỢT MUA")
+                                       else ("CHƯA BẬT MUA" if watch.get("session_date") else "CHỜ LỊCH · CHƯA BẬT MUA"))
                 elif item.details.get("operator_armed_buy"):
                     if status_upper in {"PENDING", "WAITING_TOKEN"}:
                         tag = "armed_order"
                     status_label = "MUA BẬT TAY · " + status_label
                 caption = _order_caption(mode, display_source, item.side, item.symbol, item.quantity, price_text, self._row_time(item.created_at))
+                if item.side == "SELL":
+                    from ..connections.telegram import SignalTelegramService
+                    caption += "\n" + status_label.replace("[CACHE] ", "").replace("[T+2] ", "")
+                    reason_label = SignalTelegramService._exit_reason(item.reason)
+                    target_text = reason_label or target_text
+                    from ..services.sell_display import sell_request_lines
+                    sell_lines = sell_request_lines(item)
+                    actual = next((line.split(" · ", 1)[0] for line in sell_lines if line.startswith("THỰC ")), "")
+                    if actual:
+                        caption += " · " + actual
+                    target_text += "\n" + "\n".join(sell_lines[:1])
+                    if status_upper not in FINAL_STATUSES and item.source == "EM":
+                        levels = [line for line in sell_lines if line.startswith(("MỐC ", "LẶP:"))]
+                        target_text += "\n" + (" · ".join(levels) or
+                            ("RECHECK: kiểm tra lại trước gửi" if item.sell_wait_policy == "RECHECK" else "KEEP: giữ yêu cầu bán"))
                 order_hint = (f"{mode} · {display_source} · {item.side} {item.symbol}\n"
                               f"Tạo {self._row_time(item.created_at)} · KL {item.quantity:,} @ {price_text}")
                 if passive_watch:
+                    context = caption.split("\n", 1)[1]
+                    caption = f"{item.side} {item.symbol} · {price_text}\nKL {item.quantity:,} · {context}"
                     caption += "\n✓ ĐÃ TẠO LỆNH TAY" if watch.get("armed_order_id") else "\n○ THAM KHẢO · CHƯA BẬT MUA"
+                    order_hint += "\n" + reference["basis_hint"] + "\n" + reference["passive_hint"]
+                    order_hint += "\nChuột phải → Giá LO giả định… để chỉnh mốc tính."
                     order_hint += (f"\nĐã tạo lệnh mua tay #{watch['armed_order_id'][:8]}; xem trạng thái ở dòng MUA TAY."
                                    if watch.get("armed_order_id") else
-                                   "\nChỉ lưu tham khảo hết phiên kế tiếp; không tự mua, không giữ vốn/lượt.\n"
-                                   "Chuột phải → Bật mua… → chọn LO/KL → BẬT MUA TAY mới xác nhận.")
+                                   "\nChuột phải → Bật mua… → chọn LO/KL → BẬT MUA TAY mới xác nhận.")
                 elif item.details.get("operator_armed_buy"):
                     caption += "\n" + status_label.replace("MUA BẬT TAY", "MUA TAY").replace("[CACHE] ", "").replace("[DNSE] ", "").replace("[PAPER] ", "")
                     session_date = item.details["operator_armed_buy"].get("session_date", "")
@@ -742,21 +996,79 @@ class DashboardTablesMixin:
                     if item.side == "BUY" else None
                 )
                 fee_text = _compact_vnd(estimated_fee) if estimated_fee is not None else "--"
-                cost_text = f"FEE {fee_text}" if gross > 0 else f"HẾT HẠN {self._row_time(item.expires_at)}"
+                cost_text = f"FEE {fee_text}" if gross > 0 else "CHƯA KHỚP" if not item.filled_quantity else "PHÍ: CHỜ"
+                progress_text = f"-- · -- · -- · Khớp {item.filled_quantity}/{item.quantity}"
+                if item.side == "SELL":
+                    from ..services.position_notifications import order_fill_price
+                    from ..services.sell_display import sell_fill_costs
+                    notional = None
+                    if status_upper == "UNKNOWN":
+                        fill_text = f"KHỚP ≥{item.filled_quantity:,} CP · CHỜ ĐỐI SOÁT" if item.filled_quantity else "KHỚP: CHỜ ĐỐI SOÁT"
+                    else:
+                        fill_text = f"KHỚP {item.filled_quantity:,}/{item.quantity:,} CP"
+                    if item.filled_quantity:
+                        fill_price = order_fill_price(item)
+                        realized = sell_results.get((mode, item.id))
+                        if fill_price is None and realized:
+                            fill_price = realized["fill_price"]
+                        fill_text += f" @{_display_price(fill_price)}" if fill_price is not None else " · GIÁ CHỜ ĐỐI SOÁT"
+                        fee, tax = sell_fill_costs(item)
+                        if realized:
+                            fee = realized["fee"] if realized["fee"] is not None else fee
+                            tax = realized["tax"] if realized["tax"] is not None else tax
+                        sell_rate = self._cached_fee_rate(item.symbol, "SELL")
+                        if sell_rate is None:
+                            sell_rate = config.PAPER_SELL_FEE_RATE if mode == "PAPER" else config.DEFAULT_SELL_FEE_PCT / 100
+                        tax_rate = config.PAPER_SELL_TAX_RATE if mode == "PAPER" else config.DEFAULT_SELL_TAX_PCT / 100
+                        notional = item.filled_quantity * fill_price * 1000 if fill_price is not None else None
+                        if notional is not None and math.isfinite(notional) and notional > 0:
+                            _, rest = caption.split("\n", 1)
+                            caption = (f"SELL {item.symbol} · KL {item.quantity:,} · KHỚP "
+                                       + _compact_vnd(notional).replace(" tr", "tr") + "\n" + rest)
+                        def cost_part(amount, rate):
+                            return _compact_vnd(amount) if amount is not None else (
+                                "~" + _compact_vnd(notional * rate) if notional is not None else "CHỜ GIÁ KHỚP")
+                        cost_text = f"PHÍ {cost_part(fee, sell_rate)}\nTHUẾ {cost_part(tax, tax_rate)}"
+                        if fee is None or tax is None:
+                            cost_text += "\n" + ("CHỜ XÁC NHẬN" if notional is not None else "CHƯA ĐỦ DỮ LIỆU")
+                        from .sell_pnl import sell_pnl_text
+                        pnl_text = sell_pnl_text(realized, waiting=pnl_loading)
+                        if realized:
+                            amount = realized["gross"] if realized["pending"] else realized["pnl"]
+                            if amount is not None:
+                                tree._viking_sell_pnl[iid] = amount
+                    elif status_upper == "UNKNOWN":
+                        cost_text, pnl_text = "PHÍ/THUẾ: CHỜ ĐỐI SOÁT", "PnL CHỐT: CHỜ ĐỐI SOÁT"
+                    else:
+                        cost_text = "PHÍ/THUẾ: CHƯA KHỚP"
+                        pnl_text = "PnL CHỐT: CHƯA PHÁT SINH"
+                    progress_text = f"{pnl_text}\n{fill_text}"
+                    money_hint = (f"TIỀN BÁN KHỚP: {notional:,.0f}đ · CHƯA TRỪ PHÍ/THUẾ"
+                                  if notional is not None and math.isfinite(notional) and notional > 0 else
+                                  "TIỀN BÁN: CHỜ GIÁ KHỚP" if item.filled_quantity else
+                                  "TIỀN BÁN: CHỜ ĐỐI SOÁT" if status_upper == "UNKNOWN" else "TIỀN BÁN: CHƯA KHỚP")
+                    context, created = order_hint.split("\n", 1)
+                    order_hint = f"{context}\n{fill_text}\n{money_hint}\n{created}"
+                    if item.filled_quantity and realized and realized["pending"]:
+                        progress_text += "\nSAU PHÍ: CHỜ XÁC NHẬN"
+                    if status_upper not in FINAL_STATUSES and item.expires_at:
+                        order_hint += f"\nHạn yêu cầu {self._row_time(item.expires_at)}; không phải trạng thái khớp."
                 if passive_watch:
-                    cost_text = ("LƯU ĐẾN " + datetime.fromtimestamp(float(watch["visible_until"]), VN_TZ).strftime("%d/%m %H:%M")
-                                 if watch.get("visible_until") else "CHỜ LỊCH GIAO DỊCH")
+                    cost_text = reference["cost"]
+                    target_text = reference["targets"]
                 risk_text = item_sl_label
                 reward_text = item_tp_label
-                full_status = (f"{status_label} · Khớp {item.filled_quantity}/{item.quantity}\n"
-                               f"{remaining_label} · {em_text}\n{item.result or item.reason or 'ĐANG CHỜ'}")
+                full_status = (
+                    f"{status_label} · Khớp {item.filled_quantity}/{item.quantity}\n"
+                    f"{remaining_label}" + (f" · {em_text}" if item.action == "OPEN" else "")
+                    + f"\n{item.result or (reason_label if item.side == 'SELL' else item.reason) or 'ĐANG CHỜ'}")
                 display_status = full_status
                 if passive_watch:
                     result_label = "ĐÃ HỦY" if status_upper == "CANCELLED" else "HẾT HIỆU LỰC"
                     display_status = (f"LƯU THAM KHẢO · {result_label} · Khớp 0/{item.quantity}\n"
-                                      f"{remaining_label}\n{cost_text}")
-                    if watch.get("session_date") and not watch.get("armed_order_id"):
-                        display_status += " · CHUỘT PHẢI → BẬT MUA…"
+                                      f"{remaining_label}\nLƯU ĐẾN {reference['expiry']}")
+                    if reference["hits"]:
+                        display_status += " · GIẢ ĐỊNH " + reference["hits"]
                 self._update_running_row(
                     tree, existing, row_order, iid=iid, tags=(tag,),
                     values=(
@@ -765,8 +1077,8 @@ class DashboardTablesMixin:
                         caption,
                         target_text,
                         cost_text,
-                        f"R {risk_text} · E {reward_text}" if item.action == "OPEN" else "--",
-                        f"-- · -- · -- · Khớp {item.filled_quantity}/{item.quantity}",
+                        reference["rr"] if reference else f"R {risk_text} · E {reward_text}" if item.action == "OPEN" else "R/E: xem vị thế",
+                        reference["pnl"] if reference else progress_text,
                         display_status,
                         "Chưa bật mua" if passive_watch and not watch.get("armed_order_id") else
                         "Đã bật tay" if passive_watch else
@@ -778,12 +1090,35 @@ class DashboardTablesMixin:
                     "Order": order_hint,
                     "Override": "\n".join(override_items) if override_items else "Không có cấu hình riêng.",
                 }
+                if item.side == "BUY" and not passive_watch:
+                    fee_hint = (cost_text + "\nPhí dự kiến theo giá/khối lượng đặt, chưa phải phí thực thu."
+                                if gross > 0 else cost_text + "\nChưa có giá khớp để tính phí mua.")
+                    if dismissible_buy_result(item):
+                        fee_hint += ("\nBản ghi hiện đến hết ngày kết thúc. Chọn HỦY LỆNH CHỜ để bỏ ngay khỏi bảng; lịch sử vẫn giữ.")
+                    if item.expires_at:
+                        fee_hint += f"\nHạn gửi yêu cầu {self._row_time(item.expires_at)}; không phải hạn lưu bản ghi."
+                    tree._viking_row_hints[iid]["CostInfo"] = fee_hint
+                if item.side == "SELL":
+                    tree._viking_row_hints[iid].update(
+                        Order=order_hint + "\n" + status_label + "\n" + "\n".join(sell_lines),
+                        Targets=reason_label + "\n" + "\n".join(sell_lines), Status=full_status,
+                        CostInfo=cost_text + "\n~: ước tính trên giá/khối lượng khớp, phí suất cache (thiếu thì mặc định mô phỏng) và thuế suất mặc định; không ghi vào sổ/NAV.",
+                        PnL_MAE_MFE=progress_text + "\n" + (realized["detail"] if item.filled_quantity and realized else
+                            "Chưa đủ nhật ký khớp/giá vốn để tính PnL lệnh này; không dùng giá thị trường thay thế.")
+                            + "\nTỷ lệ PnL tính trên giá vốn của số cổ đã bán.")
                 if passive_watch:
-                    tree._viking_row_hints[iid]["Status"] = full_status + "\n" + cost_text + "\n" + order_hint
+                    tree._viking_row_hints[iid]["Status"] = "\n".join(filter(None, (
+                        display_status, reference["passive_hint"],
+                        f"Kết quả lệnh gốc: {item.result or item.reason}" if item.result or item.reason else "",
+                        "Xem lệnh mua tay riêng để biết tiến độ khớp." if watch.get("armed_order_id") else
+                        "Chuột phải → Bật mua… → chọn LO/KL → xác nhận mua tay.",
+                    )))
+                    tree._viking_row_hints[iid].update(reference["column_hints"])
                 if override_items:
                     tree._viking_override_rows[iid] = override_items
                 self._running_row_actions[mode][iid] = {
                     "kind": "local", "mode": mode, "symbol": item.symbol,
+                    "trade_id": item.trade_id, "created_at": item.created_at,
                     "local_id": item.id, "broker_order_id": "" if status_upper == "WAITING_REMAINDER" else item.broker_order_id,
                     "order_type": item.order_type, "quantity": item.quantity,
                     "price": item.limit_price, "editable": editable, "cancellable": cancellable,
@@ -876,6 +1211,12 @@ class DashboardTablesMixin:
                 for index, iid in enumerate(root_order):
                     tree.move(iid, "", index)
             for parent, children in child_order.items():
+                # Preserve BUY ordering; SELL subrows follow their original
+                # creation time, so the next partial exit follows the first.
+                actions = self._running_row_actions[mode]
+                sell_rows = sorted((iid for iid in children if actions[iid].get("side") == "SELL"),
+                                   key=lambda iid: (actions[iid].get("created_at", 0), iid))
+                children[:] = [iid for iid in children if actions[iid].get("side") != "SELL"] + sell_rows
                 if tuple(tree.get_children(parent)) != tuple(children):
                     for index, iid in enumerate(children):
                         tree.move(iid, parent, index)
@@ -898,9 +1239,6 @@ class DashboardTablesMixin:
                 tree.selection_set(restored)
             if yview_before and previous_order != self._running_rows(tree):
                 tree.yview_moveto(yview_before[0])
-            cells = getattr(tree, "_viking_override_cells", None)
-            if cells:
-                cells.schedule()
             decorations = getattr(tree, "_viking_table_cells", None)
             if decorations:
                 decorations.schedule()
@@ -941,6 +1279,9 @@ class DashboardTablesMixin:
 
     def close(self) -> None:
         self.running = False
+        watchdog = getattr(self, "_ui_watchdog", None)
+        if watchdog is not None:
+            watchdog.close()
         self._stop_ema_history_preview()
         self._cancel_rule_preload()
         self.execution.stopping = True
@@ -969,4 +1310,7 @@ class DashboardTablesMixin:
         self.real.close()
         if getattr(self, "_account_lease", None):
             self._account_lease.close()
+        from .ui_compat import drain_tk_finalizers
+        drain_tk_finalizers()
         self.destroy()
+        drain_tk_finalizers()

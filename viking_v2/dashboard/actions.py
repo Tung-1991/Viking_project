@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from dataclasses import replace
+from copy import deepcopy
 from collections import deque
 import csv
 import json
@@ -14,7 +15,7 @@ import threading
 import time
 import tkinter as tk
 import uuid
-from tkinter import messagebox, ttk
+from tkinter import messagebox, ttk, filedialog
 from typing import Any, Callable
 
 import customtkinter as ctk
@@ -31,10 +32,11 @@ from ..connections.window import ConnectionPopup
 from ..connections.dnse.snapshot_health import (
     FAST_POLL_SECONDS, IDLE_ALERT_SECONDS, IDLE_POLL_SECONDS,
     account_poll_interval, error_summary, snapshot_failure_summary,
-    safe_detail,
+    end_of_day_order_pause, safe_detail, OHLC_ALERT_SECONDS,
+    secdef_failures, secdef_failure_summary,
 )
 from ..exit_modes import EXIT_MODE_LABELS
-from ..models import BrokerOrderResult, OrderIntent, RuntimeConfig, StrategyDecision, TradeCycle
+from ..models import BrokerOrderResult, OrderIntent, StrategyDecision, TradeCycle
 from ..rules.window import RuleSettingsPopup
 from ..services.signal_coordinator import (
     BuyAttempt,
@@ -48,8 +50,8 @@ from ..services.signal_trace import SignalTraceStore, compare_entry
 from ..rules.observations import exit_conditions
 from ..rules.ema_memory import memory_fields
 from ..rules.protection import sale_quantity, PROTECTION_EVENTS, policy_for_stage, protection_stages
+from ..rules.state import ORDER_PROGRESS_KINDS, ORDER_PROGRESS_URGENT
 from ..trading.quote_boards import MATCHED_DATA_POLICY
-from ..storage import CSVOrderJournal
 from ..trading.market import VN_TZ, market_phase, market_session_clock, normalize_exchange
 from ..trading.portfolio import (
     PortfolioContextBuilder, account_price, available_to_sell, cash_from_balance,
@@ -63,10 +65,13 @@ from .view import (
     _price_unit, _order_form_key, _render_order_notice,
 )
 from .info import InfoPopup
+from .loss_preview import loss_lock_key, loss_lock_kwargs
+from .whipsaw_preview import whipsaw_preview_key
 from .quote_direction import quote_background
-from .trade_history import history_datetime, history_groups
-from .account_money import account_money, account_money_hint, account_valuation_quotes, close_quote_from_ohlc, displayed_account_snapshot
+from .trade_history import history_datetime
+from .account_money import account_money, account_money_hint, account_valuation_quotes, close_quote_from_ohlc, displayed_account_snapshot, guarded_nav_display, market_display_quote
 from ..services.technical_notifications import notification_session, technical_delivery, TECHNICAL_CATEGORIES
+from ..services.runtime import capture_process_output
 from .windows import (
     FONT_KEY,
     FONT_MONO_VALUE,
@@ -74,6 +79,7 @@ from .windows import (
     DataTablePopup,
     HistoryPopup,
     _HoverHint,
+    _window,
     fit_label_text,
     minimize_popup,
 )
@@ -86,7 +92,6 @@ EM_TACTICS: tuple[tuple[str, str], ...] = (
 )
 EM_LABELS: dict[str, str] = dict(EM_TACTICS)
 SIGNAL_HISTORY_ROW_LIMIT = 250
-HISTORY_EVENT_LIMIT = 300
 HISTORY_DAY_LIMIT = 7
 
 
@@ -142,6 +147,41 @@ class DashboardActionsMixin:
         DashboardActionsMixin._notify_buy_order_progress(self, intent)
 
     def _notify_buy_order_progress(self, intent: OrderIntent) -> None:
+        if intent.side == "SELL":
+            service = getattr(self, "telegram", None)
+            if (service and intent.status == "FILLED"
+                    and self.rule_state.telegram_closed_summary_exists(
+                        intent.symbol, intent.execution_mode, intent.trade_id)):
+                return
+            if (service and intent.source != "EXTERNAL_DNSE" and intent.status != "SENDING"
+                    and (intent.status != "PENDING" or intent.source == "EM")
+                    and DashboardActionsMixin._telegram_notification_enabled(self, "sell_queued")):
+                cycle_reader = getattr(getattr(self, "trade_state", None), "get", None)
+                cycle = cycle_reader(intent.trade_id) if callable(cycle_reader) else None
+                queue_reader = getattr(getattr(self, "queue", None), "list_all", None)
+                orders = queue_reader() if callable(queue_reader) else [intent]
+                orders = [row for row in orders if row.trade_id == intent.trade_id
+                          and row.execution_mode == intent.execution_mode and row.symbol == intent.symbol]
+                if not any(row.id == intent.id for row in orders):
+                    orders.append(intent)
+                status = getattr(self, "_technical_signal_status", {}) or {}
+                phase = (status.get("symbol_phases") or {}).get(intent.symbol, status.get("market_status", ""))
+                if not phase and getattr(self, "bridge", None):
+                    status = self.bridge.read_status()
+                    phase = (status.get("symbol_phases") or {}).get(intent.symbol, status.get("market_status", ""))
+                waiting = (f"CHỜ HẾT {phase}" if intent.status == "PENDING" and (
+                    phase == "ATO" and not intent.allow_ato or phase == "ATC" and not intent.allow_atc)
+                    else "CHỜ PHIÊN KHỚP LIÊN TỤC" if intent.status == "PENDING" and phase in {"CLOSED", "LUNCH", "WEEKEND", "HOLIDAY"} else "")
+                DashboardActionsMixin._queue_telegram_notice(
+                    self, service, "sell_queued", f"SELL_PROGRESS|{intent.execution_mode}|{intent.id}",
+                    intent.symbol, f"{intent.attempt}|{intent.status}|{intent.filled_quantity}|{intent.quantity}",
+                    {"notice_kind": "SELL_PROGRESS", "execution_mode": intent.execution_mode,
+                     "intent": intent.to_dict(), "observed_at": time.time(), "waiting_reason": waiting,
+                     "sale_cycle": cycle.to_dict() if cycle else None,
+                     "sale_orders": [row.to_dict() for row in orders],
+                     "sale_broker": deepcopy([*((getattr(self, "histories", {}) or {}).get(intent.execution_mode) or []),
+                         *(getattr(self, "_running_pnl_broker", []) if intent.execution_mode == "REAL" else [])])})
+            return
         if managed_buy(intent) and intent.status in {"EXPIRED", "CANCELLED"} and not intent.filled_quantity:
             trades = getattr(self, "trade_state", None)
             cycle = trades.get(intent.trade_id) if trades else None
@@ -157,7 +197,7 @@ class DashboardActionsMixin:
         DashboardActionsMixin._queue_telegram_notice(self, service, "buy_queued",
             f"BUY_PROGRESS|{intent.execution_mode}|{intent.id}", intent.symbol, occurrence,
             {"notice_kind": "BUY_PROGRESS", "execution_mode": intent.execution_mode,
-             "intent": intent.to_dict()})
+             "intent": intent.to_dict(), "observed_at": time.time()})
 
     def _sync_order_progress(self, items: list[OrderIntent]) -> None:
         """Observe a local render snapshot; no broker calls or replay on startup."""
@@ -188,7 +228,13 @@ class DashboardActionsMixin:
     def _drain_ui_callbacks(self) -> None:
         if not self.running:
             return
-        while True:
+        from .ui_compat import drain_tk_finalizers
+        drain_tk_finalizers()
+        watchdog = getattr(self, "_ui_watchdog", None)
+        if watchdog is not None:
+            watchdog.pulse()
+        deadline = time.monotonic() + 0.025
+        for _ in range(32):
             try:
                 callback = self._ui_callbacks.get_nowait()
             except queue.Empty:
@@ -197,6 +243,10 @@ class DashboardActionsMixin:
                 callback()
             except Exception:
                 self.logger.exception("UI callback failed")
+            if not self.running:
+                return
+            if time.monotonic() >= deadline:
+                break
         self.after(50, self._drain_ui_callbacks)
 
     @staticmethod
@@ -257,14 +307,14 @@ class DashboardActionsMixin:
         token_ready: bool,
     ) -> tuple[str, str, str, str]:
         if invalid_reason == "KHÔNG ĐỦ VỐN MUA 1 LÔ":
-            return "KHÔNG ĐỦ VỐN", "#7F1D1D", "#991B1B", "#EF4444"
+            return "KHÔNG ĐỦ VỐN", "#7F1D1D", "#991B1B", "#DC2626"
         if invalid_reason:
-            return "KIỂM TRA", "#7F1D1D", "#991B1B", "#EF4444"
+            return "KIỂM TRA", "#7F1D1D", "#991B1B", "#DC2626"
         # The primary action describes the market session. Missing OTP is shown
         # separately and the existing execution queue keeps the intent local.
         if due:
-            return "ĐẶT", "#16A34A", "#15803D", "#22C55E"
-        return "CACHE", "#B7791F", "#D97706", "#F59E0B"
+            return "ĐẶT", "#16A34A", "#15803D", "#15803D"
+        return "CACHE", "#B7791F", "#D97706", "#B45309"
 
     def _preview_buy_fee(self, gross: float, symbol: str, mode: str) -> float | None:
         gross = max(0.0, float(gross or 0.0))
@@ -280,6 +330,9 @@ class DashboardActionsMixin:
         entry_price: float, tick: dict[str, Any],
     ) -> dict[str, Any]:
         """Both ticket views show the capital-check basis, not a promised fill."""
+        reference_quantity = (100 if quantity <= 0 and entry_price > 0 and hasattr(self, "quantity")
+                              and not str(self.quantity.get()).strip() else 0)
+        quantity = reference_quantity or quantity
         kind = str(order_type).upper()
         quoted_symbol = str(tick.get("symbol") or symbol).strip().upper()
         bound = _price_unit(tick.get("ceiling_price", 0)) if quoted_symbol == symbol else 0.0
@@ -310,8 +363,11 @@ class DashboardActionsMixin:
                      if total is not None else f"Tiền cổ phiếu {gross:,.0f} đ; đang chờ phí DNSE, chưa có tổng.")
             if kind != "LO" and estimate_total is not None and abs(entry_price - price) > 0.000001:
                 hint += f"\nGiá ước tính {entry_price * 1000:,.0f} đ → {estimate_total:,.0f} đ gồm phí; khớp thực tế sẽ tính lại."
+        if reference_quantity:
+            hint = "THAM KHẢO 100 CP · AUTO hiện 0; đây chưa phải khối lượng được đặt.\n" + hint
         result = {"price": price if valid_price else 0.0, "gross": gross, "fee": fee,
                   "total": total, "estimate_total": estimate_total, "hint": hint,
+                  "reference_quantity": reference_quantity,
                   "waiting_price": quantity > 0 and not valid_price}
         self._preview_ticket_money = result
         return result
@@ -379,6 +435,17 @@ class DashboardActionsMixin:
 
     def _symbol_changed(self, _value: str) -> None:
         self._current_tick_price = 0.0
+        self._current_tick = {}
+        self._preview_auto_feedback = {}
+        self._preview_manual_feedback = {}
+        bridge = getattr(self, "bridge", None)
+        status = (bridge.read_status() or {}) if bridge is not None else {}
+        symbol = str(_value or "").strip().upper()
+        tick = (status.get("ticks") or {}).get(symbol) or {}
+        if isinstance(tick, dict) and str(tick.get("symbol", symbol)).upper() == symbol:
+            self._current_tick = dict(tick)
+            self._current_tick_price = _price_unit(tick.get("price") or tick.get("lastPrice") or tick.get("matchPrice") or 0)
+        self._current_market_status = str((status.get("symbol_phases") or {}).get(symbol) or status.get("market_status") or "")
         if hasattr(self, "price"):
             self.price.delete(0, "end")
         self._sync_default_sl(force=True)
@@ -389,6 +456,8 @@ class DashboardActionsMixin:
         self._update_order_preview()
 
     def _toggle_em_frontend(self, name: str) -> None:
+        if config.VIKING_MODE:
+            return
         """Visual-only switches until Exit Manager execution is connected."""
         if name not in self._em_states:
             return
@@ -397,8 +466,8 @@ class DashboardActionsMixin:
         title = self._em_specs[name]
         self._em_buttons[name].configure(
             text=f"{title} · {'ON' if enabled else 'OFF'}",
-            fg_color="#168A47" if enabled else "#282D34",
-            hover_color="#1EA45A" if enabled else "#363C45",
+            fg_color="#168A47" if enabled else "#E2E8F0",
+            hover_color="#1EA45A" if enabled else "#CBD5E1",
             text_color=COL_TEXT if enabled else COL_MUTED,
         )
         self._update_order_preview()
@@ -460,6 +529,11 @@ class DashboardActionsMixin:
         live_price = float(getattr(self, "_current_tick_price", 0.0) or 0.0)
         reference = _price_unit(tick.get("reference", tick.get("referencePrice", 0)))
         order_type = str(self.order_type.get() or "MARKET").upper()
+        if order_type == "MARKET":
+            quote = market_display_quote(self, self.symbol.get().strip().upper())
+            live_price = _price_unit(quote.get("price", 0))
+            tick = {**tick, **quote}
+            self._display_market_quote = quote
 
         display_price = live_price
         display_state = "PHIÊN · CLOSED"
@@ -521,6 +595,12 @@ class DashboardActionsMixin:
                 frozen=price_is_frozen or order_type != "MARKET",
             ),
         )
+        for name, title, key in (("lbl_floor", "SÀN", "floor_price"),
+                                 ("lbl_ceiling", "TRẦN", "ceiling_price")):
+            label = getattr(self, name, None)
+            if label is not None:
+                bound = _price_unit(tick.get(key, 0))
+                label.configure(text=f"{title}\n{_display_price(bound) if bound > 0 else '—'}")
         self.lbl_change.configure(
             text=(
                 f"REF {_display_price(reference)} · "
@@ -542,6 +622,10 @@ class DashboardActionsMixin:
         tick = (status.get("ticks") or {}).get(symbol) or {}
         order_type = self.order_type.get().upper()
         live_price = float(getattr(self, "_current_tick_price", 0.0) or 0.0)
+        if order_type == "MARKET":
+            quote = market_display_quote(self, symbol, status)
+            live_price = _price_unit(quote.get("price", 0))
+            tick = {**tick, **quote}
         entry_price = live_price
         if order_type == "LO":
             try:
@@ -571,7 +655,13 @@ class DashboardActionsMixin:
                   "CHỜ GIÁ" if money["waiting_price"] else "CHỜ PHÍ" if money["gross"] > 0 else "--")
         )
         fee = money["fee"]
-        fee_text = _compact_vnd(fee) if fee is not None else "—"
+        reference = money.get("reference_quantity", 0)
+        for name, text in (("lbl_order_value_title", "100 CP + PHÍ" if reference else "VỐN + PHÍ"),
+                           ("lbl_fee_title", "PHÍ/100" if reference else "FEE")):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.configure(text=text)
+        fee_text = _compact_vnd(fee) if fee is not None else "CHỜ" if money["gross"] > 0 else "—"
         self.lbl_fee_preview.configure(
             text=fee_text,
             text_color=COL_WARN,
@@ -580,10 +670,14 @@ class DashboardActionsMixin:
         sl_raw = self.sl.get()
         self.lbl_tp_title.configure(text=self._preview_trigger("TP", tp_raw))
         self.lbl_sl_title.configure(text=self._preview_trigger("SL", sl_raw))
-        tp_pnl = self._projected_pnl(tp_raw, entry_price, quantity, preview_capital)
-        sl_pnl = self._projected_pnl(sl_raw, entry_price, quantity, preview_capital)
-        tp_text = f"{ '+' if tp_pnl >= 0 else '-' }{_compact_vnd(abs(tp_pnl))}" if tp_pnl is not None else "—"
-        sl_text = f"{ '+' if sl_pnl > 0 else '-' }{_compact_vnd(abs(sl_pnl))}" if sl_pnl is not None else "—"
+        display_quantity = reference or quantity
+        from ..rules.protection import sale_quantity
+        tp_quantity = sale_quantity(display_quantity, display_quantity,
+            float(self.settings.rule_parameters.get("take_profit_sell_pct", 100)) / 100, "ORIGINAL")
+        tp_pnl = self._projected_pnl(tp_raw, entry_price, tp_quantity, entry_price * tp_quantity * 1000)
+        sl_pnl = self._projected_pnl(sl_raw, entry_price, display_quantity, preview_capital)
+        tp_text = (f"{ '+' if tp_pnl >= 0 else '-' }{_compact_vnd(abs(tp_pnl))}" + ("*" if reference else "")) if tp_pnl is not None else "—"
+        sl_text = (f"{ '+' if sl_pnl > 0 else '-' }{_compact_vnd(abs(sl_pnl))}" + ("*" if reference else "")) if sl_pnl is not None else "—"
         self.lbl_tp_preview.configure(
             text=tp_text,
             text_color=COL_GREEN if tp_pnl is not None and tp_pnl >= 0 else COL_PREVIEW_TEXT,
@@ -619,7 +713,7 @@ class DashboardActionsMixin:
             on_visibility_changed=(
                 lambda visible: button.configure(
                     fg_color=COL_GREEN if visible else COL_GRAY,
-                    hover_color="#16A34A" if visible else "#4B515B",
+                    hover_color="#16A34A" if visible else "#BFDBFE",
                 )
             ) if button is not None else None,
         )
@@ -652,7 +746,7 @@ class DashboardActionsMixin:
     def _open_history_popup(self) -> None:
         popup = self._history_popup
         if popup and popup.top.winfo_exists():
-            popup.refresh()
+            popup.refresh(active_only=True)
             popup.show()
         else:
             self._history_popup = HistoryPopup(
@@ -662,12 +756,56 @@ class DashboardActionsMixin:
                 trace_store=SignalTraceStore(self.bridge.root / "signal_trace.sqlite3"),
                 trace_settings_provider=lambda: self.settings,
                 on_trace_settings=self._save_signal_recording_settings,
+                on_refresh=self._refresh_real_history_on_demand,
+                on_import_fees=self._import_statement_fees,
                 on_visibility_changed=lambda visible: self.history_button.configure(
                     fg_color=COL_GREEN if visible else COL_GRAY,
-                    hover_color="#16A34A" if visible else "#4B515B",
+                    hover_color="#16A34A" if visible else "#BFDBFE",
                 ),
             )
-        self._refresh_real_history_on_demand()
+        if self._history_popup.tabs.get() == "CKCS REAL":
+            self._refresh_real_history_on_demand()
+
+    def _import_statement_fees(self) -> None:
+        if getattr(self, '_statement_import_busy', False):
+            return
+        popup = self._history_popup
+        path = filedialog.askopenfilename(parent=popup.top, title='Nạp phí sao kê DNSE · ' + self.account_id,
+                                         filetypes=[('Sao kê DNSE', '*.csv *.tsv *.xlsx')])
+        if not path:
+            return
+        from .statement_import import import_statement
+        self._statement_import_busy = True
+        popup.import_fee_button.configure(state='disabled', text='ĐANG NẠP PHÍ…')
+
+        def completed(future):
+            try:
+                result, error = future.result(), None
+            except Exception as exc:
+                result, error = None, str(exc)
+            def apply():
+                self._statement_import_busy = False
+                if not self.running:
+                    return
+                visible = popup.top.winfo_exists()
+                parent = popup.top if visible else self
+                if visible:
+                    popup.import_fee_button.configure(state='normal', text='NẠP PHÍ SAO KÊ')
+                if error:
+                    messagebox.showerror('Nạp phí sao kê', error, parent=parent)
+                    return
+                self._history_projection_cache = {}
+                self._statement_revision = getattr(self, '_statement_revision', 0) + 1
+                self._account_pnl_job_key = self._running_pnl_job_key = None
+                self._account_pnl_value_key = self._running_pnl_value_key = None
+                popup.refresh(active_only=True)
+                self._refresh_local()
+                messagebox.showinfo('Nạp phí sao kê',
+                    f"Đã lưu {result['changed']} dòng mới/cập nhật. Đã đối soát {result['matched']}/{result['total']} dòng.\n"
+                    f"Chưa ghép {result['unmatched']} dòng; gồm {result['ambiguous']} dòng chưa đủ thông tin phân biệt.\n"
+                    'Phí giữ qua lần mở app sau; không sửa lệnh hoặc vị thế.', parent=parent)
+            self._post_ui(apply)
+        self._io_executor.submit(import_statement, self, path).add_done_callback(completed)
 
     def _save_signal_recording_settings(self, options: dict[str, Any]) -> None:
         from ..services.signal_history import recording_options
@@ -688,7 +826,7 @@ class DashboardActionsMixin:
             self, lambda: self.settings, HistoricalDataStore(self.real),
             on_visibility_changed=lambda visible: self.info_button.configure(
                 fg_color=COL_GREEN if visible else COL_GRAY,
-                hover_color="#16A34A" if visible else "#4B515B",
+                hover_color="#16A34A" if visible else "#BFDBFE",
             ),
         )
 
@@ -725,20 +863,23 @@ class DashboardActionsMixin:
             self,
             self.settings,
             self.real,
+            defer_build=True,
             on_visibility_changed=lambda visible: self.backtest_button.configure(
                 fg_color=COL_GREEN if visible else COL_GRAY,
-                hover_color="#16A34A" if visible else "#4B515B",
+                hover_color="#16A34A" if visible else "#BFDBFE",
             ),
         )
 
     def _refresh_real_history_on_demand(self) -> None:
+        if config.VIKING_MODE:
+            return
         """Load DNSE history only while the history viewer is in use."""
         if self._history_busy or not self.running or not self.real.configured():
             return
         self._history_busy = True
-        today = datetime.now().date()
+        today = datetime.now(VN_TZ).date()
         future = self._io_executor.submit(
-            self.real.get_order_history,
+            getattr(self.real, "get_order_history_with_costs", self.real.get_order_history),
             (today - timedelta(days=30)).isoformat(),
             today.isoformat(),
         )
@@ -761,7 +902,7 @@ class DashboardActionsMixin:
                     self.histories["REAL"] = rows
                 popup = self._history_popup
                 if popup and popup.top.winfo_exists():
-                    popup.refresh()
+                    popup.refresh(active_only=True)
 
             self._post_ui(apply)
 
@@ -780,7 +921,10 @@ class DashboardActionsMixin:
     def _portfolio_popup_rows(self, mode: str) -> list[tuple[str, tuple[Any, ...], tuple[str, ...]]]:
         rows: list[tuple[str, tuple[Any, ...], tuple[str, ...]]] = []
         params = self.settings.rule_parameters if isinstance(self.settings.rule_parameters, dict) else {}
-        for index, row in enumerate(self.snapshots.get(mode, ({}, [], []))[1]):
+        from ..trading.position_book import position_rows
+        rows_for_book = position_rows(self.snapshots.get(mode, ({}, [], []))[1], self.trade_state.list_cycles(), mode,
+                                      orders=self.queue.list_all())
+        for index, row in enumerate(rows_for_book):
             quantity = int(_number(row.get("openQuantity", row.get("quantity", 0))))
             if quantity <= 0:
                 continue
@@ -794,7 +938,7 @@ class DashboardActionsMixin:
             symbol = str(row.get("symbol", row.get("instrumentId", "?")) or "?").upper()
             trade_id = str(row.get("tradeId", row.get("positionId", "")) or "")
             cycle = self.trade_state.get(trade_id) if trade_id else None
-            if not cycle:
+            if not cycle and not row.get("_external_position"):
                 cycle = self.trade_state.active_for(symbol, mode)
             if cycle:
                 trade_id = cycle.id
@@ -890,10 +1034,8 @@ class DashboardActionsMixin:
 
     def _history_popup_groups(self, mode: str) -> list[dict[str, Any]]:
         mode = "REAL" if str(mode).upper() == "REAL" else "PAPER"
-        journal = CSVOrderJournal(self.bridge.history_csv_path).read_all(limit=HISTORY_EVENT_LIMIT)
-        broker_rows = self.histories.get(mode, []) or self.snapshots.get(mode, ({}, [], []))[2]
-        return history_groups(journal, broker_rows, self.trade_state.list_cycles(), mode,
-                              day_limit=HISTORY_DAY_LIMIT)
+        from .statement_import import cached_history_groups
+        return cached_history_groups(self, mode)
 
     def _sync_cancel_button(self) -> None:
         mode = "REAL" if self.tabs.get() == "CKCS REAL" else "PAPER"
@@ -902,10 +1044,13 @@ class DashboardActionsMixin:
             row_id for row_id in (tree.selection() if tree else ())
             if self._running_row_actions.get(mode, {}).get(row_id, {}).get("cancellable")
         ]
+        cancel_ids = {order_id for row_id in selected for order_id in (
+            self._running_row_actions[mode][row_id].get("pending_local_ids")
+            or [self._running_row_actions[mode][row_id].get("local_id") or row_id])}
         self.cancel_button.configure(
             state="normal" if selected else "disabled",
-            fg_color=COL_WARN if selected else "#2A2E34",
-            text=f"HỦY LỆNH CHỜ ({len(selected)})" if selected else "HỦY LỆNH CHỜ",
+            fg_color=COL_WARN if selected else "#E2E8F0",
+            text=f"HỦY LỆNH CHỜ ({len(cancel_ids)})" if cancel_ids else "HỦY LỆNH CHỜ",
         )
         close_button = getattr(self, "close_selected_button", None)
         if close_button:
@@ -915,11 +1060,15 @@ class DashboardActionsMixin:
                                    text=f"BÁN ĐÃ CHỌN ({len(positions)})" if positions else "BÁN ĐÃ CHỌN")
 
     def _mode_changed(self, value: str) -> None:
+        if config.VIKING_MODE:
+            value = "PAPER"
+            self.mode.set(value)
         self._slot_summary = {}
         self.settings.paper_mode = value == "PAPER"
         save_settings(self.settings, self.account_id)
-        current = self.bridge.read_config()
-        self.bridge.write_config(RuntimeConfig(current.watchlist, self.settings.paper_mode, current.bot_enabled))
+        with self.queue.store.database:
+            current = self.bridge.read_config()
+            self.bridge.write_config(replace(current, paper_mode=self.settings.paper_mode))
         self._paint_account()
         self._sync_default_sl(force=True)
 
@@ -933,21 +1082,86 @@ class DashboardActionsMixin:
         def write_bridge() -> None:
             error = ""
             try:
-                current = self.bridge.read_config()
-                self.bridge.write_config(
-                    RuntimeConfig(current.watchlist, current.paper_mode, enabled)
-                )
+                # Serialize OFF with the execution worker's durable hand-off.
+                with self.queue.store.database:
+                    current = self.bridge.read_config()
+                    self.bridge.write_config(
+                        replace(current, bot_enabled=enabled)
+                    )
+                    if not enabled:
+                        for mode in ("PAPER", "REAL"):
+                            self.execution.cancel_unsubmitted_bot_orders(mode)
             except Exception as exc:
                 error = str(exc)
             self._post_ui(lambda: self._finish_bot_toggle(enabled, error))
 
         threading.Thread(target=write_bridge, name="viking-bot-toggle", daemon=True).start()
 
+    def _toggle_ema_cross_override(self) -> None:
+        if config.VIKING_MODE:
+            return
+        if getattr(self, "_ema_override_busy", False):
+            return
+        symbol, mode = self.symbol.get().strip().upper(), self.mode.get().strip().upper()
+        if not symbol or mode not in {"REAL", "PAPER"}:
+            return
+        self._ema_override_busy = True
+        self.preview_ema_override.configure(state="disabled")
+
+        def write_override() -> None:
+            error, enabled = "", False
+            try:
+                with self.queue.store.database:
+                    current = self.bridge.read_config()
+                    enabled = not current.ema_cross_bypassed(symbol, mode)
+                    overrides = dict(current.ema_cross_overrides)
+                    key = f"{mode}|{symbol}"
+                    if enabled:
+                        overrides[key] = uuid.uuid4().hex
+                    else:
+                        overrides.pop(key, None)
+                    self.bridge.write_config(replace(current, ema_cross_overrides=overrides))
+                    if not enabled:
+                        for intent in self.queue.list_all():
+                            if (intent.symbol == symbol and intent.execution_mode == mode
+                                    and intent.source == "BOT" and intent.side == "BUY"
+                                    and intent.details.get("ema_cross_override")
+                                    and not intent.handed_off_at and not intent.broker_order_id):
+                                self.queue.cancel_local(intent.id)
+                                self.queue.cancel_claimed_local(intent.id, "Đã tắt bỏ cắt EMA")
+            except Exception as exc:
+                error = str(exc)
+            self._post_ui(lambda: self._finish_ema_cross_override(symbol, mode, enabled, error))
+
+        threading.Thread(target=write_override, name="viking-ema-override", daemon=True).start()
+
+    def _finish_ema_cross_override(self, symbol: str, mode: str, enabled: bool, error: str) -> None:
+        self._ema_override_busy = False
+        if error:
+            self._log(f"{symbol} · Không lưu được bỏ cắt EMA: {error}", "bot")
+        else:
+            self._log(f"{symbol} · {mode} · BỎ CẮT EMA {'ON' if enabled else 'OFF · theo RULE'}", "bot")
+        self._update_order_preview()
+
+    def _reset_ema_cross_override_after_send(self, intent: OrderIntent) -> None:
+        """Consume only the activation used by this POST; keep the sent order intact."""
+        with self.queue.store.database:
+            current = self.bridge.read_config()
+            activation = intent.details.get("ema_cross_override_activation")
+            if not activation or current.ema_cross_override_id(intent.symbol, intent.execution_mode) != activation:
+                return
+            overrides = dict(current.ema_cross_overrides)
+            overrides.pop(f"{intent.execution_mode}|{intent.symbol}", None)
+            self.bridge.write_config(replace(current, ema_cross_overrides=overrides))
+
     def _finish_bot_toggle(self, enabled: bool, error: str = "") -> None:
         self._bot_toggle_busy = False
         if error:
-            self._paint_bot(not enabled, force=True)
-            self._log(f"Không đổi được trạng thái BOT: {error}", "bot")
+            # A failed OFF write must never restore automatic selling. Keep
+            # the local execution gate shut until another explicit toggle.
+            self._bot_sync_until = float("inf")
+            self._paint_bot(False, force=True)
+            self._log(f"Không lưu được trạng thái BOT; giữ OFF tại app: {error}", "bot")
             return
         self._bot_sync_until = time.time() + 3.0
         self._paint_bot(enabled, force=True)
@@ -956,25 +1170,25 @@ class DashboardActionsMixin:
             broker_managed: list[OrderIntent] = []
             for mode in ("PAPER", "REAL"):
                 local_cancelled, local_broker_managed = (
-                    self.execution.cancel_unsubmitted_bot_buys(mode)
+                    self.execution.cancel_unsubmitted_bot_orders(mode)
                 )
                 cancelled.extend(local_cancelled)
                 broker_managed.extend(local_broker_managed)
             if cancelled:
                 self._log(
-                    f"MUA TỰ ĐỘNG OFF · đã hủy {len(cancelled)} BUY BOT chưa gửi.",
+                    f"BOT OFF · đã hủy {len(cancelled)} yêu cầu mua/bán tự động chưa gửi.",
                     "bot",
                 )
             for intent in broker_managed:
                 self._log(
-                    f"MUA TỰ ĐỘNG OFF · {intent.symbol} có BUY {intent.status} "
+                    f"BOT OFF · {intent.symbol} có {intent.side} {intent.status} "
                     "đã lên luồng broker; cần kiểm tra/hủy thủ công.",
                     "bot",
                 )
         self._log(
-            "MUA TỰ ĐỘNG ON · cho phép mở lệnh mới."
+            "BOT ON · cho phép mua/bán tự động theo RULE và quyền vị thế."
             if enabled
-            else "MUA TỰ ĐỘNG OFF · ngừng mở lệnh mới; vị thế đang giữ vẫn được quản lý.",
+            else "BOT OFF · dừng mua/bán tự động ở REAL/PAPER; vẫn đối soát và cho phép lệnh tay.",
             "bot",
         )
 
@@ -994,11 +1208,11 @@ class DashboardActionsMixin:
                 # have the rule state/mode widget wired yet.
                 pause_active = False
         if pause_active:
-            text, colour, hover = "MUA AUTO · CHỜ", COL_WARN, "#D97706"
+            text, colour, hover = "BOT · CHỜ", COL_WARN, "#D97706"
         elif enabled:
-            text, colour, hover = "MUA AUTO · ON", COL_GREEN, "#16A34A"
+            text, colour, hover = "BOT · ON", COL_GREEN, "#16A34A"
         else:
-            text, colour, hover = "MUA AUTO · OFF", COL_GRAY, "#4B515B"
+            text, colour, hover = "BOT · OFF", COL_GRAY, "#BFDBFE"
         self.bot_button.configure(
             text=text,
             fg_color=colour,
@@ -1019,9 +1233,12 @@ class DashboardActionsMixin:
             self._apply_dnse_account,
             lambda visible: self._set_tool_popup_state("CONNECTION", visible),
             self._reset_paper,
+            defer_build=True,
         )
 
     def _rule_settings(self) -> None:
+        if config.VIKING_MODE:
+            return
         if getattr(self, "_rule_popup_opening", False):
             return
         self._rule_popup_opening = True
@@ -1042,6 +1259,8 @@ class DashboardActionsMixin:
             self._rule_popup_opening = False
 
     def _create_rule_popup(self, *, show: bool = True) -> RuleSettingsPopup:
+        if config.VIKING_MODE:
+            raise RuntimeError("RULE được quản lý nội bộ trong VIKING MODE")
         return RuleSettingsPopup(
             self, self.settings, self.account_id, self._settings_saved,
             lambda visible: self._set_tool_popup_state("RULE", visible),
@@ -1050,6 +1269,8 @@ class DashboardActionsMixin:
         )
 
     def _schedule_rule_preload(self) -> None:
+        if config.VIKING_MODE:
+            return
         if not self.running or getattr(self, "_rule_popup_opening", False):
             return
         popup = self._rule_settings_popup
@@ -1068,6 +1289,8 @@ class DashboardActionsMixin:
 
     def _preload_rule_settings(self) -> None:
         self._rule_preload_after = None
+        if config.VIKING_MODE:
+            return
         if not self.running or getattr(self, "_rule_popup_opening", False):
             return
         popup = self._rule_settings_popup
@@ -1085,7 +1308,7 @@ class DashboardActionsMixin:
         button = self.rule_button if name == "RULE" else self.connection_button
         button.configure(
             fg_color=COL_GREEN if visible else COL_GRAY,
-            hover_color="#16A34A" if visible else "#4B515B",
+            hover_color="#16A34A" if visible else "#BFDBFE",
         )
 
     def _reset_paper(self, balance: float) -> None:
@@ -1102,14 +1325,15 @@ class DashboardActionsMixin:
             symbols = set(self.settings.watchlist) | set(self.settings.priority_symbols)
             for stream in ("REAL", "PAPER"):
                 sync(symbols, stream, now=admitted)
-        current = self.bridge.read_config()
-        self.bridge.write_config(
-            RuntimeConfig(
-                watchlist=list(self.settings.watchlist),
-                paper_mode=self.settings.paper_mode,
-                bot_enabled=current.bot_enabled,
+        with self.queue.store.database:
+            current = self.bridge.read_config()
+            self.bridge.write_config(
+                replace(current,
+                    watchlist=list(self.settings.watchlist),
+                    paper_mode=self.settings.paper_mode,
+                    bot_enabled=current.bot_enabled,
+                )
             )
-        )
         self.symbol_entry.configure(values=self.settings.watchlist or ["FPT"])
         self._reload_telegram()
         self._refresh_local()
@@ -1140,18 +1364,24 @@ class DashboardActionsMixin:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             process.kill()
+            process.wait(timeout=5)
+        output_worker = getattr(self, "_daemon_output_thread", None)
+        if output_worker is not None:
+            output_worker.join(timeout=2)
 
     def _start_daemon(self) -> None:
         if not self.running or (self.daemon_process and self.daemon_process.poll() is None):
             return
         self.bridge.log_dir.mkdir(parents=True, exist_ok=True)
-        with (self.bridge.log_dir / "daemon-process.log").open("ab") as stream:
-            self.daemon_process = subprocess.Popen(
-                [sys.executable, "-m", "viking_v2.services.daemon", "--account", self.account_id],
-                cwd=config.PROJECT_ROOT,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
-            )
+        self.daemon_process = subprocess.Popen(
+            [sys.executable, "-m", "viking_v2.services.daemon", "--account", self.account_id],
+            cwd=config.PROJECT_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env={**os.environ, "MONEY_HUNTER_DAEMON_CAPTURED": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self._daemon_output_thread = capture_process_output(
+            self.daemon_process, self.bridge.log_dir / "daemon-process.log",
+        )
         self._daemon_started_at = time.time()
         self._daemon_dead_pid = 0
         self._daemon_restart_after = self._daemon_started_at + 2.0
@@ -1179,7 +1409,10 @@ class DashboardActionsMixin:
             str(token or "").strip(),
             str(self.settings.telegram_buy_delivery_mode),
             int(self.settings.telegram_buy_batch_minutes),
+            bool(self.settings.telegram_replay_missed),
         )
+        delivery_epoch = self.rule_state.configure_telegram_delivery(
+            bool(signature[0] and signature[1] and signature[2]), signature[1], replay_missed=signature[5])
         if not force and signature == self._telegram_signature:
             if self.telegram and not DashboardActionsMixin._telegram_notification_enabled(
                 self, "buy_queued",
@@ -1188,14 +1421,15 @@ class DashboardActionsMixin:
             return
         previous = self.telegram
         previous_signature = self._telegram_signature
-        enabled, chat_id, token, delivery_mode, batch_minutes = signature
+        enabled, chat_id, token, delivery_mode, batch_minutes, replay_missed = signature
         effective_batch_minutes = batch_minutes if delivery_mode == "BATCH" else 0
         same_connection = (
             previous is not None and previous_signature is not None
             and previous_signature[:3] == signature[:3]
+            and previous_signature[5:] == signature[5:]
         )
         if previous and not same_connection:
-            previous.cancel_pending_buys()
+            previous.deactivate()
         self._telegram_signature = signature
         self.telegram = previous if same_connection else None
         if enabled and chat_id and token:
@@ -1207,6 +1441,8 @@ class DashboardActionsMixin:
                 self.telegram = SignalTelegramService(
                     TelegramClient(token), chat_id=chat_id,
                     buy_batch_minutes=effective_batch_minutes,
+                    delivery_allowed=lambda: bool(self.settings.telegram_enabled
+                        and self.rule_state.telegram_delivery_current(delivery_epoch)),
                 )
             delivery = f"gom {batch_minutes} phút" if delivery_mode == "BATCH" else "gửi ngay"
             self._log(f"Telegram BUY {delivery}; CLOSED gửi ngay đã áp dụng.")
@@ -1240,10 +1476,15 @@ class DashboardActionsMixin:
                                     getattr(self, "_technical_signal_status", {}),
                                     exchange=details.get("exchange", ""), mode=mode)
 
-    def _claim_telegram_event(self, key: str, symbol: str, occurrence: str) -> bool:
+    def _claim_telegram_event(self, key: str, symbol: str, occurrence: str, *, deliver: bool = True) -> bool:
         category = str(key or "").split("|", 1)[0]
+        alert_key = f"TELEGRAM|{str(key or '').upper()}|{str(symbol or '').upper()}"
+        if not self.rule_state.observe_telegram_event(alert_key, str(occurrence or "")):
+            return False
+        if not getattr(self.settings, "telegram_enabled", True) or not deliver:
+            return False
         return self.rule_state.claim_alert_with_cooldown(
-            f"TELEGRAM|{str(key or '').upper()}|{str(symbol or '').upper()}",
+            alert_key,
             str(occurrence or ""),
             DashboardActionsMixin._telegram_cooldown_seconds(self, category),
         )
@@ -1259,10 +1500,29 @@ class DashboardActionsMixin:
         execution_mode: str = "",
         order_intent: OrderIntent | None = None,
     ) -> dict[str, Any] | None:
+        if decision.reason == "BUY_SIGNAL_ALREADY_PROCESSED":
+            return None  # A repeated poll is neither a new BUY nor a new failure notice.
         service = self.telegram
         details = decision.details if isinstance(decision.details, dict) else {}
+        if order_intent and order_intent.side == "SELL" and order_intent.source == "EM":
+            DashboardActionsMixin._notify_buy_order_progress(self, order_intent)
+        # A quiet poll/missing data never resets Telegram's PROTECT latch.
+        # Rearm only after a fresh matched quote actually recovers above its floor.
+        stage = str(details.get("protection_stage", ""))
+        trade_id = str(details.get("trade_id", ""))
+        if stage in {"ARM", "DYN"} and trade_id and quote_is_fresh(tick, symbol):
+            self.rule_state.observe_telegram_protect_price(
+                f"TELEGRAM|EXIT|{stage}|{execution_mode}|{trade_id}|{symbol}".upper(),
+                _price_unit(tick.get("price", 0)), _number(details.get("normal_trigger_price")))
         for notice in details.get("exit_wait_notices") or []:
             kind = notice.get("kind", "")
+            if kind.startswith("PROTECT ") and quote_is_fresh(tick, symbol):
+                level = _number(details.get("normal_trigger_price")) if kind == f"PROTECT {stage}" else _number(notice.get("protect_price"))
+                if level > 0 and _price_unit(tick.get("price", 0)) > level:
+                    self.rule_state.observe_telegram_protect_price(
+                        f"TELEGRAM|EXIT|{kind.removeprefix('PROTECT ')}|{execution_mode}|{trade_id}|{symbol}".upper(),
+                        _price_unit(tick.get("price", 0)), level)
+                    continue  # Retained evidence of a cleared breach is not a new alert.
             category = ("indicator_exit" if kind == "E" else "dynamic_protect" if kind == "PROTECT DYN"
                         else "sl_tp" if kind in {"STOP_LOSS", "TAKE_PROFIT"} else "protect")
             family = kind.removeprefix("PROTECT ")
@@ -1273,6 +1533,13 @@ class DashboardActionsMixin:
                     self, service, category, f"EXIT|{family}|{execution_mode}|{details.get('trade_id', '')}", symbol,
                     notice["occurrence"], {**notice, "notice_kind": "EXIT_WAIT"})
         arm_notice = details.get("protect_arm_notice")
+        start_notice = details.get("protect_dynamic_start_notice")
+        if (isinstance(start_notice, dict) and trade_id and service and self.settings.telegram_enabled
+                and DashboardActionsMixin._telegram_notification_enabled(self, "protect_armed")
+                and DashboardActionsMixin._telegram_notification_enabled(self, "dynamic_protect")):
+            DashboardActionsMixin._queue_telegram_notice(
+                self, service, "protect_armed", f"DYNAMIC_START|{execution_mode}|{trade_id}", symbol,
+                trade_id, {**start_notice, "notice_kind": "DYNAMIC_START"})
         if (isinstance(arm_notice, dict) and service and self.settings.telegram_enabled
                 and DashboardActionsMixin._telegram_notification_enabled(self, "protect_armed")):
             occurrence = f"{details.get('trade_id', '')}|{arm_notice['armed_at']}"
@@ -1303,6 +1570,7 @@ class DashboardActionsMixin:
                      if session["active"] else None)
         if technical:
             technical["session"] = session
+            technical["event_at"] = details.get("signal_time") or technical["observed_at"]
         settings = getattr(self, "settings", None)
         rules = getattr(settings, "rule_parameters", {}) or {}
         session_key = "|".join(str(value) for value in (
@@ -1341,13 +1609,8 @@ class DashboardActionsMixin:
                 or bool(PROTECTION_EVENTS.intersection(str(decision.reason or "").upper().split("+")))
             )
         )
-        if order_intent and order_intent.side == "SELL" and not protect_hit:
-            if service and DashboardActionsMixin._telegram_notification_enabled(self, "sell_queued"):
-                DashboardActionsMixin._queue_telegram_notice(
-                    self, service, "sell_queued", f"SELL_REQUEST|{execution_mode}", symbol, order_intent.id,
-                    {"notice_kind": "SELL_REQUEST", "symbol": symbol, "execution_mode": execution_mode,
-                     "order_id": order_intent.id, "quantity": order_intent.quantity,
-                     "status": order_intent.status, "reason": decision.reason})
+        if order_intent and order_intent.side == "SELL":
+            DashboardActionsMixin._notify_buy_order_progress(self, order_intent)
             return None
         if protect_hit:
             stage = str(details.get("protection_stage", "ARM") or "ARM")
@@ -1356,6 +1619,8 @@ class DashboardActionsMixin:
                 return None
             if order_intent and not DashboardActionsMixin._telegram_notification_enabled(self, "sell_queued"):
                 return None
+            if order_intent and order_intent.status in {"PENDING", "SENDING"}:
+                return None  # Normal queue creation stays in the app; broker progress has its own notice.
             occurrence = str(
                 details.get("protect_occurrence")
                 or details.get("signal_cycle")
@@ -1375,6 +1640,8 @@ class DashboardActionsMixin:
                     "dynamic_policy": str(details.get("dynamic_policy", "") or ""),
                     "arm_pct": float(details.get("normal_arm_pct", 0.0) or 0.0),
                     "giveback_pct": float(details.get("normal_giveback_pct", 0.0) or 0.0),
+                    "trail_basis": str(details.get("normal_trail_basis", "") or ""),
+                    "repeat_below_arm_enabled": bool(details.get("normal_repeat_below_arm_enabled", False)),
                     "atr_value": float(details.get("normal_atr_value", 0.0) or 0.0),
                     "order_id": order_intent.id if order_intent else "",
                     "order_quantity": order_intent.quantity if order_intent else 0,
@@ -1399,7 +1666,12 @@ class DashboardActionsMixin:
                     "policy": "AUTO" if decision.action == "SELL" else "ALERT",
                     "execution_mode": execution_mode,
                     "initial_hit": int(details.get("normal_event_count", 0) or 0) == 0,
+                    "observed_at": order_intent.created_at if order_intent else decision.timestamp,
                 }
+            if details.get("protect_step") is not None:
+                payload["protect_step"] = dict(details["protect_step"])
+                payload["price"] = payload["protect_step"]["price"]
+                payload["observed_at"] = datetime.fromtimestamp(decision.timestamp, VN_TZ).isoformat()
             DashboardActionsMixin._queue_telegram_notice(
                 self, service, category, f"EXIT|{stage}|{execution_mode}|{details.get('trade_id', '')}",
                 symbol, occurrence, {**payload, "notice_kind": "PROTECT_HIT"})
@@ -1434,6 +1706,7 @@ class DashboardActionsMixin:
                     "ema_enabled": bool(details.get("indicator_exit_use_ema", True)),
                     "rsi_enabled": bool(details.get("indicator_exit_use_rsi", True)),
                     "execution_mode": execution_mode,
+                    "observed_at": details.get("indicator_exit_observed_at", details.get("signal_time", decision.timestamp)),
                 }
             DashboardActionsMixin._queue_telegram_notice(
                 self, service, "indicator_exit", f"EXIT|E|{execution_mode}|{details.get('trade_id', '')}",
@@ -1483,23 +1756,9 @@ class DashboardActionsMixin:
                     or not DashboardActionsMixin._telegram_notification_enabled(self, "buy_queued")
                     or not DashboardActionsMixin._claim_telegram_event(self, f"buy_entry|{execution_mode}", symbol, entry_id)):
                 return record
+        if order_intent is not None:
+            return record  # Send only broker acceptance/fills, rather than a second normal queued message.
         if DashboardActionsMixin._telegram_notification_enabled(self, "buy_queued"):
-            order_info = None
-            if order_intent is not None:
-                checks = details.get("entry_checks") or {}
-                fee_rate = max(0.0, float(checks.get("buy_fee_rate", 0.0) or 0.0))
-                budget_price = float(order_intent.details.get("reservation_price", 0.0) or 0.0)
-                if budget_price > 0:
-                    value = order_intent.quantity * budget_price * 1000.0
-                    order_info = {
-                        "order_id": order_intent.id, "created_at": order_intent.created_at,
-                        "order_type": order_intent.order_type, "quantity": order_intent.quantity,
-                        "budget_price": budget_price, "fee_vnd": value * fee_rate,
-                        "gross_vnd": value * (1.0 + fee_rate),
-                        "budget_vnd": order_intent.entry_budget * (1.0 + fee_rate),
-                        "entry_orders_used": checks.get("entry_orders_used", 0),
-                        "entry_orders_max": checks.get("entry_orders_max", 1),
-                    }
             threading.Thread(
                 target=service.notify_buy,
                 kwargs={
@@ -1508,7 +1767,6 @@ class DashboardActionsMixin:
                     "price": price,
                     "market_state": decision.market_state,
                     "execution_mode": execution_mode,
-                    "order_info": order_info,
                 },
                 daemon=True,
             ).start()
@@ -1586,6 +1844,8 @@ class DashboardActionsMixin:
 
     def _queue_telegram_notice(self, service: Any, category: str, key: str, symbol: str,
                                occurrence: str, payload: dict, *, watch_id: str = "", session=None) -> None:
+        if not self.settings.telegram_enabled or self.telegram is not service:
+            return
         batch = (category in {"blocked_buy", "buy_lost"}
                  and DashboardActionsMixin._technical_telegram_batch_enabled(self))
         identity = self.rule_state.queue_telegram_notice(
@@ -1603,7 +1863,7 @@ class DashboardActionsMixin:
         from ..services.position_notifications import position_notice_context
         read_cycles = getattr(getattr(self, "trade_state", None), "list_cycles", None)
         read_intents = getattr(getattr(self, "queue", None), "list_all", None)
-        snapshot = getattr(self, "snapshots", {}).get(mode)
+        snapshot = (displayed_account_snapshot(self, mode) if mode in getattr(self, "snapshots", {}) else None)
         context = position_notice_context(symbol, mode,
             cycles=read_cycles() if callable(read_cycles) else (),
             positions=snapshot[1] if snapshot is not None else None,
@@ -1637,6 +1897,8 @@ class DashboardActionsMixin:
                     return
                 selected = []
                 for notice in notices:
+                    if not self.rule_state.telegram_delivery_current(notice.get("delivery_epoch", "")):
+                        continue  # A new connection owns any retained copy now.
                     delivery = technical_delivery(notice, self.settings, getattr(self, "_technical_signal_status", {}))
                     if (delivery is None or not DashboardActionsMixin._technical_telegram_notice_is_current(self, notice)
                             or not DashboardActionsMixin._telegram_notification_enabled(self, notice["category"])
@@ -1661,59 +1923,130 @@ class DashboardActionsMixin:
         threading.Thread(target=send_digest, kwargs={}, daemon=True).start()
 
     def _dispatch_telegram_notice(self, identity: str, service: Any) -> None:
-        notice = self.rule_state.claim_telegram_notice(identity)
+        notice = self.rule_state.claim_telegram_notice(identity, cooldowns={
+            key: DashboardActionsMixin._telegram_cooldown_seconds(self, key)
+            for key in set(getattr(self.settings, "telegram_cooldown_minutes", {}) or {}) | {"protect", "dynamic_protect", "sl_tp"}
+        })
         if notice is None:
             return
 
         def send_notice() -> None:
             sent = False
+            receipt = {}
             try:
                 current_service = getattr(self, "telegram", service)
                 destination = str(getattr(current_service, "chat_id", getattr(self.settings, "telegram_chat_id", "")))
                 kind = notice["payload"].get("notice_kind")
+                if (not self.rule_state.telegram_delivery_current(notice.get("delivery_epoch", ""))
+                        or (not self.settings.telegram_enabled and self.settings.telegram_replay_missed)):
+                    return  # Do not remove a retained copy rebound to a newer epoch.
                 if (not self.settings.telegram_enabled
                         or not DashboardActionsMixin._telegram_notification_enabled(self, notice["category"])
                         or (notice.get("batch_technical")
                             and not DashboardActionsMixin._technical_telegram_notice_is_current(self, notice))
                         or destination != notice["destination"]
                         or (kind == "EXIT_WAIT" and not DashboardActionsMixin._telegram_notification_enabled(self, "exit_wait"))
+                        or (kind == "DYNAMIC_START" and not DashboardActionsMixin._telegram_notification_enabled(self, "dynamic_protect"))
                         or (kind == "PROTECT_HIT" and notice["payload"].get("order_id")
                             and not DashboardActionsMixin._telegram_notification_enabled(self, "sell_queued"))):
                     self.rule_state.discard_telegram_notice(identity)
                     return
                 if current_service is not service:
                     return  # A reconfigured service may retry this retained notice.
+                if kind == "OHLC_HEALTH" and not DashboardActionsMixin._ohlc_notice_is_current(self, notice):
+                    self.rule_state.discard_telegram_notice(identity)
+                    return
+                if (kind in {"SELL_REQUEST", "PROTECT_HIT"} and notice["payload"].get("order_id")
+                        and self.rule_state.telegram_order_progress_exists(
+                            notice["symbol"], notice["execution_mode"], notice["payload"]["order_id"])):
+                    self.rule_state.discard_telegram_notice(identity)
+                    return
                 delivery = None
                 if notice["category"] in TECHNICAL_CATEGORIES:
                     delivery = technical_delivery(notice, self.settings, getattr(self, "_technical_signal_status", {}))
                     if delivery is None:
                         self.rule_state.discard_telegram_notice(identity)
                         return
-                if notice["category"] == "closed":
+                position_kinds = {"EXIT_WAIT", "PROTECT_HIT", "SELL_REQUEST", "INDICATOR_ALERT", "PROTECT_ARM", "DYNAMIC_START"}
+                position_payload = {key: value for key, value in notice["payload"].items() if key != "notice_kind"}
+                if notice["payload"].get("notice_kind") in position_kinds:
+                    context = DashboardActionsMixin._technical_position_context(self, notice["symbol"], notice["execution_mode"])
+                    position_payload["break_even"] = (context or {}).get("break_even")
+                if kind == "OHLC_HEALTH":
+                    sent = bool(service.notify_system_alert(
+                        summary=notice["payload"]["summary"], execution_mode=notice["execution_mode"],
+                        severity=notice["payload"]["severity"]))
+                elif notice["category"] == "closed" and kind not in ORDER_PROGRESS_KINDS:
                     payload = notice["payload"]
                     sent = bool(service.notify_closed(
-                        cycle=TradeCycle.from_dict(payload["cycle"]), reason=payload["reason"]))
+                        cycle=TradeCycle.from_dict(payload["cycle"]), reason=payload["reason"],
+                        closing_sale=payload.get("closing_sale")))
                 elif notice["payload"].get("notice_kind") == "EXIT_WAIT":
-                    payload = {key: value for key, value in notice["payload"].items() if key != "notice_kind"}
-                    sent = bool(service.notify_exit_wait(**payload))
+                    sent = bool(service.notify_exit_wait(**position_payload))
                 elif notice["payload"].get("notice_kind") == "PROTECT_HIT":
-                    payload = {key: value for key, value in notice["payload"].items() if key != "notice_kind"}
-                    sent = bool(service.notify_protect_alert(**payload))
+                    sent = bool(service.notify_protect_alert(**position_payload))
                 elif notice["payload"].get("notice_kind") == "SELL_REQUEST":
-                    payload = {key: value for key, value in notice["payload"].items() if key != "notice_kind"}
-                    sent = bool(service.notify_sell_request(**payload))
-                elif notice["payload"].get("notice_kind") == "BUY_PROGRESS":
-                    sent = bool(service.notify_buy_progress(OrderIntent.from_dict(notice["payload"]["intent"])))
+                    sent = bool(service.notify_sell_request(**position_payload))
+                elif kind in ORDER_PROGRESS_KINDS:
+                    source = notice["payload"]["intent"]
+                    if (not notice["payload"].get("closed_cycle")
+                            and (source["status"] not in ORDER_PROGRESS_URGENT
+                                 or source["side"] == "SELL" and source["status"] == "FILLED")
+                            and self.rule_state.telegram_closed_summary_exists(
+                                source["symbol"], source["execution_mode"], source.get("trade_id", ""))):
+                        self.rule_state.discard_telegram_notice(identity)
+                        return
+                    previous = self.rule_state.telegram_order_delivery(
+                        identity, notice["attempt_id"], service.transport_key)
+                    if previous is None:
+                        return
+                    intent = OrderIntent.from_dict(notice["payload"]["intent"])
+                    if notice["payload"].get("closed_cycle"):
+                        sent = bool(service.notify_closed(
+                            cycle=TradeCycle.from_dict(notice["payload"]["closed_cycle"]), reason=intent.reason,
+                            closing_sale=notice["payload"].get("closing_sale"),
+                            message_id=previous.get("message_id", 0), receipt=receipt))
+                    else:
+                        financial = notice["payload"].get("sale_financial")
+                        if intent.side == "SELL" and financial is None:
+                            from ..services.position_notifications import sale_financial_context
+                            cycle_data = notice["payload"].get("sale_cycle")
+                            cycle = TradeCycle.from_dict(cycle_data) if cycle_data else None
+                            accounting = None
+                            reader = getattr(getattr(self, "daily_fees", None), "history", None)
+                            if cycle and intent.filled_quantity and reader:
+                                try:
+                                    from .sell_pnl import sell_pnl_projection
+                                    orders = [OrderIntent.from_dict(row) for row in notice["payload"].get("sale_orders", [])]
+                                    journal = reader.read_all()
+                                    broker_rows = notice["payload"].get("sale_broker", [])
+                                    if intent.execution_mode == "REAL":
+                                        from .statement_import import statement_broker_rows
+                                        broker_rows = statement_broker_rows(self, journal, broker_rows, [cycle], orders)
+                                    accounting = sell_pnl_projection(journal, {intent.execution_mode: broker_rows},
+                                        [cycle], orders).get((intent.execution_mode, intent.id))
+                                except Exception:
+                                    pass  # Missing history is explicit; never turn it into zero PnL.
+                            financial = sale_financial_context(intent, cycle, accounting)
+                            financial = self.rule_state.freeze_telegram_sale_context(identity, notice["attempt_id"], financial)
+                            if financial is None:
+                                return
+                        sent = bool(service.notify_buy_progress(intent,
+                            observed_at=notice["payload"].get("observed_at", notice["created_at"]),
+                            message_id=previous.get("message_id", 0),
+                            new_message=intent.status in ORDER_PROGRESS_URGENT, receipt=receipt,
+                            sale_financial=financial, waiting_reason=notice["payload"].get("waiting_reason", "")))
                 elif notice["payload"].get("notice_kind") == "INDICATOR_ALERT":
-                    payload = {key: value for key, value in notice["payload"].items() if key != "notice_kind"}
-                    sent = bool(service.notify_indicator_exit_alert(**payload))
+                    sent = bool(service.notify_indicator_exit_alert(**position_payload))
                 elif notice["payload"].get("notice_kind") == "PROTECT_ARM":
-                    payload = {key: value for key, value in notice["payload"].items() if key != "notice_kind"}
-                    sent = bool(service.notify_protect_armed(**payload))
+                    sent = bool(service.notify_protect_armed(**position_payload))
+                elif notice["payload"].get("notice_kind") == "DYNAMIC_START":
+                    sent = bool(service.notify_dynamic_started(**position_payload))
                 else:
                     method = (service.notify_technical_buy if notice["category"] == "blocked_buy"
                               else service.notify_buy_lost)
-                    payload = {**notice["payload"], **(delivery or {})}
+                    payload = {**{key: value for key, value in notice["payload"].items() if key != "event_at"},
+                               **(delivery or {})}
                     payload["position_context"] = DashboardActionsMixin._technical_position_context(self, notice["symbol"], notice["execution_mode"])
                     sent = bool(method(**payload))
             except Exception as exc:
@@ -1722,14 +2055,26 @@ class DashboardActionsMixin:
                     logger.warning("Telegram notice delivery failed: %s", type(exc).__name__)
             finally:
                 lost = self.rule_state.finish_telegram_notice(
-                    identity, notice["attempt_id"], sent=sent)
+                    identity, notice["attempt_id"], sent=sent,
+                    **({"message_id": receipt.get("message_id", 0), "transport_key": service.transport_key}
+                       if notice["payload"].get("notice_kind") in ORDER_PROGRESS_KINDS else {}))
                 if lost:
                     DashboardActionsMixin._notify_buy_lost(self, lost)
+                if notice["payload"].get("notice_kind") in ORDER_PROGRESS_KINDS:
+                    if sent:
+                        service.update_previous_progress(receipt)
+                    # A terminal event may have arrived while this request was
+                    # in flight. Release its lease, then deliver the new result.
+                    for pending in self.rule_state.pending_telegram_notices():
+                        if pending["id"] != identity and pending.get("alert_key") == notice["alert_key"]:
+                            DashboardActionsMixin._dispatch_telegram_notice(self, pending["id"], service)
 
         threading.Thread(target=send_notice, kwargs={}, daemon=True).start()
 
     def _retry_telegram_notices(self) -> None:
         try:
+            if not self.settings.telegram_enabled and self.settings.telegram_replay_missed:
+                return  # Retain the outbox while explicitly opted into replay.
             exchanges = {**getattr(self.settings, "symbol_exchanges", {}),
                          **(getattr(self, "_technical_signal_status", {}).get("symbol_exchanges") or {})}
             self.rule_state.expire_telegram_buy_watches(exchanges=exchanges)
@@ -1770,6 +2115,11 @@ class DashboardActionsMixin:
         snapshot = snapshot or DashboardActionsMixin._technical_buy_snapshot(self, decision, price)
         if not snapshot or not snapshot["valid"]:
             return
+        event_at = snapshot.get("event_at", snapshot["observed_at"])
+        if watch_id:
+            watch = self.rule_state.telegram_buy_watch(symbol, execution_mode)
+            if watch.get("id") == watch_id:
+                event_at = watch.get("observed_at", event_at)
         occurrence = "|".join(
             (
                 signal,
@@ -1790,6 +2140,7 @@ class DashboardActionsMixin:
                 "rsi_enabled": snapshot["rsi_enabled"],
                 "execution_mode": execution_mode,
                 "observed_at": snapshot["observed_at"],
+                "event_at": event_at,
             },
             watch_id=watch_id, session=session,
         )
@@ -1800,16 +2151,15 @@ class DashboardActionsMixin:
         cycle: TradeCycle,
         intent: OrderIntent,
     ) -> None:
-        """Send the second Telegram message only after the position is closed."""
+        """Persist a position summary; it also serves as the last SELL's result."""
         event = str(event or "").upper()
         if event == "EXTERNAL_SELL":
             occurrence = str(intent.broker_order_id or intent.id)
             if (
-                self.telegram
-                and DashboardActionsMixin._telegram_notification_enabled(self, "external_sell")
-                and DashboardActionsMixin._claim_telegram_event(
+                DashboardActionsMixin._claim_telegram_event(
                     self,
                     "external_sell|REAL", cycle.symbol, occurrence,
+                    deliver=bool(self.telegram and DashboardActionsMixin._telegram_notification_enabled(self, "external_sell")),
                 )
             ):
                 threading.Thread(
@@ -1819,6 +2169,8 @@ class DashboardActionsMixin:
                         "quantity": intent.filled_quantity or intent.quantity,
                         "price": float(intent.details.get("fill_price", cycle.avg_exit_price) or 0.0),
                         "remaining_quantity": cycle.open_quantity,
+                        "break_even": (DashboardActionsMixin._technical_position_context(self, cycle.symbol, cycle.execution_mode) or {}).get("break_even"),
+                        "execution_mode": cycle.execution_mode,
                     },
                     daemon=True,
                 ).start()
@@ -1826,22 +2178,39 @@ class DashboardActionsMixin:
                 return
         elif event != "CLOSED" or cycle.source != "BOT":
             return
-        if (cycle.status != "CLOSED" or cycle.open_quantity != 0 or not self.telegram
+        if (cycle.status != "CLOSED" or cycle.open_quantity != 0 or not self.telegram or not self.settings.telegram_enabled
                 or not DashboardActionsMixin._telegram_notification_enabled(self, "closed")):
+            if cycle.status == "CLOSED" and cycle.open_quantity == 0:
+                self.rule_state.claim_closed_telegram_signal(cycle.symbol, cycle.id, cycle.execution_mode)
             return
-        # Claiming the BUY record and persisting CLOSED must commit together.
+        from ..services.position_notifications import closed_sale_context
+        # Fill callbacks can carry the request from before the final delta.
+        # Read its committed cumulative fills, then persist the display context
+        # with the outbox so retries do not change the sale being summarized.
+        read_intent = getattr(getattr(self, "queue", None), "get", None)
+        closing_intent = (read_intent(intent.id) if callable(read_intent) else None) or intent
+        closing_sale = closed_sale_context(cycle, closing_intent)
+        progress = bool(closing_sale and closing_intent.status == "FILLED"
+                        and closing_intent.source != "EXTERNAL_DNSE")
+        # Clean up the optional BUY record and persist CLOSED together. A BUY
+        # during OFF has no Telegram record; its new close still deserves a notice.
         # Delivery happens afterwards; a failed send retains the notice across
         # restarts in the same outbox already used for technical notifications.
         with self.rule_state.store.database:
-            record = self.rule_state.claim_closed_telegram_signal(cycle.symbol, cycle.id, cycle.execution_mode)
-            if not record:
-                return
+            self.rule_state.claim_closed_telegram_signal(cycle.symbol, cycle.id, cycle.execution_mode)
             identity = self.rule_state.queue_telegram_notice(
-                f"TELEGRAM|CLOSED|{cycle.execution_mode}|{cycle.symbol}", cycle.id,
+                (f"TELEGRAM|SELL_PROGRESS|{cycle.execution_mode}|{closing_intent.id}|{cycle.symbol}".upper()
+                 if progress else f"TELEGRAM|CLOSED|{cycle.execution_mode}|{cycle.id}|{cycle.symbol}"),
+                f"CLOSED|{cycle.id}" if progress else cycle.id,
                 {"category": "closed", "symbol": cycle.symbol,
                  "execution_mode": cycle.execution_mode,
                  "destination": str(getattr(self.telegram, "chat_id", self.settings.telegram_chat_id)),
-                 "payload": {"cycle": cycle.to_dict(), "reason": intent.reason}},
+                 "payload": ({"notice_kind": "SELL_PROGRESS", "intent": closing_intent.to_dict(),
+                              "closed_cycle": cycle.to_dict(),
+                              "closing_sale": {**closing_sale, "order_id": closing_intent.id},
+                              "observed_at": time.time()}
+                             if progress else {"cycle": cycle.to_dict(), "reason": intent.reason,
+                                               "closing_sale": closing_sale})},
             )
         if identity:
             DashboardActionsMixin._dispatch_telegram_notice(self, identity, self.telegram)
@@ -1849,9 +2218,10 @@ class DashboardActionsMixin:
     def _show_order_notice(self, title: str, explanation: str, *, warning: bool = False) -> None:
         """Report manual order failures inline; popup preference changes no guard."""
         explanation = str(explanation or title)
+        from .view import short_order_reason
         self._manual_order_notice = {
             "form": _order_form_key(self), "until": time.monotonic() + 15.0,
-            "summary": explanation.splitlines()[0], "hint": explanation,
+            "summary": short_order_reason(explanation.splitlines()[0]), "hint": explanation,
             "level": "WARNING" if warning else "ERROR",
         }
         _render_order_notice(self)
@@ -1866,7 +2236,13 @@ class DashboardActionsMixin:
         mode = self.mode.get()
 
         def blocked(title: str, explanation: str) -> None:
-            self._log(f"{mode} {side} {symbol} · {kind} · CHƯA GỬI: {explanation}", "manual")
+            from .view import _order_form_key
+            key = (_order_form_key(self), side, explanation.splitlines()[0])
+            now = time.monotonic()
+            previous = getattr(self, "_last_blocked_order_log", {})
+            if previous.get("key") != key or now - previous.get("at", 0) >= 30:
+                self._log(f"{mode} {side} {symbol} · {kind} · CHƯA GỬI: {explanation}", "manual")
+                self._last_blocked_order_log = {"key": key, "at": now}
             feedback = getattr(self, "_preview_auto_feedback", {})
             DashboardActionsMixin._show_order_notice(
                 self, title, explanation,
@@ -1970,10 +2346,11 @@ class DashboardActionsMixin:
         # while the backend cycle stayed OPEN, which could corrupt re-entry,
         # loss-streak and position-management state.
         active_cycle = self.trade_state.active_for(symbol, mode)
+        if side == "SELL" and len(self.trade_state.active_positions(symbol, mode)) > 1:
+            blocked("Đặt lệnh", "Mã có nhiều vị thế. Chọn đúng vị thế trong bảng LỆNH ĐANG CHẠY để bán.")
+            return
         trade_id = (
-            active_cycle.id
-            if active_cycle
-            else uuid.uuid4().hex if side == "BUY" else ""
+            uuid.uuid4().hex if side == "BUY" else active_cycle.id if active_cycle else ""
         )
         exchange = self._symbol_exchange(symbol)
         if not exchange:
@@ -2005,6 +2382,7 @@ class DashboardActionsMixin:
             symbol, side, quantity, kind,
             limit_price=limit_price, execution_mode=mode, source="MANUAL",
             trade_id=trade_id, action="OPEN" if side == "BUY" else "CLOSE",
+            reason="MANUAL_BUY" if side == "BUY" else "MANUAL_SELL",
             em_modes=em_modes, sl_mode=sl_mode, sl_value=sl_value,
             tp_mode=tp_mode, tp_value=tp_value,
             allow_ato=self.settings.allow_ato and self._symbol_exchange(symbol) == "HOSE",
@@ -2023,8 +2401,9 @@ class DashboardActionsMixin:
         if symbol not in self.settings.watchlist:
             self.settings.watchlist.append(symbol)
             save_settings(self.settings, self.account_id)
-            current = self.bridge.read_config()
-            self.bridge.write_config(RuntimeConfig(self.settings.watchlist, current.paper_mode, current.bot_enabled))
+            with self.queue.store.database:
+                current = self.bridge.read_config()
+                self.bridge.write_config(replace(current, watchlist=self.settings.watchlist))
         DashboardActionsMixin._log_order_progress(self, result)
         if result.status == "WAITING_TOKEN":
             DashboardActionsMixin._show_order_notice(
@@ -2035,20 +2414,74 @@ class DashboardActionsMixin:
         self._refresh_local()
         _render_order_notice(self)
 
-    def _cancel_selected(self) -> None:
-        mode = "REAL" if self.tabs.get() == "CKCS REAL" else "PAPER"
-        tree = self.trees[mode]
-        actions = [
-            self._running_row_actions[mode][row_id]
-            for row_id in tree.selection()
-            if row_id in self._running_row_actions[mode]
-            and self._running_row_actions[mode][row_id].get("cancellable")
-        ]
+    def _cancel_selected(self, actions: list[dict[str, Any]] | None = None) -> None:
+        if actions is None:
+            mode = "REAL" if self.tabs.get() == "CKCS REAL" else "PAPER"
+            tree = self.trees[mode]
+            actions = [self._running_row_actions.get(mode, {}).get(row_id, {}) for row_id in tree.selection()]
+        actions = [dict(action) for action in actions]
+        books = {mode: dict(rows) for mode, rows in self._running_row_actions.items()}
+        read = lambda: DashboardActionsMixin._prepare_running_cancellation(self, actions, books)
+        if getattr(self, "_position_read_executor", None) is not None:
+            from .window_tasks import read_window
+
+            def ready(top, context):
+                top.destroy()
+                DashboardActionsMixin._confirm_running_cancellation(self, *context)
+
+            read_window(self, "Hủy lệnh đã chọn", "560x160", read, ready)
+        else:
+            DashboardActionsMixin._confirm_running_cancellation(self, *read())
+
+    def _prepare_running_cancellation(self, actions, books):
+        expanded = {}
+        for action in actions:
+            book_actions = books.get(action.get("mode"), {})
+            if action.get("kind") == "position" and action.get("pending_local_ids"):
+                targets = [row for row in book_actions.values() if row.get("kind") == "local"
+                           and row.get("local_id") in action["pending_local_ids"]]
+            else:
+                targets = [action]
+            for target in targets:
+                if target.get("cancellable"):
+                    expanded[(target.get("mode"), target.get("local_id") or target.get("broker_order_id"))] = target
+        actions = list(expanded.values())
+        # A partially filled SELL can retain the old broker ID while only
+        # its local T+ remainder is waiting. Cancel that remainder locally.
+        from ..trading.orders import LOCALLY_CONTROLLABLE_STATUSES, FINAL_STATUSES
+        normalized = []
+        from ..trading.buy_watch import dismissible_buy_result
+        for action in actions:
+            item = self.queue.get(str(action.get("local_id", ""))) if action.get("local_id") else None
+            if item and dismissible_buy_result(item):
+                normalized.append({**action, "broker_order_id": "", "dismiss_buy_watch": True})
+                continue
+            if item and item.status in FINAL_STATUSES | {"UNKNOWN", "CANCEL_PENDING", "REPLACE_PENDING"}:
+                continue
+            if item:
+                action = {**action, "broker_order_id": item.broker_order_id}
+                if item.status in LOCALLY_CONTROLLABLE_STATUSES and item.working_quantity == 0:
+                    action["broker_order_id"] = ""
+            normalized.append(action)
+        actions = normalized
+        auto_exits = {}
+        trades = getattr(self, "trade_state", None)
+        for action in actions:
+            item = self.queue.get(str(action.get("local_id", "")))
+            cycle = trades.get(item.trade_id) if item and item.trade_id and callable(getattr(trades, "get", None)) else None
+            if (item and item.side == "SELL" and item.source == "EM" and cycle and cycle.status == "OPEN"
+                    and cycle.symbol == item.symbol and cycle.execution_mode == item.execution_mode):
+                auto_exits[cycle.id] = cycle
+        return actions, auto_exits
+
+    def _confirm_running_cancellation(self, actions, auto_exits):
         if not actions:
             return
+        pause_text = ("\nTạm dừng TỰ BÁN của " + ", ".join(sorted({cycle.symbol for cycle in auto_exits.values()}))
+                      + " để không tạo lại SELL ngay. Bật lại trong bảng vị thế." if auto_exits else "")
         if not messagebox.askyesno(
             "Hủy lệnh đã chọn",
-            f"Hủy {len(actions)} lệnh đang chọn?",
+            f"Hủy {len(actions)} lệnh đang chọn?" + pause_text,
             parent=self,
         ):
             return
@@ -2059,16 +2492,29 @@ class DashboardActionsMixin:
 
         def cancel_batch() -> None:
             messages: list[str] = []
+            from ..trading.position_repair import pause_position_auto_sell
+            for trade_id, cycle in auto_exits.items():
+                pause_position_auto_sell(self.trade_state, self.queue, trade_id, enabled=False)
+                messages.append(f"{cycle.execution_mode} {cycle.symbol} · TỰ BÁN TẠM DỪNG theo yêu cầu hủy SELL")
             for action in actions:
                 local_id = str(action.get("local_id", "") or "")
                 broker_order_id = str(action.get("broker_order_id", "") or "")
+                if action.get("dismiss_buy_watch"):
+                    dismissed = self.queue.dismiss_buy_watch(local_id)
+                    messages.append(f"CACHE #{local_id[:8]} · "
+                                    f"{'ĐÃ BỎ KHỎI BẢNG' if dismissed else 'BẢN GHI ĐÃ THAY ĐỔI'}")
+                    continue
                 if broker_order_id and action.get("mode") == "REAL":
                     current_item = self.queue.get(local_id) if local_id else None
                     if current_item and current_item.status in {"CANCEL_PENDING", "REPLACE_PENDING", "UNKNOWN"}:
                         continue
                     if local_id:
                         self.queue.mark_broker_cancelled(local_id, "Yêu cầu hủy đang gửi DNSE")
-                    result = self.real.cancel_order(broker_order_id)
+                    try:
+                        result = self.real.cancel_order(broker_order_id)
+                    except Exception:
+                        messages.append(f"DNSE #{broker_order_id}: Chưa rõ kết quả hủy; chờ đối soát")
+                        continue
                     uncertain = result.status == "UNKNOWN" or result.error == "ORDER_STATUS_UNKNOWN"
                     if (result.ok or uncertain) and local_id:
                         self.queue.mark_broker_cancelled(local_id, result.message or "USER_CANCELLED_DNSE")
@@ -2076,7 +2522,9 @@ class DashboardActionsMixin:
                         f"DNSE #{broker_order_id}: {result.status} {result.message or result.error}".strip()
                     )
                     continue
-                cancelled = self.queue.cancel_local(local_id) if local_id else None
+                current_item = self.queue.get(local_id) if local_id else None
+                cancelled = (current_item if current_item and current_item.status == "CANCELLED"
+                             else self.queue.cancel_local(local_id) if local_id else None)
                 messages.append(
                     f"CACHE #{local_id[:8]} · "
                     f"{'ĐÃ HỦY' if cancelled else 'KHÔNG THỂ HỦY'}"
@@ -2096,7 +2544,7 @@ class DashboardActionsMixin:
         if tree is not None:
             self._running_menu(tree)
 
-    def _running_menu(self, tree: ttk.Treeview) -> tk.Menu:
+    def _running_menu(self, tree: ttk.Treeview):
         scale = ctk.ScalingTracker.get_widget_scaling(tree)
         icon_size = max(20, round(20 * scale))
         cached = getattr(self, "_running_context_menu", None)
@@ -2105,13 +2553,10 @@ class DashboardActionsMixin:
         if cached is not None:
             cached.destroy()
         from PIL import Image, ImageDraw, ImageTk
-        menu = tk.Menu(self, tearoff=0, font=("Segoe UI", 16),
-                       background="#22262D", foreground="#E8EBEF",
-                       activebackground="#2B6CB0", activeforeground="#FFFFFF",
-                       disabledforeground="#7C8592", relief="flat", borderwidth=1,
-                       activeborderwidth=0)
+        from .running_menu import RunningContextMenu
+        menu = RunningContextMenu(self, scale=scale)
         icons = []
-        for kind, color in (("open", "#60A5FA"), ("close", "#F87171"), ("buy", "#34D399")):
+        for kind, color in (("open", "#1D4ED8"), ("close", "#DC2626"), ("buy", "#15803D"), ("copy", "#475569")):
             artwork = Image.new("RGBA", (20, 20))
             draw = ImageDraw.Draw(artwork)
             if kind == "open":
@@ -2122,20 +2567,28 @@ class DashboardActionsMixin:
                 draw.rounded_rectangle((2, 2, 17, 17), radius=3, outline=color, width=2)
                 draw.line((6, 6, 13, 13), fill=color, width=2)
                 draw.line((13, 6, 6, 13), fill=color, width=2)
-            else:
+            elif kind == "buy":
                 draw.ellipse((1, 1, 18, 18), outline=color, width=2)
                 draw.polygon(((8, 5), (8, 14), (15, 10)), fill=color)
+            else:
+                draw.rounded_rectangle((3, 2, 13, 14), radius=2, outline=color, width=2)
+                draw.rounded_rectangle((7, 6, 17, 18), radius=2, fill="#F1F5F9", outline=color, width=2)
+                draw.line((10, 10, 14, 10), fill=color, width=1)
+                draw.line((10, 13, 14, 13), fill=color, width=1)
             icons.append(ImageTk.PhotoImage(artwork.resize((icon_size, icon_size), Image.Resampling.LANCZOS), master=tree))
         menu._viking_icons = icons
         menu._viking_icon_size = icon_size
         self._running_context_menu = menu
         return menu
 
-    def _running_right_click(self, event: Any) -> None:
+    def _running_right_click(self, event: Any) -> str:
         tree: ttk.Treeview = event.widget
         row_id = tree.identify_row(event.y)
         if not row_id:
-            return
+            menu = getattr(self, "_running_context_menu", None)
+            if menu is not None:
+                menu.unpost()
+            return "break"
         mode = "REAL" if tree is self.trees.get("REAL") else "PAPER"
         selected = tuple(tree.selection())
         if row_id not in selected:
@@ -2152,18 +2605,36 @@ class DashboardActionsMixin:
         menu.add_command(label="Mở bảng", state="normal" if manageable else "disabled",
                          image=icons[0], compound="left",
                          command=lambda: self._open_running_selection(actions))
-        menu.add_command(label="Đóng", state="normal" if closable else "disabled",
+        hint = getattr(tree, "_viking_column_hint", None)
+        if hint:
+            hint.hide()
+        has_position = any(item.get("kind") == "position" for item in actions)
+        menu.add_command(label="Đóng" if has_position else "Hủy lệnh chờ", state="normal" if closable else "disabled",
                          image=icons[1], compound="left",
-                         command=lambda: self._close_running_selection(actions))
+                         command=(lambda: self._close_running_selection(actions)) if has_position else
+                         lambda: DashboardActionsMixin._cancel_selected(self, actions=actions))
+        if any(item.get("kind") == "position" and item.get("cancellable") for item in actions):
+            menu.add_command(label="Hủy lệnh chờ", image=icons[1], compound="left",
+                             command=lambda: DashboardActionsMixin._cancel_selected(self, actions=actions))
         if len(actions) == 1 and action.get("buy_watch"):
+            menu.add_command(label="Giá LO giả định…", image=icons[0], compound="left",
+                             command=lambda: self._edit_reference_buy(action))
             menu.add_command(label="Bật mua…", state="normal" if action.get("armable") else "disabled",
                              image=icons[2], compound="left",
                              command=lambda: self._arm_running_buy(action))
+        from .running_hints import copy_running_status
+        menu.add_command(label="Sao chép trạng thái", image=icons[3], compound="left",
+                         command=lambda: copy_running_status(tree, selected))
         menu.post(event.x_root, event.y_root)
+        return "break"
 
     def _arm_running_buy(self, action: dict[str, Any]) -> None:
         from .buy_watch import show_arm_buy
         show_arm_buy(self, action)
+
+    def _edit_reference_buy(self, action: dict[str, Any]) -> None:
+        from .buy_watch import show_reference_price
+        show_reference_price(self, action)
 
     def _selected_running_actions(self) -> list[dict]:
         mode = "REAL" if self.tabs.get() == "CKCS REAL" else "PAPER"
@@ -2184,7 +2655,7 @@ class DashboardActionsMixin:
         if any(item.get("kind") == "position" for item in actions):
             show_close_positions(self, actions)
         else:
-            self._cancel_selected()
+            DashboardActionsMixin._cancel_selected(self, actions=actions)
 
     def _set_position_auto_sell(self, action: dict[str, Any], *, enabled: bool) -> None:
         from ..trading.position_repair import pause_position_auto_sell
@@ -2467,9 +2938,28 @@ class DashboardActionsMixin:
                     limit_price=price, result="Yêu cầu sửa đang gửi DNSE")
 
     def _edit_running_order(self, action: dict[str, Any]) -> None:
+        def read():
+            item = self.queue.get(str(action.get("local_id", ""))) if action.get("local_id") else None
+            try:
+                streak = self.trade_state.loss_streak(
+                    str(action.get("symbol", "")), str(action.get("mode", "PAPER")),
+                )
+            except (AttributeError, TypeError, ValueError):
+                streak = 0
+            return item, streak
+
+        if getattr(self, "_position_read_executor", None) is not None:
+            from .window_tasks import read_window
+            read_window(self, "Sửa lệnh & quản lý", "560x275", read,
+                        lambda top, context: DashboardActionsMixin._populate_running_order_editor(self, action, *context, top=top))
+        else:
+            DashboardActionsMixin._populate_running_order_editor(self, action, *read())
+
+    def _populate_running_order_editor(self, action, item, current_streak, *, top=None):
         local_id = str(action.get("local_id", "") or "")
-        item = self.queue.get(local_id) if local_id else None
         if not item and not action.get("broker_order_id"):
+            if top is not None:
+                top.destroy()
             return
         order_type = item.order_type if item else str(action.get("order_type", "LO") or "LO")
         quantity_value = (item.remaining_quantity if item.broker_order_id else item.quantity) if item else max(0, int(action.get("quantity", 0) or 0) - int(action.get("filled_quantity", 0) or 0))
@@ -2481,17 +2971,13 @@ class DashboardActionsMixin:
         initial_sl = float(params.get("initial_sl_pct", -3.5) or -3.5)
         reentry_sl = float(params.get("reentry_sl_pct", -2.5) or -2.5)
         default_tp = float(params.get("take_profit_pct", 7.0) or 7.0)
-        try:
-            current_streak = self.trade_state.loss_streak(
-                str(action.get("symbol", "") or ""), str(action.get("mode", "PAPER") or "PAPER"),
-            )
-        except (AttributeError, TypeError, ValueError):
-            current_streak = 0
         effective_default_sl = reentry_sl if current_streak > 0 else initial_sl
 
-        top = ctk.CTkToplevel(self)
-        top.title("Sửa lệnh & quản lý")
+        if top is None:
+            top = _window(self, "Sửa lệnh & quản lý", "560x275")
         top.geometry("560x275")
+        from .display import fit_work_area
+        fit_work_area(top, showing=True)
         top.resizable(False, False)
         top.transient(self)
         top.grab_set()
@@ -2542,8 +3028,8 @@ class DashboardActionsMixin:
             active = name in selected
             mode_buttons[name].configure(
                 text=f"{EM_LABELS[name]} · {'ON' if active else 'OFF'}",
-                fg_color="#168A47" if active else "#282D34",
-                hover_color="#1EA45A" if active else "#363C45",
+                fg_color="#168A47" if active else "#E2E8F0",
+                hover_color="#1EA45A" if active else "#CBD5E1",
                 text_color=COL_TEXT if active else COL_MUTED,
             )
 
@@ -2556,6 +3042,7 @@ class DashboardActionsMixin:
                 mode_frame, text="", width=132, height=32,
                 font=("Segoe UI", 11, "bold"),
                 corner_radius=7, command=lambda name=key: toggle_mode(name),
+                text_color="#FFFFFF",
             )
             button.grid(row=0, column=column, padx=4, pady=2)
             mode_buttons[key] = button
@@ -2572,14 +3059,15 @@ class DashboardActionsMixin:
         sl_button = ctk.CTkButton(
             target_frame, text="", width=78, height=32,
             font=("Segoe UI", 11, "bold"), corner_radius=7,
+            text_color="#FFFFFF",
         )
 
         def paint_sl() -> None:
             active = bool(sl_enabled.get())
             sl_button.configure(
                 text=f"SL · {'ON' if active else 'OFF'}",
-                fg_color=COL_RED if active else "#282D34",
-                hover_color="#DC2626" if active else "#363C45",
+                fg_color=COL_RED if active else "#E2E8F0",
+                hover_color="#DC2626" if active else "#CBD5E1",
                 text_color=COL_TEXT if active else COL_MUTED,
             )
 
@@ -2603,7 +3091,7 @@ class DashboardActionsMixin:
         sl_hint = ctk.CTkButton(
             target_frame, text="ⓘ", width=26, height=26, corner_radius=6,
             font=("Segoe UI Symbol", 11, "bold"),
-            fg_color="#343A43", hover_color="#4B515B", text_color=COL_TEXT,
+            fg_color="#CBD5E1", hover_color="#BFDBFE", text_color=COL_TEXT,
         )
         sl_hint.grid(row=0, column=2, padx=(0, 8), pady=2)
         _HoverHint(
@@ -2630,7 +3118,7 @@ class DashboardActionsMixin:
         tp_hint = ctk.CTkButton(
             target_frame, text="ⓘ", width=26, height=26, corner_radius=6,
             font=("Segoe UI Symbol", 11, "bold"),
-            fg_color="#343A43", hover_color="#4B515B", text_color=COL_TEXT,
+            fg_color="#CBD5E1", hover_color="#BFDBFE", text_color=COL_TEXT,
         )
         tp_hint.grid(row=0, column=5, padx=(0, 4), pady=2)
         _HoverHint(
@@ -2668,7 +3156,11 @@ class DashboardActionsMixin:
                 raise ValueError
             return "PRICE", price
 
+        saving = False
         def save() -> None:
+            nonlocal saving
+            if saving:
+                return
             try:
                 quantity = int(quantity_entry.get().replace(",", ""))
                 valid, _reason, quantity = validate_quantity(quantity)
@@ -2690,13 +3182,8 @@ class DashboardActionsMixin:
                     return
                 status.configure(text="Đang gửi yêu cầu sửa DNSE…", text_color=COL_WARN)
 
-                def replace_broker() -> None:
-                    try:
-                        self._reserve_running_order_replace(action, quantity, price)
-                    except Exception as exc:
-                        explanation = safe_detail(str(exc))
-                        self._post_ui(lambda: status.configure(text=explanation, text_color=COL_RED))
-                        return
+                def replace_broker():
+                    self._reserve_running_order_replace(action, quantity, price)
                     current_item = self.queue.get(local_id) if local_id else None
                     logical_quantity = (current_item.filled_quantity if current_item else 0) + quantity
                     try:
@@ -2714,34 +3201,55 @@ class DashboardActionsMixin:
                     elif local_id:
                         self.queue.reject_broker_replace(local_id, result.message or result.error or result.status)
 
-                    def finish() -> None:
-                        status.configure(
-                            text=result.message or result.error or result.status,
-                            text_color=COL_GREEN if result.ok else COL_RED,
-                        )
-                        self._refresh_local()
+                    return result
 
-                    self._post_ui(finish)
+                def finish(result):
+                    nonlocal saving
+                    saving = False
+                    save_button.configure(state="normal")
+                    status.configure(text=result.message or result.error or result.status,
+                                     text_color=COL_GREEN if result.ok else COL_RED)
+                    self._refresh_local()
 
-                self._io_executor.submit(replace_broker)
+                saving = True
+                save_button.configure(state="disabled")
+                from .window_tasks import window_task
+                executor = self._io_executor if getattr(self, "_position_read_executor", None) is not None else None
+                window_task(top, executor, replace_broker, finish, failed, cancel_on_close=False)
                 return
-            updated = self.queue.replace_local(
-                local_id, quantity=quantity, limit_price=price,
+            changes = dict(quantity=quantity, limit_price=price,
                 em_modes=sorted(selected), sl_enabled=bool(sl_enabled.get()),
                 sl_mode=sl_mode, sl_value=sl_value,
-                tp_mode=tp_mode, tp_value=tp_value,
-            )
-            if not updated:
-                status.configure(text="Lệnh này không còn sửa được.", text_color=COL_RED)
-                return
-            self._log(
-                f"Đã sửa cache #{local_id[:8]}: KL {quantity}"
-                + (f" · LO {_display_price(price)}" if price else "")
-                + f" · {'+'.join(updated.em_modes) or 'E/M OFF'}"
-                + f" · SL {'ON' if updated.sl_enabled else 'OFF'}"
-            )
-            self._refresh_local()
-            top.destroy()
+                tp_mode=tp_mode, tp_value=tp_value)
+
+            def persist():
+                updated = self.queue.replace_local(local_id, **changes)
+                if not updated:
+                    raise ValueError("Lệnh này không còn sửa được.")
+                return updated
+
+            def finished(updated):
+                self._log(
+                    f"Đã sửa cache #{local_id[:8]}: KL {quantity}"
+                    + (f" · LO {_display_price(price)}" if price else "")
+                    + f" · {'+'.join(updated.em_modes) or 'E/M OFF'}"
+                    + f" · SL {'ON' if updated.sl_enabled else 'OFF'}")
+                self._refresh_local()
+                top.destroy()
+
+            saving = True
+            save_button.configure(state="disabled")
+            status.configure(text="ĐANG LƯU…", text_color=COL_WARN)
+            from .window_tasks import window_task
+            executor = self._io_executor if getattr(self, "_position_read_executor", None) is not None else None
+            window_task(top, executor, persist, finished, failed, cancel_on_close=False)
+
+        def failed(exc):
+            nonlocal saving
+            saving = False
+            save_button.configure(state="normal")
+            status.configure(text=safe_detail(str(exc)) if isinstance(exc, ValueError) else "Không lưu được; kiểm tra trạng thái rồi thử lại.",
+                             text_color=COL_RED)
 
         controls = ctk.CTkFrame(top, fg_color="transparent")
         controls.grid(row=4, column=0, sticky="e", padx=14, pady=(3, 9))
@@ -2752,6 +3260,7 @@ class DashboardActionsMixin:
                 font=("Segoe UI", 11, "bold"),
                 fg_color=COL_WARN, hover_color="#D97706",
                 command=lambda: (self._pause_running_order(action), top.destroy()),
+                text_color="#FFFFFF",
             ).grid(row=0, column=action_column, sticky="ew", padx=(0, 6))
             action_column += 1
         if action.get("resumable"):
@@ -2760,6 +3269,7 @@ class DashboardActionsMixin:
                 font=("Segoe UI", 11, "bold"),
                 fg_color=COL_GREEN, hover_color="#16A34A",
                 command=lambda: (self._resume_running_order(action), top.destroy()),
+                text_color="#FFFFFF",
             ).grid(row=0, column=action_column, sticky="ew", padx=(0, 6))
             action_column += 1
         if action.get("cancellable"):
@@ -2768,15 +3278,20 @@ class DashboardActionsMixin:
                 font=("Segoe UI", 11, "bold"),
                 fg_color=COL_RED, hover_color="#DC2626",
                 command=lambda: (top.destroy(), self._cancel_selected()),
+                text_color="#FFFFFF",
             ).grid(row=0, column=action_column, sticky="ew", padx=(0, 6))
             action_column += 1
-        ctk.CTkButton(
+        save_button = ctk.CTkButton(
             controls, text="LƯU", width=112, height=34,
             font=("Segoe UI", 11, "bold"),
             fg_color=COL_GREEN, hover_color="#16A34A", command=save,
-        ).grid(row=0, column=action_column, sticky="ew")
+            text_color="#FFFFFF",
+        )
+        save_button.grid(row=0, column=action_column, sticky="ew")
 
     def _show_position_management(self, action: dict[str, Any]) -> None:
+        if config.VIKING_MODE:
+            return
         from .position_management import show_position_management
         show_position_management(self, action)
 
@@ -2793,6 +3308,204 @@ class DashboardActionsMixin:
         ticks = self.bridge.read_status().get("ticks") or {}
         tick = ticks.get(str(symbol).upper())
         return tick if isinstance(tick, dict) else None
+
+    def _whipsaw_reset_preview(self, symbol: str, mode: str) -> dict | None:
+        """Read the book-local reset off Tk; never mutate trading state on a refresh."""
+        key = (symbol.upper(), mode.upper())
+        now = time.monotonic()
+        cache = getattr(self, "_whipsaw_preview_cache", {})
+        ready = cache.get("key") == key and now - cache.get("checked_at", 0.) < 6.
+        if (not getattr(self, "_whipsaw_preview_busy", False)
+                and not getattr(self, "_whipsaw_unlock_busy", False)
+                and (getattr(self, "_whipsaw_preview_requested_key", None) != key
+                     or now >= getattr(self, "_whipsaw_preview_retry_after", 0.))):
+            self._whipsaw_preview_busy = True
+            self._whipsaw_preview_requested_key = key
+            self._whipsaw_preview_retry_after = now + 2.
+            generation = getattr(self, "_whipsaw_preview_generation", 0)
+            try:
+                future = self._position_read_executor.submit(self.rule_state.whipsaw_reset, *key)
+            except Exception:
+                self._whipsaw_preview_busy = False
+                self._whipsaw_preview_cache = {"key": key, "checked_at": now, "record": {"error": True}}
+                return {"error": True}
+
+            def completed(result):
+                try:
+                    record = result.result()
+                except Exception:
+                    record = {"error": True}
+
+                def apply():
+                    self._whipsaw_preview_busy = False
+                    if not self.running:
+                        return
+                    if (generation == getattr(self, "_whipsaw_preview_generation", 0)
+                            and (self.symbol.get().strip().upper(), self.mode.get().upper()) == key):
+                        self._whipsaw_preview_cache = {"key": key, "checked_at": time.monotonic(), "record": record}
+                        self._whipsaw_preview_retry_after = time.monotonic() + 2.
+                    self._update_order_preview()
+                self._post_ui(apply)
+
+            future.add_done_callback(completed)
+        return cache.get("record") if ready else None
+
+    def _unlock_preview_whipsaw(self) -> None:
+        if getattr(self, "_whipsaw_unlock_busy", False):
+            return
+        key = whipsaw_preview_key(self.symbol.get(), self.mode.get(), self.settings.rule_parameters)
+        candidate = getattr(self, "_preview_whipsaw_candidate", {})
+        if (key != candidate.get("key") or not all(key[6:])
+                or not candidate.get("locked") or not candidate.get("reset_loaded")
+                or not candidate.get("ready")
+                or candidate.get("count", -1) < key[5]
+                or time.monotonic() - candidate.get("checked_at", 0.) > 6.):
+            self._update_order_preview()
+            return
+        rows = [dict(row) for row in candidate.get("rows", [])]
+        expected = candidate.get("reset_id", "")
+        if not rows or not messagebox.askyesno(
+            "Mở WHIPSAW", f"Mở WHIPSAW {key[0]} · {key[1]}?\n"
+            "Bỏ các lần cắt đến hết phiên hôm nay, đếm lại từ phiên sau.\n"
+            "Giữ chuỗi lỗ và bộ nhớ EMA; BOT vẫn phải đủ điều kiện mua.", parent=self,
+        ):
+            return
+        if key != whipsaw_preview_key(self.symbol.get(), self.mode.get(), self.settings.rule_parameters):
+            self._update_order_preview()
+            return
+        self._whipsaw_unlock_busy = True
+        self._whipsaw_preview_generation = getattr(self, "_whipsaw_preview_generation", 0) + 1
+        self.preview_whipsaw_unlock.configure(state="disabled")
+        checked_at = datetime.now(VN_TZ)
+
+        def unlock():
+            unlocked = self.rule_state.unlock_whipsaw(key[0], key[1], rows,
+                fast=key[2], slow=key[3], window=key[4], limit=key[5],
+                expected_reset_id=expected, now=checked_at)
+            return unlocked, self.rule_state.whipsaw_reset(key[0], key[1])
+
+        def completed(result):
+            try:
+                (unlocked, record), error = result.result(), False
+            except Exception:
+                unlocked, record, error = False, {}, True
+
+            def apply():
+                self._whipsaw_unlock_busy = False
+                if not self.running:
+                    return
+                self._whipsaw_preview_cache = {}
+                self._whipsaw_preview_requested_key = None
+                if not error and (self.symbol.get().strip().upper(), self.mode.get().upper()) == key[:2]:
+                    self._whipsaw_preview_cache = {"key": key[:2], "checked_at": time.monotonic(), "record": record}
+                    self._whipsaw_preview_requested_key = key[:2]
+                    self._whipsaw_preview_retry_after = time.monotonic() + 2.
+                self._log(f"[{key[1]}] {key[0]} · " + (
+                    "Không mở được WHIPSAW; trạng thái chưa xác nhận." if error else
+                    "Đã mở WHIPSAW về 0; đếm giao cắt từ phiên sau, vẫn cần đủ điều kiện mua." if unlocked else
+                    "WHIPSAW đã đổi/không còn khóa hoặc thiếu dữ liệu; không reset thêm."), "manual")
+                self._update_order_preview()
+            self._post_ui(apply)
+
+        try:
+            future = self._position_read_executor.submit(unlock)
+        except Exception as exc:
+            from concurrent.futures import Future
+            future = Future()
+            future.set_exception(exc)
+        future.add_done_callback(completed)
+
+    def _loss_lock_preview(self, symbol: str, mode: str) -> dict | None:
+        """Read ledger on the position worker, never block Tk or mutate cooldowns."""
+        key = loss_lock_key(symbol, mode, self.settings.rule_parameters)
+        now = time.monotonic()
+        cache = getattr(self, "_loss_preview_cache", {})
+        ready = cache.get("key") == key and now - cache.get("checked_at", 0.0) < 6.0
+        if (not getattr(self, "_loss_preview_busy", False)
+                and not getattr(self, "_loss_unlock_busy", False)
+                and (getattr(self, "_loss_preview_requested_key", None) != key
+                     or now >= getattr(self, "_loss_preview_retry_after", 0.0))):
+            self._loss_preview_busy = True
+            self._loss_preview_requested_key = key
+            self._loss_preview_retry_after = now + 2.0
+            try:
+                future = self._position_read_executor.submit(
+                    self.trade_state.loss_lock_status, key[0], key[1], **loss_lock_kwargs(key))
+            except Exception:
+                self._loss_preview_busy = False
+                self._loss_preview_cache = {"key": key, "checked_at": now, "status": {"error": True}}
+                return {"error": True}
+
+            def completed(result):
+                try:
+                    snapshot = result.result()
+                except Exception:
+                    snapshot = {"error": True}
+
+                def apply():
+                    self._loss_preview_busy = False
+                    if not self.running:
+                        return
+                    current = loss_lock_key(self.symbol.get(), self.mode.get(), self.settings.rule_parameters)
+                    if current == key:
+                        self._loss_preview_cache = {"key": key, "checked_at": time.monotonic(), "status": snapshot}
+                        self._loss_preview_retry_after = time.monotonic() + 2.0
+                    self._update_order_preview()
+                self._post_ui(apply)
+
+            future.add_done_callback(completed)
+        return cache.get("status") if ready else None
+
+    def _unlock_preview_loss(self) -> None:
+        if getattr(self, "_loss_unlock_busy", False):
+            return
+        key = loss_lock_key(self.symbol.get(), self.mode.get(), self.settings.rule_parameters)
+        if key != getattr(self, "_loss_preview_display_key", None):
+            self._update_order_preview()
+            return
+        cache = getattr(self, "_loss_preview_cache", {})
+        status = cache.get("status") if cache.get("key") == key else None
+        if not status or not status.get("locked") or status.get("error"):
+            return
+        if not messagebox.askyesno(
+            "Mở khóa mua", f"Mở khóa {key[0]} · {key[1]}?\n"
+            "Chỉ xóa chuỗi lỗ/khóa của mã này; giữ thống kê, vị thế và lịch sử.\n"
+            "BOT vẫn cần đủ điều kiện mua, không gửi lại lệnh cũ.", parent=self,
+        ):
+            return
+        self._loss_unlock_busy = True
+        self.preview_loss_unlock.configure(state="disabled")
+
+        def unlock():
+            # Revalidate under the ledger transaction, after the operator's dialog.
+            return self.trade_state.unlock_loss_lock(key[0], key[1], **loss_lock_kwargs(key))
+
+        def completed(result):
+            try:
+                unlocked, error = result.result(), False
+            except Exception:
+                unlocked, error = False, True
+
+            def apply():
+                self._loss_unlock_busy = False
+                if not self.running:
+                    return
+                self._loss_preview_cache = {}
+                self._loss_preview_requested_key = None
+                self._log(f"[{key[1]}] {key[0]} · " + (
+                    "Không mở được khóa lỗ; trạng thái chưa xác nhận." if error else
+                    "Đã mở khóa lỗ; chuỗi về 0, vẫn cần đủ điều kiện mua." if unlocked else
+                    "Khóa lỗ đã hết hoặc đã thay đổi; không reset thêm."), "manual")
+                self._update_order_preview()
+            self._post_ui(apply)
+
+        try:
+            future = self._position_read_executor.submit(unlock)
+        except Exception as exc:
+            from concurrent.futures import Future
+            future = Future()
+            future.set_exception(exc)
+        future.add_done_callback(completed)
 
     def _refresh_preview_bars(self, symbol: str) -> None:
         """Read the daemon's existing history off Tk; no API or trading writes."""
@@ -2829,10 +3542,11 @@ class DashboardActionsMixin:
                 # A completed worker must not put the previous ticker in the UI.
                 if self.symbol.get().strip().upper() != symbol:
                     return
+                same_symbol = getattr(self, "_preview_bars_symbol", "") == symbol
                 self._preview_bars_symbol = symbol
                 self._preview_bars_signature = signature
                 self._preview_bars_retry_after = time.monotonic() + 5.0
-                if rows is not None:
+                if rows is not None and (rows or not same_symbol or not getattr(self, "_preview_bars", [])):
                     self._preview_bars = rows
                     self._update_order_preview()
 
@@ -2875,16 +3589,20 @@ class DashboardActionsMixin:
         bars = ([dict(row) for row in getattr(self, "_preview_bars", [])]
                 if getattr(self, "_preview_bars_symbol", "") == symbol else [])
         market_cache = self.bridge.market_cache_path
-        prices_cache = self.bridge.root / "ema_preview_prices.json"
+        from ..services.account_layout import account_file
+        prices_cache = account_file(self.bridge.root, "ema_preview_prices.json")
         baseline = dict(source.get("baseline") or {"at": source.get("started_at")})
+        profile_source = deepcopy(source)
 
         def read() -> dict:
             client = DNSEClient(**credentials)
             client.trading_token, client.trading_token_expires_at = "", 0
             class Prices:
+                requests = 0
                 def get_ohlc(self, *args):
                     if stop.is_set():
                         raise InterruptedError("EMA_PREVIEW_STOPPED")
+                    self.requests += 1
                     return client.get_ohlc(*args)
             try:
                 values = bars
@@ -2894,7 +3612,10 @@ class DashboardActionsMixin:
                         values = (raw.get("symbols") or {}).get(symbol) or []
                     except (OSError, ValueError, TypeError, AttributeError):
                         values = []
-                return load_history(Prices(), prices_cache, symbol, values, params, signal_mode, now, exchange, holidays, baseline)
+                prices = Prices()
+                result = load_history(prices, prices_cache, symbol, values, params, signal_mode, now, exchange, holidays,
+                                      baseline, source=profile_source)
+                return {**result, "api_requests": prices.requests, "loaded_at": now.isoformat()}
             finally:
                 client.close()
 
@@ -2912,6 +3633,12 @@ class DashboardActionsMixin:
                 while len(cache) > 32:
                     cache.pop(next(iter(cache)))
                 if self.running and self.symbol.get().strip().upper() == symbol and self.mode.get() == book:
+                    # A cold installation has no daemon cache yet. Populate the
+                    # whole EMA/RSI snapshot from the same fetched daily source.
+                    if result.get("bars") and (getattr(self, "_preview_bars_symbol", "") != symbol
+                                               or not getattr(self, "_preview_bars", [])):
+                        self._preview_bars_symbol = symbol
+                        self._preview_bars = result["bars"]
                     self._update_order_preview()
             self._post_ui(apply)
         future.add_done_callback(completed)
@@ -3151,14 +3878,21 @@ class DashboardActionsMixin:
         self, decision: StrategyDecision, tick: dict[str, Any], mode: str,
         *, available_cash: float | None = None,
     ) -> Any:
+        if decision.action in {"BUY", "SELL"} and not self.bridge.read_config().bot_enabled:
+            from ..rules.planner import PlanResult
+            return PlanResult(None, "BOT_OFF")
         if config.is_priority_alert(self.settings, decision.symbol):
             from ..rules.planner import PlanResult
             return PlanResult(None, "PRIORITY_ALERT")
         details = decision.details if isinstance(decision.details, dict) else {}
+        if (decision.action == "BUY" and bool(details.get("ema_cross_override"))
+                != self.bridge.read_config().ema_cross_bypassed(decision.symbol, mode)):
+            from ..rules.planner import PlanResult
+            return PlanResult(None, "EMA_OVERRIDE_CHANGED")
         checks = details.get("entry_checks") if isinstance(details.get("entry_checks"), dict) else {}
         trade_store = getattr(self, "trade_state", None)
         controlled_cycle = trade_store.get(str(details.get("trade_id", "") or "")) if trade_store else None
-        if trade_store and not controlled_cycle:
+        if trade_store and not controlled_cycle and decision.action != "BUY":
             controlled_cycle = trade_store.active_for(decision.symbol, mode)
         if decision.action in {"BUY", "SELL"} and controlled_cycle and not controlled_cycle.bot_trade_enabled:
             from ..rules.planner import PlanResult
@@ -3213,8 +3947,7 @@ class DashboardActionsMixin:
             checks["priority_capital_enabled"] = bool(fresh["priority_capital"])
             checks["buy_budget_price"] = fresh["buy_budget_price"] or checks.get("buy_budget_price", 0.0)
             checks.update({key: fresh[key] for key in ("entry_orders_used", "entry_orders_max", "entry_orders_available", "scale_in_allowed")})
-            if fresh.get("scale_in_allowed"):
-                details["trade_id"] = fresh.get("trade_id", "")
+            details["trade_id"] = ""
         portfolio = {
             "order_budget": details.get("order_budget", 0.0),
             "trade_id": details.get("trade_id", ""),
@@ -3247,13 +3980,17 @@ class DashboardActionsMixin:
         params = self.settings.rule_parameters
         if self.settings.market_phase_override_enabled:
             exposure = self.settings.market_phase_override_exposure_pct / 100.0
+        if fee_rate is None:
+            fee_rate = (getattr(self, "_fee_rates", {}).get((symbol, "BUY"), config.DEFAULT_BUY_FEE_PCT / 100.0)
+                        if mode == "REAL" else config.PAPER_BUY_FEE_RATE)
         return PortfolioContextBuilder(
             self.queue, self.trade_state, self.rule_state,
-            buy_fee_rate=lambda: config.DEFAULT_BUY_FEE_PCT / 100.0 if fee_rate is None else fee_rate,
+            buy_fee_rate=lambda: fee_rate,
         ).build(
             symbol, execution_mode=mode, balance=balance, positions=positions,
             tick=tick, exposure=exposure, max_positions=int(params.get("max_positions", 5)),
             priority_symbols=self.settings.priority_symbols,
+            priority_alert_symbols=self.settings.priority_alert_symbols,
             priority_capital_enabled=self.settings.priority_capital_enabled,
             priority_total_capital=self.settings.priority_total_capital,
             priority_allocations=self.settings.priority_allocations,
@@ -3286,9 +4023,9 @@ class DashboardActionsMixin:
         if decision_is_fresh(decision, symbol, mode):
             checks = (decision.get("details") or {}).get("entry_checks") or {}
             tick.setdefault("ceiling_price", checks.get("buy_budget_price", 0.0))
-        fee_rate = config.DEFAULT_BUY_FEE_PCT / 100.0
+        fee_rate = config.PAPER_BUY_FEE_RATE
         if mode == "REAL":
-            fee_rate = getattr(self, "_fee_rates", {}).get((symbol, "BUY"), fee_rate)
+            fee_rate = getattr(self, "_fee_rates", {}).get((symbol, "BUY"), config.DEFAULT_BUY_FEE_PCT / 100.0)
         checks = PortfolioContextBuilder(
             self.queue, self.trade_state, self.rule_state,
             buy_fee_rate=lambda: fee_rate,
@@ -3296,6 +4033,7 @@ class DashboardActionsMixin:
             symbol, execution_mode=mode, balance=balance, positions=positions,
             tick=tick, exposure=exposure, max_positions=params.max_positions,
             priority_symbols=settings.priority_symbols,
+            priority_alert_symbols=settings.priority_alert_symbols,
             priority_capital_enabled=settings.priority_capital_enabled,
             priority_total_capital=settings.priority_total_capital,
             priority_allocations=settings.priority_allocations,
@@ -3311,7 +4049,7 @@ class DashboardActionsMixin:
         positions: list[dict[str, Any]] | None = None,
         exclude_intent_id: str = "", fee_rate: float | None = None,
     ) -> dict[str, Any]:
-        """MANUAL can edit quantity, never borrow unspent Priority capital."""
+        """Typed quantity respects the same per-code caps and remaining cash."""
         settings = self.settings
         if not settings.priority_capital_enabled and not settings.priority_symbols:
             return {}
@@ -3340,6 +4078,7 @@ class DashboardActionsMixin:
             symbol, execution_mode=mode, balance=balance, positions=positions or [],
             tick=tick, exposure=exposure, max_positions=params.max_positions,
             priority_symbols=settings.priority_symbols,
+            priority_alert_symbols=settings.priority_alert_symbols,
             priority_capital_enabled=settings.priority_capital_enabled,
             priority_total_capital=settings.priority_total_capital,
             priority_allocations=settings.priority_allocations,
@@ -3356,12 +4095,13 @@ class DashboardActionsMixin:
         if capital.get("reason") == "INVALID_PRIORITY_CAPITAL":
             reason = "HẠN MỨC PRIORITY CHƯA HỢP LỆ"
         elif needed > allowed + 0.01:
-            reason = "THIẾU VỐN SAU KHI GIỮ PRIORITY"
+            reason = "VƯỢT VỐN" if capital.get("first_come") else "THIẾU VỐN SAU KHI GIỮ PRIORITY"
+        reservation_caption = "Phần để dành/chưa chia" if capital.get("first_come") else "Giữ cho Priority khác/phần để dành"
         hint = (
             f"{reason or 'Vốn đủ cho lệnh này.'}\n"
             f"Lệnh cần {needed:,.0f} đ gồm phí · Được dùng {allowed:,.0f} đ.\n"
             f"Giá tính vốn {price * 1000:,.0f} đ ({'LO' if order_type == 'LO' else 'dự trù giá trần'}).\n"
-            f"Tiền khả dụng {checks['available_cash']:,.0f} đ · Giữ cho Priority khác/phần để dành {capital.get('reserved_cash', 0):,.0f} đ."
+            f"Tiền khả dụng {checks['available_cash']:,.0f} đ · {reservation_caption} {capital.get('reserved_cash', 0):,.0f} đ."
         )
         if symbol in settings.priority_symbols:
             hint += f"\n{symbol}: hạn mức {capital.get('limit_vnd', 0):,.0f} đ · Đã dùng/giữ lệnh chờ {capital.get('committed_vnd', 0):,.0f} đ."
@@ -3392,6 +4132,9 @@ class DashboardActionsMixin:
                               balance=None, positions=None, replacement: bool = False) -> str:
         """Final check of the new policies, without changing MANUAL or exits."""
         params = self.settings.rule_parameters
+        if (intent.details.get("ema_cross_override")
+                and not self.bridge.read_config().ema_cross_bypassed(intent.symbol, intent.execution_mode)):
+            return "EMA_OVERRIDE_CHANGED"
         if getattr(self, "_decision_poll_fault", False):
             return "DECISION_POLL_UNAVAILABLE"
         if any(item.execution_mode == intent.execution_mode
@@ -3423,10 +4166,12 @@ class DashboardActionsMixin:
         context = self._build_entry_limits(intent.symbol, intent.execution_mode, quote,
                                          balance, positions, exposure, intent.id,
                                          fee_rate=quote.get("buy_fee_rate"))
-        active_cycle = self.trade_state.active_for(intent.symbol, intent.execution_mode)
+        active_cycle = (self.trade_state.get(intent.trade_id) if intent.details.get("buy_remainder") else
+                        self.trade_state.active_for(intent.symbol, intent.execution_mode))
         if intent.details.get("buy_remainder"):
             if (not active_cycle or active_cycle.id != intent.trade_id
-                    or active_cycle.sold_quantity or active_cycle.status != "OPEN"
+                    or active_cycle.open_quantity <= 0 or active_cycle.status != "OPEN"
+                    or intent.details.get("buy_remainder_closed")
                     or not 0 < intent.filled_quantity < intent.quantity):
                 return "BUY_REMAINDER_POSITION_CHANGED"
             replacement = True
@@ -3627,7 +4372,7 @@ class DashboardActionsMixin:
 
     def _claim_terminal_buy(self, decision: StrategyDecision, mode: str) -> None:
         if (decision.details.get("ema_cross") or {}).get("session"):
-            return  # A same-session crossing is consumed only with a queued intent.
+            return  # Only an accounted fill consumes retained EMA evidence.
         if (
             str(decision.signal or "").upper() != "BUY"
             or not is_terminal_buy_block(decision.reason)
@@ -3635,7 +4380,8 @@ class DashboardActionsMixin:
             return
         params = getattr(getattr(self, "settings", None), "rule_parameters", {}) or {}
         requires_cross = bool(params.get("buy_signal_use_ema", True)
-                              and params.get("buy_signal_require_ema_cross", True))
+                              and params.get("buy_signal_require_ema_cross", True)
+                              and not decision.details.get("ema_cross_override"))
         if (decision.reason in {"BOT_OFF", "MANUAL_SELL_PAUSE", "PRIORITY_ALERT", "POSITION_BOT_ALERT"}
                 and not requires_cross):
             # Level mode must recheck current conditions after operator arming
@@ -3682,7 +4428,8 @@ class DashboardActionsMixin:
                 continue
             if source and source != "BOT":
                 operator_symbols.add(symbol)
-            if cycle.source == "BOT" and broker_quantity > cycle.open_quantity:
+            tracked = sum(value.open_quantity for value in open_cycles if value.symbol == symbol)
+            if cycle.source == "BOT" and broker_quantity > tracked:
                 operator_symbols.add(symbol)
         return bot_symbols, operator_symbols
 
@@ -3739,7 +4486,7 @@ class DashboardActionsMixin:
                         "bot",
                     )
             self._protect_alert_broker_orders = current_ids
-        bot_enabled = bool(status.get("bot_enabled", False))
+        bot_enabled = bool(status.get("bot_enabled", False)) and bool(runtime.bot_enabled)
         entry_pause = self.rule_state.entry_pause(mode)
         buy_enabled = bot_enabled and not management_only and not bool(entry_pause.get("active", False))
         buy_block_reason = "MANUAL_SELL_PAUSE" if entry_pause.get("active") else "BOT_OFF"
@@ -3754,11 +4501,18 @@ class DashboardActionsMixin:
             self._entry_pause_logged_until = pause_until
         raw_decisions = status.get("decisions") if isinstance(status.get("decisions"), dict) else {}
         decisions: dict[str, StrategyDecision] = {}
+        position_decisions = []
         for symbol, raw in raw_decisions.items():
             if not isinstance(raw, dict):
                 continue
+            if (raw.get("action") == "BUY" and bool((raw.get("details") or {}).get("ema_cross_override"))
+                    != runtime.ema_cross_bypassed(symbol, mode)):
+                continue
             if not decision_is_fresh(raw, symbol, mode):
                 continue
+            for child in ((raw.get("details") or {}).get("position_decisions") or {}).values():
+                if decision_is_fresh(child, symbol, mode):
+                    position_decisions.append((str(symbol).upper(), StrategyDecision.from_dict(child)))
             if management_only and str(raw.get("scope", "ENTRY")) != "POSITION_MANAGEMENT":
                 continue
             try:
@@ -3773,7 +4527,7 @@ class DashboardActionsMixin:
         allocator = BuySlotAllocator.from_runtime(
             max_positions, positions, current_intents, mode,
             bot_symbols=bot_symbols,
-            priority_symbols=getattr(self.settings, "priority_symbols", ()),
+            priority_symbols=config.trading_priority_symbols(self.settings),
             scale_in_symbols=[symbol for symbol, decision in decisions.items()
                               if (decision.details.get("entry_checks") or {}).get("scale_in_allowed")],
         )
@@ -3795,15 +4549,19 @@ class DashboardActionsMixin:
         ticks = status.get("ticks") if isinstance(status.get("ticks"), dict) else {}
 
         # Position exits and non-actionable observations never compete for BUY slots.
-        for symbol, decision in decisions.items():
+        observations = [(symbol, decision) for symbol, decision in decisions.items()
+                        if not decision.details.get("position_decisions")]
+        for symbol, decision in [*observations, *position_decisions]:
             if decision.action == "BUY" and str(decision.signal or "").upper() == "BUY":
                 continue
             tick = ticks.get(symbol) if isinstance(ticks.get(symbol), dict) else {}
             self._notify_corporate_action(symbol, decision, mode)
-            final = decision
+            final = (self._blocked_decision(decision, "PRIORITY_ALERT")
+                     if config.is_priority_alert(self.settings, symbol) and decision.signal in {"BUY", "SELL"}
+                     else decision)
             exit_intent = None
             if decision.action == "SELL":
-                if decision.scope != "POSITION_MANAGEMENT" and not bot_enabled:
+                if not bot_enabled or not self.bridge.read_config().bot_enabled:
                     final = self._blocked_decision(decision, "BOT_OFF")
                 else:
                     result = self._plan_rule_decision(decision, tick, mode)
@@ -3816,7 +4574,8 @@ class DashboardActionsMixin:
                         )
                     elif result.reason != decision.reason:
                         final = self._blocked_decision(decision, result.reason)
-            self._claim_terminal_buy(final, mode)
+            if final.scope != "POSITION_MANAGEMENT":
+                self._claim_terminal_buy(final, mode)
             self._record_signal_decision(final, tick, mode, allocator)
             self._notify_rule_signal(symbol, final, tick, execution_mode=mode, order_intent=exit_intent)
 
@@ -3857,7 +4616,7 @@ class DashboardActionsMixin:
             decisions, self.settings.watchlist, allocator,
             bot_enabled=buy_enabled, plan=plan_buy,
             disabled_reason=buy_block_reason,
-            priority_symbols=getattr(self.settings, "priority_symbols", ()),
+            priority_symbols=config.trading_priority_symbols(self.settings),
         )
         for outcome in coordinated:
             symbol, decision = outcome.candidate.symbol, outcome.candidate.decision
@@ -3866,7 +4625,8 @@ class DashboardActionsMixin:
             intent = outcome.payload
             final = (
                 decision if intent
-                else self._blocked_decision(decision, outcome.blocked_by)
+                else self._blocked_decision(decision, "PRIORITY_ALERT" if config.is_priority_alert(self.settings, symbol)
+                                            else outcome.blocked_by)
             )
             if intent:
                 self._log(
@@ -3952,16 +4712,13 @@ class DashboardActionsMixin:
         if str(market_status or "").upper() != "HOLIDAY":
             return
         service = self.telegram
-        if not service or not DashboardActionsMixin._telegram_notification_enabled(
-            self, "corporate_action",
-        ):
-            return
         occurrence = datetime.now(VN_TZ).date().isoformat()
         if not DashboardActionsMixin._claim_telegram_event(
             self,
             f"corporate_action|HOLIDAY|{str(execution_mode or '').upper()}",
             "MARKET",
             occurrence,
+            deliver=bool(service and DashboardActionsMixin._telegram_notification_enabled(self, "corporate_action")),
         ):
             return
         threading.Thread(
@@ -3983,11 +4740,6 @@ class DashboardActionsMixin:
         severity: str = "ERROR",
     ) -> bool:
         service = getattr(self, "telegram", None)
-        if (
-            not service
-            or not DashboardActionsMixin._telegram_notification_enabled(self, "system")
-        ):
-            return False
         code = str(code or "SYSTEM").strip().upper()
         summary = str(summary or "").strip()
         if not summary:
@@ -3998,6 +4750,7 @@ class DashboardActionsMixin:
             f"system|{code}|{str(execution_mode or '').upper()}",
             "SYSTEM",
             occurrence,
+            deliver=bool(service and DashboardActionsMixin._telegram_notification_enabled(self, "system")),
         ):
             return False
         kwargs = {"summary": summary, "execution_mode": execution_mode}
@@ -4057,6 +4810,7 @@ class DashboardActionsMixin:
         ):
             # The bridge can still contain the previous process's error/calendar.
             return
+        DashboardActionsMixin._notify_ohlc_health(self, status, market_status, execution_mode)
         if daemon_status in {"STOPPED", "STALE"}:
             issues.append(f"DAEMON {daemon_status}")
         if market_status == "CALENDAR_UNKNOWN":
@@ -4088,6 +4842,8 @@ class DashboardActionsMixin:
         account_issues = []
         secrets = tuple(getattr(getattr(self, "real", None), key, "") for key in ("api_key", "api_secret", "trading_token"))
         for failure in snapshot_errors:
+            if idle_account and end_of_day_order_pause(failure, market_status):
+                continue  # Expected broker housekeeping remains visible on HEALTH/logs.
             since = _number(failure.get("first_error_at"))
             if idle_account and since > 0 and time.time() - since < IDLE_ALERT_SECONDS:
                 continue
@@ -4095,12 +4851,22 @@ class DashboardActionsMixin:
                 failure, IDLE_POLL_SECONDS if idle_account else FAST_POLL_SECONDS, secrets=secrets,
             ))
         total_requests = int(rest.get("total_requests", 0) or 0)
+        reader = getattr(getattr(self, "real", None), "api_health", None)
+        ui_rest = reader() if callable(reader) else {}
+        for origin, source in (("DAEMON", rest), ("UI", ui_rest)):
+            for failure in secdef_failures(source if isinstance(source, dict) else {}):
+                issues.append(f"{origin} · {secdef_failure_summary(failure, secrets=secrets)}")
         last_status = rest.get("last_status")
         last_is_snapshot = any(
             row.get("endpoint") == rest.get("last_endpoint") and row.get("status") == last_status
             for row in snapshot_errors
         )
-        if not last_is_snapshot and total_requests > 0 and (
+        tracked_ohlc = rest.get("last_endpoint") == "GET /price/ohlc" and isinstance(rest.get("ohlc"), dict)
+        tracked_quote = any(row.get("endpoint") == rest.get("last_endpoint")
+                            for row in (rest.get("quotes") or {}).values() if isinstance(row, dict))
+        tracked_secdef = any(row.get("endpoint") == rest.get("last_endpoint")
+                             for row in (rest.get("secdef") or {}).values() if isinstance(row, dict))
+        if not last_is_snapshot and not tracked_ohlc and not tracked_quote and not tracked_secdef and total_requests > 0 and (
             not isinstance(last_status, (int, float))
             or not 200 <= int(last_status) < 300
         ):
@@ -4136,6 +4902,84 @@ class DashboardActionsMixin:
         )
         if scheduled:
             self._telegram_system_health_signature = signature
+
+    def _ohlc_notice_is_current(self, notice: dict) -> bool:
+        payload = notice["payload"]
+        row = getattr(self, "_ohlc_observations", {}).get((payload["origin"], payload["ohlc_key"])) or {}
+        return (row.get("episode") == payload["episode"]
+                and bool(row.get("pending")) == (payload["severity"] != "RECOVERED"))
+
+    def _notify_ohlc_health(self, status: dict, phase: str, mode: str) -> None:
+        """Observe both clients; dispatch durable failure/recovery notices per data stream."""
+        health = status.get("api_health") if isinstance(status.get("api_health"), dict) else {}
+        daemon_rest = health.get("rest") or {}
+        health_reader = getattr(getattr(self, "real", None), "api_health", None)
+        ui_rest = health_reader() if callable(health_reader) else {}
+        observations = {}
+        for origin, rest in (("DAEMON", daemon_rest), ("UI", ui_rest)):
+            rows = dict(rest.get("ohlc") or {}) if isinstance(rest, dict) else {}
+            rows.update({f"QUOTE|{key}": row for key, row in (rest.get("quotes") or {}).items()} if isinstance(rest, dict) else {})
+            for key, row in rows.items():
+                if isinstance(row, dict) and row.get("episode"):
+                    observations[origin, key] = dict(row)
+        self._ohlc_observations = observations
+        if not observations:
+            return
+        for notice in self.rule_state.pending_telegram_notices():
+            if (notice.get("payload", {}).get("notice_kind") == "OHLC_HEALTH"
+                    and not notice.get("attempt_id")
+                    and not DashboardActionsMixin._ohlc_notice_is_current(self, notice)):
+                self.rule_state.discard_telegram_notice(notice["id"])
+        suppressed = getattr(self, "_ohlc_suppressed_episodes", set())
+        self._ohlc_suppressed_episodes = suppressed
+        service = getattr(self, "telegram", None)
+        enabled = bool(getattr(self.settings, "telegram_enabled", True)
+                       and DashboardActionsMixin._telegram_notification_enabled(self, "system"))
+        secrets = tuple(getattr(getattr(self, "real", None), name, "") for name in ("api_key", "api_secret", "trading_token"))
+        now = time.time()
+        for (origin, key), row in observations.items():
+            episode = str(row["episode"])
+            token = origin, key, episode
+            if not enabled and not getattr(self.settings, "telegram_replay_missed", False):
+                suppressed.add(token)
+            if token in suppressed or not enabled or service is None:
+                continue
+            base = f"ohlc|{origin}|{key}|{episode}"
+            pending = bool(row.get("pending"))
+            missing = health.get("ohlc_data_missing") or []
+            critical = phase in {"ATO", "OPEN", "CONTINUOUS", "ATC"} and row.get("symbol") in missing
+            # A failed history request must not delay an already observed loss of live trading prices.
+            relevant = status.get("active_symbols", []) if row.get("symbol") == "VNINDEX" else [row.get("symbol")]
+            if phase in {"ATO", "OPEN", "CONTINUOUS", "ATC"}:
+                for symbol in relevant:
+                    tick = (status.get("ticks") or {}).get(symbol)
+                    if (tick is not None and not quote_is_fresh(tick, symbol, now=now)
+                            or row.get("resolution") == "QUOTE" and tick is None and symbol in status.get("active_symbols", [])):
+                        critical = True
+            if pending:
+                transient = row.get("status") in {0, 429, 500, 502, 503, 504}
+                if transient and not critical and now - _number(row.get("first_error_at")) < OHLC_ALERT_SECONDS:
+                    continue
+                label = "MẤT DỮ LIỆU GIAO DỊCH · " if critical else ""
+                code = f"HTTP {row['status']}" if row.get("status") else "MẠNG/TIMEOUT"
+                summary = (f"{label}DNSE API {code} · {row.get('endpoint', 'GET /price/ohlc')} · {row.get('symbol', '')} {row.get('resolution', '')}"
+                           f" · {origin}\nChi tiết: {safe_detail(row.get('error'), secrets=secrets)}")
+                severity, event = "ERROR", "failure"
+            else:
+                failure_key = f"TELEGRAM|{base}|failure|SYSTEM".upper()
+                destination = str(getattr(service, "chat_id", getattr(self.settings, "telegram_chat_id", "")))
+                if not self.rule_state.telegram_notice_delivered(failure_key, episode, destination=destination):
+                    continue
+                source = "giá" if row.get("resolution") == "QUOTE" else "nến"
+                summary = (f"DNSE API {source} {row.get('symbol', '')} {row.get('resolution', '')} đã trả HTTP {row.get('status', 200)}"
+                           f" · {origin} · {row.get('endpoint', 'GET /price/ohlc')}")
+                severity, event = "RECOVERED", "recovered"
+            DashboardActionsMixin._queue_telegram_notice(
+                self, service, "system", f"{base}|{event}", "SYSTEM", episode,
+                {"notice_kind": "OHLC_HEALTH", "summary": summary, "severity": severity,
+                 "execution_mode": mode, "origin": origin, "ohlc_key": key, "episode": episode,
+                 "observed_at": row.get("first_error_at", now) if pending else row.get("recovered_at", now)},
+            )
 
     def _record_failed_buy_execution(
         self,
@@ -4176,7 +5020,7 @@ class DashboardActionsMixin:
             self.queue.list_all(),
             mode,
             bot_symbols=self._slot_sources(mode, positions)[0],
-            priority_symbols=getattr(self.settings, "priority_symbols", ()),
+            priority_symbols=config.trading_priority_symbols(self.settings),
         )
         tick = self._shared_tick(intent.symbol) or {}
         self._record_signal_decision(decision, tick, mode, allocator)
@@ -4209,6 +5053,7 @@ class DashboardActionsMixin:
         phase = self._current_market_phase()
         runtime_status = self.bridge.read_status()
         symbol_phases = dict(runtime_status.get("symbol_phases") or {})
+        reference_params = dict(self.settings.rule_parameters)
 
         def phase_for(symbol: str) -> str:
             return str(symbol_phases.get(str(symbol).upper(), "UNKNOWN_EXCHANGE") or "UNKNOWN_EXCHANGE")
@@ -4216,6 +5061,8 @@ class DashboardActionsMixin:
         def work() -> list[tuple[str, OrderIntent, Any]]:
             self.execution.reconcile_working("REAL")
             self.execution.reconcile_working("PAPER")
+            from ..trading.buy_watch_preview import update_reference_previews
+            update_reference_previews(self.queue, runtime_status, reference_params)
             completed: list[tuple[str, OrderIntent, Any]] = []
             runtime = self.bridge.read_config()
             for selected_mode in ("PAPER", "REAL"):
@@ -4224,6 +5071,7 @@ class DashboardActionsMixin:
                     phase=phase,
                     execution_mode=selected_mode,
                     phase_provider=phase_for,
+                    allow_bot_orders=bool(runtime.bot_enabled),
                     allow_bot_buys=(
                         bool(runtime.bot_enabled)
                         and not bool(entry_pause.get("active", False))
@@ -4293,6 +5141,8 @@ class DashboardActionsMixin:
             return
         self._snapshot_busy = True
         status = self.bridge.read_status() if hasattr(self, "bridge") else {}
+        # Capture Tk state on the UI thread, never read a StringVar in the worker.
+        self._close_price_selected_symbol = self.symbol.get().strip().upper() if hasattr(self, "symbol") else ""
         orders = self.queue.list_all() if hasattr(self, "queue") else None
         poll_seconds = account_poll_interval(
             str(status.get("market_status", "UNKNOWN")), orders,
@@ -4321,7 +5171,7 @@ class DashboardActionsMixin:
             except Exception as exc:
                 errors["PAPER"] = (exc, "ACCOUNT_SNAPSHOT")
             external_sells: list[dict[str, Any]] = []
-            if self.real.configured():
+            if self.real.configured() and not config.VIKING_MODE:
                 now = time.time()
                 previous_attempt = getattr(self, "_last_real_snapshot_attempt", None)
                 full_due = force or previous_attempt is None or now - previous_attempt >= poll_seconds
@@ -4361,23 +5211,38 @@ class DashboardActionsMixin:
                         except Exception as exc:
                             if not fault:
                                 errors["REAL"] = (exc, "NAV_DISPLAY")
-                if str(status.get("market_status", "")).upper() == "CLOSED":
-                    shown = values.get("REAL") or display_values.get("REAL")
-                    get_ohlc = getattr(self.real, "get_ohlc", None)
-                    if shown and callable(get_ohlc):
-                        session_quotes = account_valuation_quotes(status, now=now)
-                        symbols = {str(row.get("symbol", "")).upper() for row in shown[1]
-                                   if isinstance(row, dict) and position_quantity(row) > 0}
-                        for symbol in sorted(symbols - {""}):
-                            if str((session_quotes.get(symbol) or {}).get("source", "")).upper() in {"WS_LAST", "REST_LAST"}:
-                                continue
-                            try:
-                                data = get_ohlc(symbol, "1D", int(now - 4 * 86400), int(now))
-                                quote = close_quote_from_ohlc(symbol, data, now=now)
-                                if quote:
-                                    close_quotes[symbol] = quote
-                            except Exception as exc:
-                                self.logger.debug("DNSE close price unavailable for %s: %s", symbol, type(exc).__name__)
+                # A saved pre-auction match is not proof of the final close.
+                # Read daily closes for both books and the selected ticker,
+                # independently of REAL positions/orders or their poll result.
+                get_ohlc = getattr(self.real, "get_ohlc", None)
+                if callable(get_ohlc):
+                    shown = {**getattr(self, "snapshots", {}), **values, **display_values}
+                    symbols = {str(row.get("symbol", "")).upper()
+                               for snapshot in shown.values() for row in snapshot[1]
+                               if isinstance(row, dict) and position_quantity(row) > 0}
+                    selected_symbol = getattr(self, "_close_price_selected_symbol", "")
+                    symbols.add(selected_symbol)
+                    retry = getattr(self, "_close_price_retry_at", {})
+                    self._close_price_retry_at = retry
+                    for symbol in sorted(symbols - {""}):
+                        phase = str((status.get("symbol_phases") or {}).get(symbol)
+                                    or status.get("market_status", "")).upper()
+                        if (phase not in {"CLOSED", "WEEKEND", "HOLIDAY", "ATO", "ATC", "OPEN", "CONTINUOUS", "LUNCH", "BREAK"}
+                                or now < retry.get(symbol, 0)):
+                            continue
+                        if phase not in {"CLOSED", "WEEKEND", "HOLIDAY"} and market_display_quote(self, symbol, status, now=now):
+                            continue
+                        retry[symbol] = now + 60
+                        try:
+                            data = get_ohlc(symbol, "1D", int(now - 30 * 86400), int(now))
+                            exchange = normalize_exchange((status.get("symbol_exchanges") or {}).get(symbol)
+                                                         or getattr(self.settings, "symbol_exchanges", {}).get(symbol, "")) or "HOSE"
+                            quote = close_quote_from_ohlc(symbol, data, now=now, exchange=exchange,
+                                                          holidays=getattr(self.settings, "trading_holidays", ()))
+                            if quote:
+                                close_quotes[symbol] = quote
+                        except Exception as exc:
+                            self.logger.debug("DNSE close price unavailable for %s: %s", symbol, type(exc).__name__)
             # A failed REAL refresh/reconciliation must not throw away PAPER's
             # successful balance (and vice versa). Failed books keep their
             # previous snapshot; we never fabricate a zero balance.
@@ -4420,6 +5285,13 @@ class DashboardActionsMixin:
                     detail = error_summary(error, secrets=secrets)
                     previous = faults.get(failed_book) or {}
                     idle = failed_book == "REAL" and stage in {"ACCOUNT_SNAPSHOT", "ORDERS_SNAPSHOT", "NAV_DISPLAY"} and poll_seconds == IDLE_POLL_SECONDS
+                    order_pause = bool(
+                        idle and stage == "ORDERS_SNAPSHOT" and isinstance(error, BrokerSnapshotError)
+                        and end_of_day_order_pause(
+                            {"endpoint": error.endpoint, "status": error.status, "detail": error.detail},
+                            str(status.get("market_status", "")),
+                        )
+                    )
                     faults[failed_book] = {
                         "since": previous.get("since", now), "detail": detail, "stage": stage,
                         "last_success_at": last_good.get(failed_book, 0.0),
@@ -4427,12 +5299,21 @@ class DashboardActionsMixin:
                     step = ("đọc danh sách lệnh (tiền/cổ đã đọc được)" if stage == "ORDERS_SNAPSHOT" else
                             "đối soát giao dịch ngoài app" if stage == "RECONCILE" else
                             "đọc tiền/vị thế/lệnh" if stage == "ACCOUNT_SNAPSHOT" else "luồng đồng bộ tài khoản")
-                    summary = f"Lỗi {step}: {detail}"
+                    summary = (
+                        "DNSE đang xử lý cuối ngày; tạm chưa đọc được danh sách lệnh (HTTP 400). "
+                        "Tiền/cổ đã đọc được; đối soát lệnh chờ API hoạt động lại."
+                        if order_pause else f"Lỗi {step}: {detail}"
+                    )
                     if detail != previous.get("detail"):
-                        self.logger.warning("[%s] Account refresh failed: %s", failed_book, summary)
+                        if order_pause:
+                            self.logger.info("[%s] End-of-day order read paused: %s", failed_book, detail)
+                        else:
+                            self.logger.warning("[%s] Account refresh failed: %s", failed_book, summary)
                         log = getattr(self, "_log", None)
                         if callable(log):
                             log(f"[{failed_book}] {summary}", "bot")
+                    if order_pause:
+                        continue
                     if idle and now - faults[failed_book]["since"] < IDLE_ALERT_SECONDS:
                         continue  # Transient idle errors stay visible in logs, not Telegram.
                     if failed_book == "REAL" and stage == "ACCOUNT_SNAPSHOT":
@@ -4455,12 +5336,14 @@ class DashboardActionsMixin:
                 if close_quotes:
                     stored_close = getattr(self, "_account_close_quotes", {})
                     self._account_close_quotes = {**stored_close, **close_quotes}
+                    self._update_order_preview()
                 if "PAPER" in values:
                     self.histories["PAPER"] = list(values["PAPER"][2])
                 warning_keys = getattr(self, "_external_reconcile_warning_keys", set())
-                active_warning_keys: set[str] = set()
+                # A skipped/throttled REAL poll is not evidence of recovery.
+                active_warning_keys: set[str] = set() if "REAL" in values else set(warning_keys)
                 for item in external_sells:
-                    key = f"{item.get('symbol', '')}|{item.get('trade_id', '')}|{item.get('quantity', 0)}"
+                    key = f"{item.get('symbol', '')}|{item.get('trade_id', '')}|{item.get('quantity', 0)}|{item.get('reason', '')}"
                     if item.get("status") == "RECONCILE_REQUIRED":
                         active_warning_keys.add(key)
                         if key not in warning_keys:
@@ -4494,6 +5377,101 @@ class DashboardActionsMixin:
         if popup and popup.top.winfo_exists() and popup.top.winfo_viewable() and popup.tabs.get() == "MÃ CK":
             popup._refresh_priority_summary()
 
+    def _account_realized_result(self, summary: dict, cycles: list):
+        """Project the account's sold-share PnL in the existing I/O worker."""
+        mode = self.mode.get()
+        reader = getattr(getattr(self, "daily_fees", None), "history", None)
+        executor, post_ui = getattr(self, "_io_executor", None), getattr(self, "_post_ui", None)
+        if reader is None or executor is None or not callable(post_ui) or "display_start" not in summary:
+            return None, False
+        queue = getattr(self, "queue", None)
+        items = list(queue.list_all()) if queue else []
+        scope = (getattr(self, "account_id", ""), mode, summary["display_start"], summary.get("display_day"))
+        item_keys = []
+        for item in items:
+            row = item.to_dict()
+            # Hypothetical reference quotes/dismissal do not alter accounted fills or fees.
+            row["details"] = {name: value for name, value in row["details"].items() if name != "buy_watch"}
+            item_keys.append(row)
+        key = repr((scope,
+                    [cycle.to_dict() for cycle in cycles], item_keys,
+                    getattr(self, '_statement_revision', 0)))
+        self._account_pnl_requested_key = key
+        cached = getattr(self, "_account_pnl_value", None) if getattr(self, "_account_pnl_value_scope", None) == scope else None
+        now = time.monotonic()
+        if getattr(self, "_account_pnl_busy", False) or (
+                getattr(self, "_account_pnl_job_key", None) == key and now - getattr(self, "_account_pnl_started", 0) < 5):
+            return cached, getattr(self, "_account_pnl_busy", False)
+        self._account_pnl_busy = True
+        self._account_pnl_job_key, self._account_pnl_started = key, now
+        parents, items = deepcopy(cycles), deepcopy(items)
+        broker = deepcopy([*displayed_account_snapshot(self, mode)[2],
+            *(getattr(self, "histories", {}).get(mode) or []),
+            *(getattr(self, "_running_pnl_broker", []) if mode == "REAL" else [])])
+        real = getattr(self, "real", None)
+        loader = getattr(real, "get_order_history_with_costs", None) or getattr(real, "get_order_history", None)
+        can_load = mode == "REAL" and callable(loader) and now - getattr(self, "_running_pnl_history_attempt", -60) >= 60
+        start, end = summary["display_start"], summary["display_end"]
+
+        def work():
+            from .sell_pnl import realized_account_pnl
+            from .daily_costs import accounted_order_rows
+            journal = reader.read_all()
+            rows = [*accounted_order_rows(items, mode), *broker]
+            if mode == 'REAL':
+                from .statement_import import statement_broker_rows
+                rows = statement_broker_rows(self, journal, rows, parents, items)
+            value = realized_account_pnl(journal, rows, parents, items, mode, start, end)
+            extra = None
+            if (can_load and (value["pending"] or value["missing"])
+                    and time.monotonic() - getattr(self, "_running_pnl_history_attempt", -60) >= 60):
+                self._running_pnl_history_attempt = time.monotonic()
+                stamps = [cycle.opened_at for cycle in parents if cycle.execution_mode == mode and cycle.opened_at > 0]
+                stamps += [history_datetime(row.get("timestamp")).replace(tzinfo=VN_TZ).timestamp()
+                           for row in journal if str(row.get("execution_mode", "")).upper() == mode
+                           and history_datetime(row.get("timestamp")) != datetime.min]
+                first = min(stamps, default=start if start > 0 else end)
+                try:
+                    extra = list(loader(datetime.fromtimestamp(first, VN_TZ).date().isoformat(),
+                                        datetime.fromtimestamp(end, VN_TZ).date().isoformat()) or [])
+                    combined = statement_broker_rows(self, journal, [*rows, *extra], parents, items)
+                    value = realized_account_pnl(journal, combined, parents, items, mode, start, end)
+                    rows = combined
+                except Exception:
+                    pass
+            from .daily_costs import day_costs
+            costs = day_costs(journal, rows, mode, fee_rates=getattr(self, '_fee_rates', {}))
+            return value, extra, costs
+
+        def completed(future):
+            try:
+                value, extra, costs = future.result()
+            except Exception:
+                value, extra, costs = None, None, None
+            def apply():
+                self._account_pnl_busy = False
+                self._account_pnl_started = time.monotonic()
+                if not getattr(self, "running", True) or self._account_pnl_requested_key != key:
+                    return
+                self._account_pnl_refresh_failed = value is None or costs is None
+                if value is not None:
+                    self._account_pnl_value, self._account_pnl_value_key = value, key
+                    self._account_pnl_value_scope = scope
+                if costs is not None:
+                    self._day_cost_value = costs
+                    self._day_cost_value_key = key
+                    self._day_cost_value_scope = (scope[0], mode, costs.get("day"))
+                if extra:
+                    self._running_pnl_broker = extra
+                self._paint_account()
+            post_ui(apply)
+        try:
+            executor.submit(work).add_done_callback(completed)
+        except RuntimeError:
+            self._account_pnl_busy = False
+            return cached, False
+        return cached, True
+
     def _paint_account(self, *, status: dict[str, Any] | None = None) -> None:
         mode = self.mode.get()
         balance, positions, _orders = displayed_account_snapshot(self, mode)
@@ -4501,23 +5479,28 @@ class DashboardActionsMixin:
         status = status if status is not None else bridge.read_status() if bridge else {}
         quotes = account_valuation_quotes(status, getattr(self, "_account_close_quotes", {}))
         money = account_money(balance, positions, quotes)
+        display = guarded_nav_display(self, mode, balance, positions, money)
         fault = getattr(self, "_account_snapshot_faults", {}).get(mode) or {}
         old_money = bool(fault and fault.get("stage") != "ORDERS_SNAPSHOT")
         self.lbl_equity.configure(
-            text=f"{money['value']:,.0f} ₫" if money["value"] is not None else "CHỜ TÀI KHOẢN",
-            text_color=COL_GREEN if money["value"] is not None and not old_money else COL_WARN,
+            text=f"{display['value']:,.0f} ₫" if display["value"] is not None else
+                 "CHỜ NAV" if display["warning"] else "CHỜ TÀI KHOẢN",
+            text_color=COL_GREEN if display["value"] is not None and not old_money and not display["warning"] else COL_WARN,
         )
         fit_label_text(self.lbl_equity, base_font=("Segoe UI", 30, "bold"), minimum_size=14)
         title = getattr(self, "lbl_equity_title", None)
         if title is not None:
-            title.configure(text="TỔNG TÀI SẢN / NAV" if money["kind"] == "NAV" else
+            title.configure(text=("NAV CŨ · API TIỀN 0" if display["value"] is not None else "CHỜ NAV · API TIỀN 0")
+                            if display["warning"] else "TỔNG TÀI SẢN / NAV" if money["kind"] == "NAV" else
                             "NAV ƯỚC TÍNH · API" if money["kind"] == "ESTIMATED_NAV" else
                             "TIỀN KHẢ DỤNG · DNSE" if mode == "REAL" else "TIỀN KHẢ DỤNG")
         stats_mode = str(getattr(self.settings, "daily_stats_mode", "DAILY") or "DAILY").upper()
         summary_provider = getattr(self.daily_fees, "display_summary", self.daily_fees.summary)
+        cycles = self.trade_state.list_cycles()
+        self._account_trade_cycles = tuple(cycles)
         summary = summary_provider(
             mode,
-            self.trade_state.list_cycles(),
+            cycles,
             daily=stats_mode == "DAILY",
             reset_time=getattr(self.settings, "daily_stats_reset_time", "15:00"),
         )
@@ -4527,20 +5510,76 @@ class DashboardActionsMixin:
                 f"[{mode}] Đã chốt thống kê ngày và mở kỳ mới; "
                 f"đã clear {cleared} rule cooldown.",
             )
-        pnl = float(summary.get("pnl", 0.0) or 0.0)
+        realized, loading_pnl = DashboardActionsMixin._account_realized_result(self, summary, cycles)
+        pnl = realized.get("amount") if realized is not None else None
         fees = float(summary.get("fees", 0.0) or 0.0)
         period = "NGÀY" if stats_mode == "DAILY" else "KỲ"
-        self.lbl_pnl.configure(
-            text=f"PNL {period}: {pnl:,.0f}",
-            text_color=COL_GREEN if pnl >= 0 else COL_RED,
-        )
-        self.lbl_cash.configure(
-            text=(f"PHÍ {period}: -{_compact_vnd(fees)}" + (" · CHỜ DNSE" if summary.get("fees_pending") else "")) if fees > 0
-                 else f"PHÍ {period}: CHỜ DNSE" if summary.get("fees_pending") else f"PHÍ {period}: 0",
-            text_color=COL_WARN,
-        )
+        self._last_daily_stats_summary = {**summary, "mode": mode, "period": period, "realized_pnl": realized,
+            "accounting_refresh": loading_pnl or bool(getattr(self, "_account_pnl_refresh_failed", False))}
+        pnl_text = (f"PNL: {pnl:+,.0f}đ{'*' if realized['pending'] else ''}" if pnl is not None
+                    else "PNL: ĐANG TÍNH" if loading_pnl else "PNL: CHƯA ĐỦ")
+        pnl_color = COL_WARN if pnl is None else COL_GREEN if pnl >= 0 else COL_RED
+        pnl_display = (self.lbl_pnl, pnl_text, pnl_color)
+        if pnl_display != getattr(self, "_account_pnl_label_display", None):
+            self.lbl_pnl.configure(text=pnl_text, text_color=pnl_color)
+            self._account_pnl_label_display = pnl_display
+        pending = int(summary.get("fees_pending", 0) or 0)
+        from .daily_costs import accounted_order_rows, day_costs
+        history = getattr(self.daily_fees, "history", None)
+        async_accounting = getattr(self, '_io_executor', None) is not None and callable(getattr(self, '_post_ui', None))
+        if async_accounting:
+            cost_scope = (getattr(self, "account_id", ""), mode, datetime.now(VN_TZ).date().isoformat())
+            day_fees = (getattr(self, '_day_cost_value', None)
+                        if getattr(self, '_day_cost_value_scope', None) == cost_scope else None)
+            day_fees = day_fees or dict(amount=None, estimated=False,
+                                       day=summary.get('display_day', ''), hint='Đang đối soát phí ở nền.')
+        elif history is not None:
+            queue = getattr(self, "queue", None)
+            accounted = accounted_order_rows(queue.list_all() if queue else (), mode)
+            day_fees = day_costs(history.read_all(), [*accounted, *_orders, *(getattr(self, "histories", {}).get(mode) or [])],
+                                mode, fee_rates=getattr(self, "_fee_rates", {}))
+        else:
+            day_fees = dict(amount=fees if not pending else None, estimated=bool(pending),
+                            day=summary.get("display_day", ""), hint="")
+        self._last_daily_stats_summary["day_fees"] = day_fees
+        amount = day_fees["amount"]
+        fee_caption = ("PHÍ NGÀY: CHƯA XÁC NHẬN" if amount is None else
+                       f"PHÍ NGÀY: {'~' if day_fees['estimated'] else ''}{amount:,.0f}đ")
+        fee_display = (self.lbl_cash, fee_caption)
+        if fee_display != getattr(self, "_account_fee_label_display", None):
+            self.lbl_cash.configure(text=fee_caption, text_color=COL_WARN)
+            self._account_fee_label_display = fee_display
+        fit_stats = getattr(self, "_fit_account_stats", None)
+        if callable(fit_stats):
+            fit_stats()
         cash_text = f"{money['available']:,.0f}" if money["available"] is not None else "—"
-        self.lbl_account.configure(text=f"ID: {self.account_id}  ·  {mode}  ·  TIỀN KHẢ DỤNG {cash_text}")
+        cash_caption = "TIỀN API 0 · CHỜ XÁC NHẬN" if display["warning"] else f"TIỀN KHẢ DỤNG {cash_text}"
+        self.lbl_account.configure(text=f"ID: {self.account_id}  ·  {mode} · MÔ PHỎNG  ·  {cash_caption}")
+
+    def _account_stats_hint(self) -> str:
+        summary = getattr(self, "_last_daily_stats_summary", {})
+        day_fees = summary.get("day_fees") or {}
+        realized = summary.get("realized_pnl") or {}
+        return (f"{summary.get('mode', '')} · Ngày thống kê: {summary.get('display_day', 'đang nạp')}.\n"
+                + ("Đang cập nhật ở nền; giữ kết quả cùng kỳ gần nhất đã tính.\n"
+                   if realized and summary.get("accounting_refresh") else "") +
+                f"PHÍ NGÀY {day_fees.get('day', '')}: tổng phí mua/bán và thuế của phần khớp hôm nay.\n"
+                f"Phí/thuế hôm nay đã xác nhận: {day_fees.get('confirmed', 0):,.0f}đ.\n"
+                "~ = tạm tính, chưa xác nhận đủ phí thực thu: dùng giá/khối lượng đã khớp và phí suất cache; "
+                "chưa có phí suất cache thì dùng phí suất mặc định mô phỏng. Không ghi ước tính vào sổ/NAV.\n"
+                f"{day_fees.get('hint', '')}\n"
+                f"Kỳ PNL: {summary.get('period', 'NGÀY')}.\n"
+                "PNL cộng phần SELL đã khớp trong kỳ, kể cả vị thế vẫn còn cổ; "
+                "cùng phân bổ giá vốn với dòng 1.1 và LỊCH SỬ, không cộng lại tổng vị thế khi đóng hết.\n"
+                "* = TRƯỚC PHÍ, chờ xác nhận đủ chi phí; không có * = SAU PHÍ. "
+                "CHƯA ĐỦ là thiếu bằng chứng, không phải lãi/lỗ bằng 0.\n"
+                f"{realized.get('hint', '')}\n"
+                f"Phí/thuế đã ghi trong kỳ: {_compact_vnd(summary.get('fees', 0))}; "
+                f"Lệnh khớp thiếu phí/thuế trong kỳ: {summary.get('fees_pending', 0)}, từ kỳ trước: {summary.get('fees_pending_older', 0)}.\n"
+                "Thiếu phí không có nghĩa chưa khớp. Số đã ghi ở trên chưa phải tổng phí khi còn lệnh thiếu.\n"
+                "0 trong kỳ không có nghĩa phí toàn vị thế bằng 0. Phí ~ là ước tính, chưa cộng vào phí đã ghi.\n"
+                "NAV lấy API hoặc tiền + định giá cổ đang giữ; không trừ lại phí đã nằm trong số dư API.\n"
+                "Chốt ngày theo giờ đặt; giữ kết quả đến 09:00 sáng hôm sau.")
 
     def _account_money_hint(self) -> str:
         mode = self.mode.get()
@@ -4548,7 +5587,16 @@ class DashboardActionsMixin:
         bridge = getattr(self, "bridge", None)
         status = bridge.read_status() if bridge else {}
         quotes = account_valuation_quotes(status, getattr(self, "_account_close_quotes", {}))
-        text = account_money_hint(account_money(balance, positions, quotes))
+        money = account_money(balance, positions, quotes)
+        display = guarded_nav_display(self, mode, balance, positions, money)
+        text = account_money_hint(money)
+        if display["warning"]:
+            at = datetime.fromtimestamp(display["cached_at"], VN_TZ)
+            text = ("CẢNH BÁO: tiền API đột ngột về 0; chưa xác nhận số dư thực tế.\n"
+                    f"NAV đọc gần nhất: {display['cached_value']:,.0f}đ · {at:%d/%m %H:%M:%S}.\n"
+                    + ("Số lớn đang giữ NAV cũ để tham khảo, không phải NAV vừa xác nhận.\n" if display["value"] is not None else
+                       "NAV cũ quá 5 phút; tạm ẩn số lớn và chờ dữ liệu mới.\n")
+                    + "Tiền/NAV cũ không được dùng cấp vốn BUY.\n\nDỮ LIỆU API HIỆN TẠI:\n" + text)
         fault = getattr(self, "_account_snapshot_faults", {}).get(mode) or {}
         if fault.get("stage") == "ORDERS_SNAPSHOT":
             text += "\nTiền/cổ đã đọc được; danh sách lệnh chưa đọc được, chưa hoàn tất đối soát."
@@ -4560,7 +5608,8 @@ class DashboardActionsMixin:
         mode = self.mode.get()
         if not messagebox.askyesno(
             "Reset thống kê",
-            f"Reset chung PNL/phí và clear rule cooldown của {mode}?\n"
+            f"Reset thống kê kỳ và clear rule cooldown của {mode}?\n"
+            "PHÍ NGÀY vẫn cộng chi phí của phần khớp hôm nay.\n"
             "Tiền, vị thế và lịch sử giao dịch vẫn được giữ nguyên.",
             # BLOCK is intentionally not part of clear_loss_cooldowns.
             parent=self,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from contextlib import ExitStack
 from datetime import datetime
 import logging
 import os
@@ -17,6 +18,7 @@ from ...models import BrokerOrderResult, OrderIntent
 from ...trading.market import VN_TZ
 from ...trading.portfolio import available_to_sell, dnse_price, price_in_band, validate_quantity
 from .signing import generate_signature_header
+from .costs import execution_costs, order_costs, order_day
 from .snapshot_health import FAST_POLL_SECONDS, IDLE_POLL_SECONDS, safe_detail
 from ...trading.quote_boards import select_round_lot_row
 
@@ -26,6 +28,11 @@ SECDEF_TTL_SECONDS = 60.0
 SECDEF_MAX_AGE_SECONDS = 300.0
 SECDEF_RETRY_SECONDS = 30.0
 SECDEF_RATE_LIMIT_SECONDS = 60.0
+OHLC_RETRY_DELAYS = (1.0, 2.0, 4.0)
+OHLC_REQUEST_BUDGET = 15.0
+OHLC_TRANSIENT_STATUSES = {0, 500, 502, 503, 504}
+QUOTE_RETRY_DELAYS = (0.25, 0.5)
+QUOTE_REQUEST_BUDGET = 3.0
 
 
 class BrokerSnapshotError(RuntimeError):
@@ -65,7 +72,8 @@ def _account_rows(data: Any, key: str) -> list[dict[str, Any]]:
     rows = _unwrap(data, (key,))
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise BrokerSnapshotError(f"Invalid DNSE {key} response")
-    if isinstance(body, dict) and int(body.get("total", len(rows)) or 0) > len(rows):
+    envelope = data if isinstance(data, dict) and "total" in data else body
+    if isinstance(envelope, dict) and int(envelope.get("total", len(rows)) or 0) > len(rows):
         raise BrokerSnapshotError(f"Incomplete DNSE {key} snapshot")
     return [{**row, "price_unit": "VND"} for row in rows]
 
@@ -82,6 +90,7 @@ class DNSEClient:
         base_url: str | None = None,
         session: requests.Session | None = None,
         now: Callable[[], float] = time.time,
+        log: logging.Logger | None = None,
     ):
         self.api_key = str(api_key if api_key is not None else os.getenv("DNSE_API_KEY", "")).strip()
         self.api_secret = str(api_secret if api_secret is not None else os.getenv("DNSE_API_SECRET", "")).strip()
@@ -95,6 +104,7 @@ class DNSEClient:
         self.otp_type = str(os.getenv("DNSE_OTP_TYPE", "email_otp"))
         self.session = session or requests.Session()
         self._now = now
+        self._logger = log if log is not None else logger
         self.connected = False
         self.trading_token = str(os.getenv("DNSE_TRADING_TOKEN", "") or "").strip()
         try:
@@ -114,7 +124,14 @@ class DNSEClient:
         self._snapshot_locks: dict[str, threading.RLock] = {}
         self._secdef_lock = threading.Lock()
         self._secdef_retry_after: dict[str, float] = {}
+        self._secdef_health: dict[str, dict[str, Any]] = {}
         self._secdef_rate_limit_until = 0.0
+        self._ohlc_health: dict[str, dict[str, Any]] = {}
+        self._quote_health: dict[str, dict[str, Any]] = {}
+        self._ohlc_episode = 0
+        self._history_cost_lock = threading.Lock()
+        self._history_cost_cache: dict[tuple, tuple[float, dict]] = {}
+        self._history_cost_pause: tuple[float, str] = (0., "")
         self._health: dict[str, Any] = {
             "started_at": self._now(),
             "total_requests": 0,
@@ -138,6 +155,8 @@ class DNSEClient:
         return bool(self.api_key and self.api_secret and self.account_no)
 
     def has_trading_token(self) -> bool:
+        if config.VIKING_MODE:
+            return False
         return bool(self.trading_token and self._now() < self.trading_token_expires_at)
 
     def trading_token_seconds_left(self) -> float:
@@ -195,6 +214,9 @@ class DNSEClient:
         with self._lock:
             health = deepcopy(self._health)
             health["account_poll_seconds"] = self._account_poll_seconds
+            health["ohlc"] = deepcopy(self._ohlc_health)
+            health["quotes"] = deepcopy(self._quote_health)
+            health["secdef"] = deepcopy(self._secdef_health)
             health["snapshot_errors"] = {
                 key: {field: value for field, value in row.items() if field != "exception"}
                 for key, row in self._snapshot_errors.items()
@@ -258,14 +280,35 @@ class DNSEClient:
         payload: dict[str, Any] | None = None,
         require_token: bool = False,
         timeout: float = config.HTTP_TIMEOUT_SECONDS,
+        _ohlc_deadline: float | None = None,
     ) -> tuple[bool, Any, int, str]:
+        if config.VIKING_MODE and method.upper() not in {"GET", "HEAD"}:
+            return False, None, 403, config.REAL_DISABLED
+        if method.upper() == "GET" and path == "/price/ohlc" and not require_token and _ohlc_deadline is None:
+            return self._request_ohlc(params or {}, timeout)
+        if (method.upper() == "GET" and path.startswith("/price/") and path.endswith("/quotes/latest")
+                and not require_token and _ohlc_deadline is None):
+            return self._request_market_read(path, params or {}, timeout, symbol=path.split("/")[2].upper(),
+                resolution="QUOTE", health=self._quote_health, delays=QUOTE_RETRY_DELAYS, budget=QUOTE_REQUEST_BUDGET)
         if not self.connected and not self.connect():
             return False, None, 0, "DNSE_NOT_CONFIGURED"
         family = self._family(method, path)
         with self._lock:
             endpoint_lock = self._endpoint_locks.setdefault(family, threading.Lock())
-        with endpoint_lock:
-            retries = config.HTTP_RETRIES if method.upper() in {"GET", "HEAD"} else 0
+        with ExitStack() as stack:
+            budget_error = "QUOTE_REQUEST_BUDGET_EXHAUSTED" if path.endswith("/quotes/latest") else "OHLC_REQUEST_BUDGET_EXHAUSTED"
+            if _ohlc_deadline is not None:
+                remaining = _ohlc_deadline - time.monotonic()
+                if remaining <= 0 or not endpoint_lock.acquire(timeout=remaining):
+                    return False, None, 0, budget_error
+                stack.callback(endpoint_lock.release)
+                remaining = _ohlc_deadline - time.monotonic()
+                if remaining <= 0:
+                    return False, None, 0, budget_error
+                timeout = min(timeout, remaining)
+            else:
+                stack.enter_context(endpoint_lock)
+            retries = config.HTTP_RETRIES if method.upper() in {"GET", "HEAD"} and _ohlc_deadline is None else 0
             for attempt in range(retries + 1):
                 try:
                     headers = self._headers(method, path, require_token)
@@ -324,6 +367,56 @@ class DNSEClient:
                     if attempt >= retries:
                         return False, None, 0, str(exc)
             return False, None, 0, "REQUEST_FAILED"
+
+    def _request_ohlc(self, params: dict[str, Any], timeout: float) -> tuple[bool, Any, int, str]:
+        """Bounded read retries; preserve each symbol/resolution's outage until it recovers."""
+        symbol, resolution = str(params.get("symbol", "")).upper(), str(params.get("resolution", ""))
+        return self._request_market_read("/price/ohlc", params, timeout, symbol=symbol, resolution=resolution,
+            health=self._ohlc_health, delays=OHLC_RETRY_DELAYS, budget=OHLC_REQUEST_BUDGET)
+
+    def _request_market_read(self, path, params, timeout, *, symbol, resolution, health, delays, budget):
+        key = f"{symbol}|{resolution}"
+        kind = "QUOTE" if resolution == "QUOTE" else "OHLC"
+        deadline = time.monotonic() + budget
+        result = (False, None, 0, f"{kind}_REQUEST_BUDGET_EXHAUSTED")
+        for attempt in range(len(delays) + 1):
+            if time.monotonic() >= deadline:
+                break
+            result = self._request("GET", path, params=params, timeout=timeout, _ohlc_deadline=deadline)
+            ok, _data, status, message = result
+            now = self._now()
+            detail = safe_detail(message, secrets=(self.api_key, self.api_secret, self.trading_token))
+            with self._lock:
+                previous = health.get(key, {})
+                if not ok and not previous.get("pending"):
+                    self._ohlc_episode += 1
+                row = {
+                    **previous, "symbol": symbol, "resolution": resolution,
+                    "endpoint": f"GET {path}", "status": status, "error": detail,
+                    "pending": not ok, "last_request_at": now, "attempt": attempt + 1,
+                }
+                if ok:
+                    row.update(last_success_at=now, recovered_at=now if previous.get("pending") else previous.get("recovered_at", 0))
+                else:
+                    row.update(first_error_at=previous.get("first_error_at", now) if previous.get("pending") else now,
+                               last_error_at=now, episode=previous.get("episode") if previous.get("pending") else
+                               f"{self._health['started_at']}:{self._ohlc_episode}")
+                health[key] = row
+            if ok:
+                if previous.get("pending"):
+                    self._logger.info("DNSE %s %s %s PHỤC HỒI after %.1fs (attempt %d/%d)",
+                                kind, symbol, resolution, max(0, now - previous["first_error_at"]), attempt + 1, len(delays)+1)
+                return result
+            self._logger.warning("DNSE %s %s %s attempt %d/%d HTTP %s: %s", kind, symbol, resolution, attempt + 1, len(delays)+1, status, detail)
+            if status not in OHLC_TRANSIENT_STATUSES or message == "DNSE_NOT_CONFIGURED" or attempt == len(delays):
+                return result
+            delay = delays[attempt]
+            if time.monotonic() + delay >= deadline:
+                break
+            self._logger.info("DNSE %s %s %s retry %d/%d after %.2fs", kind, symbol, resolution, attempt + 1, len(delays), delay)
+            time.sleep(delay)
+        self._logger.warning("DNSE %s %s %s retry budget exhausted (%.0fs)", kind, symbol, resolution, budget)
+        return result
 
     def _cached(self, key: str, ttl: float, loader: Callable[[], Any], force: bool = False) -> Any:
         now = self._now()
@@ -476,9 +569,67 @@ class DNSEClient:
         if not ok:
             raise self._snapshot_error("DNSE order history unavailable", path, status, message)
         try:
-            return _account_rows(data, "orders")
+            rows = _account_rows(data, "orders")
         except (BrokerSnapshotError, ValueError, TypeError) as exc:
             raise self._snapshot_error("Invalid/incomplete DNSE order history response", path, status, "INVALID_RESPONSE") from exc
+        return rows
+
+    def get_order_history_with_costs(self, from_date: str, to_date: str) -> list[dict[str, Any]]:
+        """UI/accounting worker only: fee requests never delay execution loops."""
+        return [self._history_costs(row) for row in self.get_order_history(from_date, to_date)]
+
+    def _history_costs(self, row: dict[str, Any]) -> dict[str, Any]:
+        """History omits costs; fetch the order's cumulative executions off UI.
+
+        Cache by account/day/ID/progress, retry absent costs in 30 seconds and
+        refresh confirmed costs after five minutes for late broker corrections.
+        Never request an alternate daily ID after a failed historical lookup.
+        """
+        try:
+            filled = float(row.get("fillQuantity", row.get("filledQuantity", 0)) or 0)
+        except (ValueError, TypeError):
+            return row
+        if not math.isfinite(filled) or filled <= 0:
+            return row
+        costs = order_costs(row)
+        sell = str(row.get("side") or "").upper() in {"NS", "SELL"}
+        if costs["fee_known"] and costs["exchange_fee"] is not None and (not sell or costs["tax_known"]):
+            return {**row, **costs}
+        order_id = str(row.get("orderId") or row.get("id") or "")
+        day = order_day(row)
+        if not order_id or not day or not all(char.isalnum() or char in "_-" for char in order_id):
+            return {**row, "cost_issue": "Thiếu ngày/ID lệnh để đối soát phí"}
+        key = (self.account_no, day, order_id, str(row.get("symbol")), str(row.get("side")),
+               str(row.get("loanPackageId")), filled, str(row.get("averagePrice")))
+        with self._history_cost_lock:
+            now = self._now()
+            cached = self._history_cost_cache.get(key)
+            if cached and now - cached[0] < (30 if cached[1].get("cost_issue") else 300):
+                return {**row, **cached[1]}
+            if now < self._history_cost_pause[0]:
+                return {**row, "cost_issue": self._history_cost_pause[1]}
+            ok, payload, status, message = self._request(
+                "GET", f"/accounts/{self.account_no}/executions/{order_id}",
+                params={"marketType": "STOCK", "orderCategory": "NORMAL"}, timeout=8,
+            )
+            confirmed = execution_costs(row, payload, self.account_no) if ok else None
+            if confirmed is not None:
+                result = confirmed
+                if result["exchange_fee"] is None:
+                    result["cost_issue"] = "DNSE chưa tách phí Sở; tổng phí lệnh đã có"
+            else:
+                issue = (f"API phí DNSE: HTTP {status}" if not ok and status else "API phí DNSE: mạng/timeout" if not ok
+                         else "DNSE chưa trả phí khớp đúng ngày/ID/KL/giá lệnh")
+                detail = safe_detail(message, secrets=(self.api_key, self.api_secret, self.trading_token))
+                if not ok and detail:
+                    issue += " · " + detail
+                result = {"cost_issue": issue}
+                if not ok and status in {0, 401, 403, 429, 500, 502, 503, 504}:
+                    self._history_cost_pause = (self._now() + 30, issue)
+            # Bound memory across account history searches; financial state is not cached here.
+            self._history_cost_cache = {k: value for k, value in self._history_cost_cache.items() if now - value[0] < 300}
+            self._history_cost_cache[key] = (self._now(), result)
+            return {**row, **result}
 
     def get_order_detail(self, order_id: str, *, force: bool = False) -> dict[str, Any] | None:
         def load():
@@ -525,7 +676,9 @@ class DNSEClient:
                          self._secdef_rate_limit_until):
                 return deepcopy(recent)
 
-            ok, data, status, _message = self._request("GET", f"/price/{symbol}/secdef")
+            started = time.perf_counter()
+            ok, data, status, message = self._request("GET", f"/price/{symbol}/secdef")
+            latency = round((time.perf_counter() - started) * 1000, 1)
             value = _unwrap(data)
             if isinstance(value, list):
                 # Prefer the normal round-lot board when all boards are returned.
@@ -534,9 +687,21 @@ class DNSEClient:
                     next((row for row in value if isinstance(row, dict)), None),
                 )
             completed = self._now()
+            with self._lock:
+                previous = self._secdef_health.get(symbol, {})
             if ok and isinstance(value, dict) and value:
                 self._cache[key] = (completed, deepcopy(value))
                 self._secdef_retry_after.pop(symbol, None)
+                with self._lock:
+                    self._secdef_health[symbol] = {
+                        **previous, "symbol": symbol, "endpoint": f"GET /price/{symbol}/secdef",
+                        "pending": False, "status": status, "error": "", "retry_at": 0,
+                        "last_request_at": completed, "last_success_at": completed,
+                        "last_latency_ms": latency, "cache_age_seconds": 0,
+                    }
+                if previous.get("pending"):
+                    self._logger.info("DNSE SECDEF %s PHỤC HỒI after %.1fs · %.1fms", symbol,
+                                      max(0, completed - previous["first_error_at"]), latency)
                 return value
 
             self._secdef_retry_after[symbol] = completed + SECDEF_RETRY_SECONDS
@@ -547,10 +712,27 @@ class DNSEClient:
             # Account/auth failures are not concealed by a successful old reply.
             if not transient:
                 self._cache.pop(key, None)
-            if transient and cached and 0 <= completed - cached[0] <= SECDEF_MAX_AGE_SECONDS and (
+            fallback = bool(transient and cached and 0 <= completed - cached[0] <= SECDEF_MAX_AGE_SECONDS and (
                 datetime.fromtimestamp(cached[0], VN_TZ).date()
                 == datetime.fromtimestamp(completed, VN_TZ).date()
-            ):
+            ))
+            detail = safe_detail(message or ("SECDEF_EMPTY_RESPONSE" if ok else "SECDEF_UNAVAILABLE"),
+                                 secrets=(self.api_key, self.api_secret, self.trading_token))
+            cache_age = round(completed - cached[0], 1) if fallback else None
+            with self._lock:
+                self._secdef_health[symbol] = {
+                    **previous, "symbol": symbol, "endpoint": f"GET /price/{symbol}/secdef",
+                    "pending": True, "status": status, "error": detail,
+                    "first_error_at": previous["first_error_at"] if previous.get("pending") else completed,
+                    "last_request_at": completed, "last_latency_ms": latency,
+                    "last_success_at": previous.get("last_success_at", 0),
+                    "cache_age_seconds": cache_age, "retry_at": self._secdef_retry_after[symbol],
+                }
+            self._logger.warning("DNSE SECDEF %s HTTP %s: %s · %.1fms · cache %s · thử lại sau %.0fs",
+                                 symbol, status, detail, latency,
+                                 f"{cache_age:g}s" if cache_age is not None else "không dùng",
+                                 SECDEF_RETRY_SECONDS)
+            if fallback:
                 return deepcopy(cached[1])
             return None
 
@@ -632,6 +814,9 @@ class DNSEClient:
         )
 
     def place_order(self, intent: OrderIntent) -> BrokerOrderResult:
+        intent.details["broker_post_attempted"] = False
+        if config.VIKING_MODE:
+            return BrokerOrderResult(False, "REJECTED", message="VIKING chỉ phát tín hiệu và mô phỏng", error=config.REAL_DISABLED)
         valid, reason, quantity = validate_quantity(intent.quantity)
         if not valid:
             return BrokerOrderResult(False, "REJECTED", message=reason, error="INVALID_QUANTITY")
@@ -713,6 +898,7 @@ class DNSEClient:
             "remark": request_tag,
             "loanPackageId": int(package_id),
         }
+        intent.details["broker_post_attempted"] = True
         ok, data, status, message = self._request(
             "POST",
             "/accounts/orders",
@@ -739,6 +925,8 @@ class DNSEClient:
         return result
 
     def replace_order(self, order_id: str, *, price: float, quantity: int) -> BrokerOrderResult:
+        if config.VIKING_MODE:
+            return BrokerOrderResult(False, "REJECTED", message="VIKING không sửa lệnh thật", error=config.REAL_DISABLED)
         valid, reason, normalized = validate_quantity(quantity)
         if not valid:
             return BrokerOrderResult(False, "REJECTED", message=reason, error="INVALID_QUANTITY")
@@ -771,6 +959,8 @@ class DNSEClient:
         return result
 
     def cancel_order(self, order_id: str) -> BrokerOrderResult:
+        if config.VIKING_MODE:
+            return BrokerOrderResult(False, "REJECTED", message="VIKING không hủy lệnh thật", error=config.REAL_DISABLED)
         ok, data, status, message = self._request(
             "DELETE",
             f"/accounts/{self.account_no}/orders/{order_id}",

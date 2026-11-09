@@ -13,13 +13,16 @@ env/
 htmlcov/
 .mypy_cache/
 .ruff_cache/
+.hypothesis/
+.tox/
+.nox/
 *.egg-info/
 build/
 dist/
 
 # Dữ liệu chạy: giá tải về, lệnh, nhật ký và báo cáo
 viking_v2/runtime/
-# Chan ca database / WAL bi copy ra ngoai runtime (co the chua lenh, tai khoan).
+# Database/WAL chép ra ngoài runtime vẫn có thể chứa lệnh và dữ liệu tài khoản.
 *.db
 *.db-wal
 *.db-shm
@@ -34,6 +37,7 @@ viking_v2/runtime/
 *.sqlite3-journal
 *.xlsx
 *.xls
+!support/templates/BACKTEST_SAMPLE.xlsx
 
 # Bí mật
 .env
@@ -50,19 +54,26 @@ viking_v2/.env
 .idea/
 .DS_Store
 Thumbs.db
+Desktop.ini
 *.swp
 *.log
 .artifacts/
+support/presets/*statement*.csv
 
-# Ban sao va bao cao kiem tra cuc bo; khong dua du lieu tai khoan len Git
+# Đầu ra và bản sao kiểm tra cục bộ
 audits/
-# Thu muc cu da gom vao support; khong dua lai cache/layout cu len Git.
+# Bố cục cũ đã chuyển vào support; không đưa lại bản trùng vào Git.
 /docs/
 /scripts/
 /tests_v2/
 support/output/
 *.bak
 *.tmp
+*.temp
+*.orig
+*.rej
+*.prof
+*.pstats
 
 # Tài liệu API DNSE chỉ dùng để tra cứu cục bộ
 viking_v2/dnse_api/

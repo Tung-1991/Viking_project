@@ -118,9 +118,115 @@ class SessionCrossService:
         raw = cache.store.read()
         self.recovered = raw.get("cross_recovery", {}) if isinstance(raw, dict) else {}
 
+    def rebuild_profile(self, source, symbol, bars, params, now, exchange, *,
+                        observation_mode="REALTIME", recover=True, working_dates=None, holidays=None,
+                        current=None):
+        """Recompute a changed pair within the admitted epoch, including fill boundaries."""
+        from ..rules.business import indicator_snapshot
+        from ..rules.ema_memory import advance_memory, consume_cross, reprofile_memory
+        from ..trading.market import exchange_close_minute, history_working_dates, is_working_day
+        pair = f"{params.buy_ema_fast}/{params.buy_ema_slow}"
+        source = reprofile_memory(source, pair, now)
+        if not source.get("profile_rebuild_pending"):
+            return source
+        pending = {**source, "ready": False, "valid": False, "state": "UNKNOWN"}
+        try:
+            start = datetime.fromisoformat(source["profile_rebuild_from"]).astimezone(VN_TZ)
+            fill = source.get("last_fill") or {}
+            cutoff = datetime.fromisoformat(fill["at"]).astimezone(VN_TZ) if fill.get("at") else None
+        except (KeyError, ValueError, TypeError):
+            return pending
+        if start > now or cutoff and cutoff > now:
+            return pending
+        if cutoff:
+            start = max(start, cutoff)
+        pending["profile_rebuild_from"] = start.isoformat()
+        # A minute closing during the fill's minute cannot prove a new cross
+        # happened after that fill. Consume its evidence before considering later prices.
+        fill_boundary = (cutoff.replace(second=0, microsecond=0) + timedelta(minutes=1)
+                         if cutoff and (cutoff.second or cutoff.microsecond) else cutoff)
+        working_dates = history_working_dates(working_dates, bars, now)
+        args = dict(pair=pair, mode=params.buy_ema_cross_mode, sessions=params.buy_ema_cross_sessions,
+                    exchange=exchange, working_dates=working_dates, holidays=holidays,
+                    va_lookback_enabled=params.buy_ema_va_lookback_enabled)
+        observations = []
+        if observation_mode == "CLOSED":
+            completed = [bar for bar in bars if bool(bar.get("closed", True))]
+            for index, bar in enumerate(completed):
+                day = datetime.fromtimestamp(float(bar["time"]), VN_TZ).date()
+                at = datetime.combine(day, datetime.min.time(), VN_TZ) + timedelta(minutes=exchange_close_minute(exchange))
+                if at <= now:
+                    observations.append((at, indicator_snapshot(completed[:index + 1], params.buy_ema_fast,
+                                                                params.buy_ema_slow, params.rsi_period)))
+        else:
+            points, ready = (self._samples(symbol, int(start.timestamp()) // 60 * 60 - 60,
+                                           now, exchange, working_dates, holidays)
+                             if recover else ([], False))
+            if not ready:
+                return pending
+            for stamp, price in points:
+                if stamp >= now.timestamp():
+                    continue
+                at = datetime.fromtimestamp(stamp, VN_TZ)
+                marks, _ = self._marks(bars, price, at.date(), params)
+                if marks is None:
+                    return pending
+                observations.append((at, marks))
+            seen = {at.date() for at, _ in observations}
+            missing = False
+            day = start.date()
+            while day <= now.date():
+                midnight = datetime.combine(day, datetime.min.time(), VN_TZ).timestamp()
+                needs_prices = any(
+                    (int(max(start.timestamp(), midnight + left * 60)) // 60 + 1) * 60
+                    <= min(now.timestamp(), midnight + right * 60)
+                    for left, right, _ in exchange_sessions(exchange))
+                if is_working_day(day, working_dates, holidays) and needs_prices and day not in seen:
+                    left = datetime.combine(day, datetime.min.time(), VN_TZ).timestamp()
+                    cached = self.recovered.get(symbol, {})
+                    cached["ranges"] = [[lo, hi] for lo, hi in cached.get("ranges", [])
+                                        if hi <= left or lo >= left + 86400]
+                    cached["retry_at"] = now.timestamp() + 60
+                    missing = True
+                day += timedelta(days=1)
+            if missing:
+                raw = self.cache.store.read()
+                self.cache.store.write({**raw, "cross_recovery": self.recovered})
+                return {**pending, "profile_rebuild_issue": "MINUTE_HISTORY"}
+        # One real observation at/before admission establishes the relation;
+        # an already-above first sample must never invent a pre-admission cross.
+        before = [point for point in observations if point[0] <= start]
+        observations = ([before[-1]] if before else []) + [point for point in observations if point[0] > start]
+        if not observations:
+            return pending
+        row = {name: source[name] for name in ("tracking_version", "profile", "watch_id", "watch_active",
+               "started_at", "started_at_epoch", "last_fill", "previous_profile", "recovered_anchor") if name in source}
+        row.update(initialized=False, up_count=0, down_count=0)
+        filled = False
+        for at, marks in observations:
+            if cutoff and not filled and at > fill_boundary:
+                row = consume_cross(row, now=cutoff, order_id=fill.get("order_id", ""), side=fill.get("side", "BUY"))
+                filled = True
+            row = advance_memory(row, marks, now=at, **args)
+            if not row.get("current_ready"):
+                return pending
+        if cutoff and not filled and current is not None and now <= fill_boundary:
+            row = advance_memory(row, current, now=now, **args)
+            current = None
+        if cutoff and not filled:
+            row = consume_cross(row, now=cutoff, order_id=fill.get("order_id", ""), side=fill.get("side", "BUY"))
+        if current is not None:
+            row = advance_memory(row, current, now=now, **args)
+        if row.get("cross_id"):
+            row.update(cross_id=f"EMA:REPLAY:{row['watch_id']}:{pair}:{row['cross_timestamp']}",
+                       cross_source="RECOVERED", cross_replayed=True)
+        row.update(profile_rebuild_pending=False, profile_rebuilt_at=now.isoformat(), counted_from=start.isoformat(), exchange=exchange,
+                   observation_mode=observation_mode)
+        return row
+
     def _lookback(self, row, symbol, bars, params, now, args, observation_mode, recover=True, current=None):
         from ..rules.business import indicator_snapshot
-        from ..rules.ema_memory import lookback_start, seed_lookback
+        from ..rules.ema_memory import recent_session_start, seed_lookback
         from ..trading.market import exchange_close_minute, is_working_day
         if params.buy_ema_cross_mode != "SESSIONS" and not (
                 params.buy_ema_cross_mode == "VA" and params.buy_ema_va_lookback_enabled):
@@ -129,38 +235,27 @@ class SessionCrossService:
             row = {"tracking_version": 2, "watch_id": f"{args['pair']}:{now.timestamp()}",
                    "started_at": now.isoformat(), "started_at_epoch": now.timestamp(),
                    "initialized": False, "up_count": 0, "down_count": 0}
-        # Version the cache key so an old scan anchored to the toggle time is
-        # rebuilt from the admission time after this correction.
-        key = f"ADMISSION:{args['pair']}:{params.buy_ema_cross_sessions}:{observation_mode}:{params.buy_ema_cross_mode}"
+        # Rebuild a rolling window once per session, also repairing runtimes
+        # whose old forward-only calendar silently skipped past observations.
+        key = f"RECENT:{args['pair']}:{params.buy_ema_cross_sessions}:{observation_mode}:{params.buy_ema_cross_mode}:{now.date()}"
         activated = (params.buy_ema_cross_mode != "VA" or row.get("va_lookback_active") is True)
         if row.get("lookback_key") == key and row.get("lookback_ready") and activated:
             return row
         row = dict(row)
         if row.get("lookback_key") != key or not activated:
-            if row.get("cross_source") in {"HISTORY", "VA_HISTORY"}:
-                from ..rules.ema_memory import _CROSS_KEYS
-                for field in _CROSS_KEYS:
-                    row.pop(field, None)
-                row.pop("cross_source", None)
             row.update(lookback_key=key, lookback_requested_at=now.isoformat(),
-                       lookback_ready=False, lookback_cross={},
+                       lookback_ready=False,
                        lookback_up_count=0, lookback_down_count=0, lookback_last_down_at="")
-        requested = datetime.fromisoformat(row["lookback_requested_at"])
-        admitted = (datetime.fromisoformat(row["started_at"])
-                    if row.get("started_at") else requested)
-        if admitted.tzinfo is None:
-            admitted = admitted.replace(tzinfo=VN_TZ)
-        start = lookback_start(admitted, params.buy_ema_cross_sessions,
-                               args.get("working_dates"), args.get("holidays"))
+        start = recent_session_start(now, params.buy_ema_cross_sessions, args["exchange"],
+                                     working_dates=args.get("working_dates"), holidays=args.get("holidays"),
+                                     closed=observation_mode == "CLOSED")
         if start is None:
             return {**row, "lookback_ready": False}
-        row["lookback_anchor_at"] = admitted.isoformat()
-        # Live observations already cover time after admission. Seed only the
-        # preceding segment, preserving live counts, timestamps and used IDs.
+        row["lookback_anchor_at"] = now.isoformat()
         baseline = row.get("baseline") or {}
         baseline_at = datetime.fromisoformat(baseline['at']) if baseline.get('at') else None
-        cutoff = min(baseline_at.timestamp() if baseline_at else float(row.get("started_at_epoch", requested.timestamp())),
-                     requested.timestamp())
+        last = float(row.get("observed_at_epoch", 0) or 0)
+        cutoff = min(now.timestamp(), last) if row.get("initialized") and last else now.timestamp()
         if cutoff <= start.timestamp():
             return {**row, "lookback_ready": True, "lookback_started_at": start.isoformat(),
                     "lookback_up_count": 0, "lookback_down_count": 0, "lookback_cross": {},
@@ -193,9 +288,13 @@ class SessionCrossService:
                 observations.append((at, marks or {}))
         if baseline_at and start.timestamp() <= baseline_at.timestamp() <= cutoff:
             observations.append((baseline_at, baseline))
-        if not row.get('initialized') and current is not None:
+        if row.get("initialized") and last and start.timestamp() <= last <= cutoff:
+            observations.append((datetime.fromtimestamp(last, VN_TZ),
+                                 {"buy_ema_fast": row["current_fast"], "buy_ema_slow": row["current_slow"]}))
+        elif current is not None:
             observations.append((now,current))
-        seeded = seed_lookback(row, observations, start=start, now=now, **args)
+        observations = sorted(dict(observations).items())  # Actual baseline/current owns equal-time boundaries.
+        seeded = seed_lookback(row, observations, start=start, now=now, full_window=True, **args)
         if seeded.get("lookback_ready") and not row.get("initialized"):
             # Compare the first fresh quote with the last verified historical
             # sign, so an opening/current-minute cross is not missed.
@@ -212,7 +311,8 @@ class SessionCrossService:
         """CLOSED counts completed daily observations, with bounded optional lookback."""
         from ..rules.business import indicator_snapshot
         from ..rules.ema_memory import advance_memory, refresh_memory
-        from ..trading.market import exchange_close_minute
+        from ..trading.market import exchange_close_minute, history_working_dates
+        working_dates = history_working_dates(working_dates, bars, now)
         row = self.rule_state.session_cross(symbol, stream)
         if row.get("observation_mode") not in {None, "CLOSED"}:
             row["profile"] = "RESET:MODE"
@@ -223,8 +323,10 @@ class SessionCrossService:
         completed = [bar for bar in bars if bool(bar.get("closed", True))]
         def marks(values):
             return indicator_snapshot(values, params.buy_ema_fast, params.buy_ema_slow, params.rsi_period)
-        if row.get("profile") not in {None, "", args["pair"]}:
-            row = advance_memory(row, marks(completed), now=now, **args)
+        row = self.rebuild_profile(row, symbol, completed, params, now, exchange,
+                                   observation_mode="CLOSED", working_dates=working_dates, holidays=holidays)
+        if row.get("profile_rebuild_pending"):
+            return self.rule_state.save_session_cross(symbol, stream, row)
         row = self._lookback(row, symbol, completed, params, now, args, "CLOSED")
         if not row.get("initialized"):
             row = advance_memory(row, marks(completed), now=now, **args)
@@ -314,6 +416,8 @@ class SessionCrossService:
         from ..rules.ema_memory import advance_memory
         now = now.astimezone(VN_TZ)
         row = self.rule_state.session_cross(symbol, stream)
+        from ..trading.market import history_working_dates
+        working_dates = history_working_dates(working_dates, bars, now)
         if row.get("tracking_version") != 2:
             row = {}
         if row.get("watch_active") is False:
@@ -324,9 +428,10 @@ class SessionCrossService:
                     mode=params.buy_ema_cross_mode, sessions=params.buy_ema_cross_sessions,
                      exchange=exchange, working_dates=working_dates, holidays=holidays,
                      va_lookback_enabled=params.buy_ema_va_lookback_enabled)
-        if row.get("profile") not in {None, "", args["pair"]}:
-            # A changed pair starts a new baseline now, not in recovered history.
-            row = advance_memory(row, indicators, now=now, **args)
+        row = self.rebuild_profile(row, symbol, bars, params, now, exchange, recover=recover,
+                                   working_dates=working_dates, holidays=holidays, current=indicators)
+        if row.get("profile_rebuild_pending"):
+            return self.rule_state.save_session_cross(symbol, stream, row)
         row = self._lookback(row, symbol, bars, params, now, args, "REALTIME", recover, current=indicators)
         last = float(row.get("observed_at_epoch", 0))
         if row.get("initialized") and now.timestamp() - last > MAX_DECISION_AGE:

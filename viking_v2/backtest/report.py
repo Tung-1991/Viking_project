@@ -327,7 +327,10 @@ def info_rows(results: list[BacktestResult]) -> list[tuple[str, Any]]:
     ]
     sell_terms = [
         value for enabled, value in (
-            (params.get("sell_signal_use_ema", True), f"EMA{params.get('sell_ema_fast')} cắt xuống EMA{params.get('sell_ema_slow')}"),
+            (params.get("sell_signal_use_ema", True),
+             f"EMA{params.get('sell_ema_fast')} cắt xuống EMA{params.get('sell_ema_slow')}"
+             if params.get("sell_signal_require_ema_cross", False)
+             else f"EMA{params.get('sell_ema_fast')} < EMA{params.get('sell_ema_slow')}"),
             (params.get("sell_signal_use_rsi", True), f"RSI{params.get('rsi_period')} giảm"),
         ) if enabled
     ]
@@ -350,14 +353,17 @@ def info_rows(results: list[BacktestResult]) -> list[tuple[str, Any]]:
         ("Mua", " và ".join(buy_terms) or "OFF"),
         ("Cắt lỗ", f"{params.get('initial_sl_pct')}% · vào lại {params.get('reentry_sl_pct')}%"
                    f" · bán sạch · luôn bật"),
-        ("Ngưỡng TP", f"{params.get('take_profit_pct')}% · bán sạch nếu tactic TP bật"),
+        ("Ngưỡng TP", f"{params.get('take_profit_pct')}% · bán {params.get('take_profit_sell_pct', 100):g}% GỐC · 1 lượt/trade nếu TP bật"),
         (
             "Điều kiện E",
             f"{' và '.join(sell_terms) or 'OFF'} · "
             + (
                 "ALERT, không đặt lệnh"
                 if str(params.get("indicator_exit_policy", "ALERT") or "ALERT").upper() == "ALERT"
-                else "AUTO bán hết phần còn lại"
+                else (f"AUTO bán {params.get('indicator_exit_sell_pct', 100):g}% "
+                      f"{'GỐC' if params.get('indicator_exit_sell_basis', 'REMAINING') == 'ORIGINAL' else 'CÒN LẠI'}; "
+                      + ("LẶP ON, mỗi đợt E mới một lần" if params.get('indicator_exit_repeat_enabled', True)
+                         else "LẶP OFF, chỉ một lượt E/trade"))
             ),
         ),
         ("Khung giờ mua", (

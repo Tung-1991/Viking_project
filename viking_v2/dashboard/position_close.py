@@ -9,6 +9,7 @@ from ..trading.orders import FINAL_STATUSES, OrderQueue
 from ..trading.portfolio import round_lot_down
 from .view import _display_price, _number
 from .windows import _HoverHint
+from .window_tasks import read_window, window_task
 
 
 def close_rows(app, actions) -> list[dict]:
@@ -62,7 +63,7 @@ def close_rows(app, actions) -> list[dict]:
     return rows
 
 
-def submit_closes(app, reviewed: list[dict]) -> list:
+def submit_closes(app, reviewed: list[dict], *, phase=None) -> list:
     results = []
     # Re-read quantities and pending exits under the same transaction as queue
     # writes. Double clicks and an intervening automatic exit cannot oversell.
@@ -83,16 +84,27 @@ def submit_closes(app, reviewed: list[dict]) -> list:
             intent.loan_package_id = str(requested.get("loan_package_id", ""))
             cycle = app.trade_state.get(intent.trade_id) if intent.trade_id else None
             intent.deal_id = cycle.deal_id if cycle else str((requested.get("position") or {}).get("id", ""))
-            results.append(app.execution.submit(intent, phase=app._current_market_phase(), process_immediately=False))
+            results.append(app.execution.submit(intent, phase=phase if phase is not None else app._current_market_phase(),
+                                                process_immediately=False))
     return results
 
 
 def show_close_positions(app, actions) -> None:
-    rows = close_rows(app, actions)
-    if not rows:
+    if getattr(app, "_position_read_executor", None) is not None:
+        read_window(app, "Đóng vị thế", "620x240", lambda: close_rows(app, actions),
+                    lambda top, rows: _populate_close_positions(app, rows, top))
         return
-    top = ctk.CTkToplevel(app)
-    top.title("Đóng vị thế")
+    _populate_close_positions(app, close_rows(app, actions))
+
+
+def _populate_close_positions(app, rows, top=None):
+    if not rows:
+        if top is not None:
+            top.destroy()
+        return
+    if top is None:
+        from .windows import _window
+        top = _window(app, "Đóng vị thế")
     top.geometry(f"620x{min(520, 140 + 40 * len(rows))}")
     top.transient(app)
     top.grab_set()
@@ -100,7 +112,7 @@ def show_close_positions(app, actions) -> None:
     top.grid_rowconfigure(1, weight=1)
     ctk.CTkLabel(top, text=f"ĐÓNG VỊ THẾ · {len({row['symbol'] for row in rows})} MÃ", font=("Segoe UI", 16, "bold"),
                  anchor="w").grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
-    body = ctk.CTkScrollableFrame(top, fg_color="#22262D")
+    body = ctk.CTkScrollableFrame(top, fg_color="#F1F5F9")
     body.grid(row=1, column=0, sticky="nsew", padx=14, pady=4)
     body.grid_columnconfigure(1, weight=1)
     selections = []
@@ -121,7 +133,7 @@ def show_close_positions(app, actions) -> None:
         _HoverHint(label, "Bán tay theo giá thị trường, chỉ số cổ đã về theo lô 100.\n"
                    "Mã đang có SELL được bỏ qua để tránh bán trùng. Giá khớp do sàn quyết định.", placement="inside")
         selections.append((selected, row))
-    status = ctk.CTkLabel(top, text="", height=22, font=("Segoe UI", 11), text_color="#F59E0B")
+    status = ctk.CTkLabel(top, text="", height=22, font=("Segoe UI", 11), text_color="#B45309")
     status.grid(row=2, column=0, sticky="ew", padx=14)
     footer = ctk.CTkFrame(top, fg_color="transparent")
     footer.grid(row=3, column=0, sticky="ew", padx=14, pady=(4, 12))
@@ -137,19 +149,25 @@ def show_close_positions(app, actions) -> None:
             return
         busy = True
         button.configure(state="disabled")
-        try:
-            results = submit_closes(app, chosen)
-        except ValueError as exc:
-            status.configure(text=str(exc))
+        phase = app._current_market_phase()
+
+        def failed(exc):
+            nonlocal busy
+            status.configure(text=str(exc) if isinstance(exc, ValueError) else "Không xếp được SELL; kiểm tra trạng thái rồi thử lại.")
             busy = False
             button.configure(state="normal")
-            return
-        for result in results:
-            app._log(f"{result.symbol} · SELL {result.quantity:,} CP · {result.status}")
-        app._refresh_local()
-        top.destroy()
+
+        def finished(results):
+            for result in results:
+                app._log(f"{result.symbol} · SELL {result.quantity:,} CP · {result.status}")
+            app._refresh_local()
+            top.destroy()
+
+        status.configure(text="ĐANG XẾP SELL…")
+        window_task(top, getattr(app, "_io_executor", None), lambda: submit_closes(app, chosen, phase=phase),
+                    finished, failed, cancel_on_close=False)
     button = ctk.CTkButton(footer, text="BÁN ĐÃ CHỌN", width=150, height=30,
-                          font=("Segoe UI", 12, "bold"), fg_color="#B91C1C", command=submit)
+                          font=("Segoe UI", 12, "bold"), fg_color="#B91C1C", command=submit, text_color="#FFFFFF")
     button.grid(row=0, column=1, padx=(8, 0))
     ctk.CTkButton(footer, text="ĐÓNG BẢNG", width=110, height=30,
-                 fg_color="#3A3F47", command=top.destroy).grid(row=0, column=0, sticky="e")
+                 fg_color="#DBEAFE", command=top.destroy, text_color="#172B4D").grid(row=0, column=0, sticky="e")

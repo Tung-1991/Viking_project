@@ -48,7 +48,7 @@ def main():
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     client = ReadOnlyClient(account_no=args.account)
-    bridge = RuntimeBridge(args.account)
+    bridge = RuntimeBridge(args.account, organize=args.apply)
     lease = None
     try:
         if args.apply:

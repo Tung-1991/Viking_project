@@ -10,6 +10,24 @@ from ...trading.market import VN_TZ
 FAST_POLL_SECONDS = 5.0
 IDLE_POLL_SECONDS = 300.0
 IDLE_ALERT_SECONDS = 600.0
+OHLC_ALERT_SECONDS = 15.0
+
+
+def ohlc_failures(rest: dict) -> list[dict]:
+    return [row for rows in (rest.get("ohlc"), rest.get("quotes")) if isinstance(rows, dict) for row in rows.values()
+            if isinstance(row, dict) and row.get("pending")]
+
+
+def secdef_failures(rest: dict) -> list[dict]:
+    rows = rest.get("secdef")
+    return [row for row in rows.values() if isinstance(row, dict) and row.get("pending")] if isinstance(rows, dict) else []
+
+
+def secdef_failure_summary(row: dict, *, secrets: Iterable[str] = ()) -> str:
+    return safe_detail(
+        f"{row.get('endpoint', 'SECDEF')} · HTTP {row.get('status', 0)} · {row.get('error', '')}",
+        secrets=secrets,
+    )
 
 
 def end_of_day_order_pause(failure: dict, phase: str) -> bool:
@@ -24,6 +42,8 @@ def end_of_day_order_pause(failure: dict, phase: str) -> bool:
 
 
 def rest_is_end_of_day_order_pause(rest: dict, phase: str) -> bool:
+    if ohlc_failures(rest) or secdef_failures(rest):
+        return False
     raw = rest.get("snapshot_errors")
     failures = list(raw.values()) if isinstance(raw, dict) else []
     if not failures or not all(isinstance(row, dict) and end_of_day_order_pause(row, phase) for row in failures):

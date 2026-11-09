@@ -12,14 +12,17 @@ from typing import Any
 
 import customtkinter as ctk
 
-from ..branding import APP_NAME, APP_VERSION
+from ..branding import footer_text, git_revision
+from .. import config
 from ..connections.dnse.snapshot_health import (
     FAST_POLL_SECONDS, IDLE_POLL_SECONDS, end_of_day_order_pause,
-    rest_is_end_of_day_order_pause, safe_detail, snapshot_failure_summary,
+    rest_is_end_of_day_order_pause, safe_detail, snapshot_failure_summary, ohlc_failures,
+    secdef_failures, secdef_failure_summary,
 )
 from ..rules.business import (
     StaticRuleParameters, average_true_range_pct, average_true_range_snapshot,
-    indicator_snapshot, protect_level, protect_peak_for_sellable_phase,
+    closes, indicator_snapshot, protect_level, protect_peak_for_sellable_phase,
+    whipsaw_snapshot, whipsaw_reset_profile,
 )
 from ..rules.protection import dynamic_floor_previous, policy_for_stage
 from ..rules.observations import ema_cross_caption, finite
@@ -28,14 +31,14 @@ from ..trading.portfolio import (
     nav_from_balance, position_quantity as holding_quantity,
     size_buy_order, stock_exposure_limit, validate_quantity,
 )
-from ..trading.validation import decision_is_fresh, decisions_for_mode, quote_diagnostics, quote_is_fresh
+from ..trading.validation import MAX_DECISION_AGE, decision_is_fresh, decisions_for_mode, quote_diagnostics, quote_is_fresh, timestamp_value
 from .view import (
     COL_BORDER, COL_GRAY, COL_GREEN, COL_MUTED, COL_SETTLEMENT_BG, COL_SETTLEMENT_TEXT,
     COL_RUNNING_SELECTED, COL_BUY_REFERENCE_BG, COL_BUY_REFERENCE_TEXT,
     COL_BUY_ARMED_BG, COL_BUY_ARMED_TEXT, COL_BUY_HISTORY_BG, COL_BUY_HISTORY_TEXT,
     COL_PREVIEW_TEXT, COL_RED, COL_SURFACE, COL_SURFACE_2, COL_TEXT, COL_WARN, FONT_BOLD,
     COL_TITLE, FONT_PREVIEW_TITLE, FONT_PREVIEW_VALUE, _compact_vnd, _display_price,
-    _number, _price_unit, _active_order_notice, _render_order_notice,
+    _number, _price_unit, _active_order_notice, _render_order_notice, short_order_reason,
 )
 from .windows import (
     FONT_KEY,
@@ -46,9 +49,38 @@ from .windows import (
     fit_entry_text,
     fit_label_text,
 )
-from .tables import RUNNING_FONT, RUNNING_HEADING_FONT, running_row_height
+from .tables import running_font, running_row_height
 from .quote_direction import PRICE_DIRECTION_HINT, quote_background
 from .protect_preview import dynamic_start_preview, start_caption
+from .running_hints import copy_running_status
+from .account_money import market_display_quote, quote_time_hint
+from .loss_preview import loss_lock_key, loss_lock_caption
+from .whipsaw_preview import whipsaw_preview_key
+
+INFO_PANEL_HEIGHT = 330
+INFO_PANEL_NARROW_HEIGHT = 350
+_P3_GUARD_COLORS = {
+    "OK": ("#DCFCE7", "#86EFAC", COL_GREEN),
+    "WAIT": ("#FEF3C7", "#FCD34D", COL_WARN),
+    "LOCK": ("#FEE2E2", "#FCA5A5", COL_RED),
+    "OFF": ("#F1F5F9", COL_BORDER, COL_MUTED),
+}
+BOT_CONTROL_HINT = (
+    "BOT ON (xanh): cho phép mua/bán tự động theo RULE và quyền riêng vị thế.\n"
+    "BOT CHỜ (vàng): chỉ tạm khóa BUY sau SELL MANUAL; SELL tự động vẫn được xét.\n"
+    "BOT OFF (xám): dừng BUY BOT và SELL tự động SL/TP/PROTECT/E ở cả REAL/PAPER.\n"
+    "Yêu cầu tự động chưa gửi được hủy; lệnh tay, dữ liệu và đối soát vẫn hoạt động.\n"
+    "Lệnh đã gửi DNSE cần kiểm tra/hủy riêng."
+)
+
+
+def _auto_scrollbar(scrollbar, first, last):
+    scrollbar.set(first, last)
+    visible = float(first) > 0.0001 or float(last) < 0.9999
+    if visible and not scrollbar.winfo_manager():
+        scrollbar.grid()
+    elif not visible and scrollbar.winfo_manager():
+        scrollbar.grid_remove()
 
 
 def _auto_quantity_feedback(
@@ -85,7 +117,7 @@ def _auto_quantity_feedback(
                 "HẾT HẠN MỨC MÃ"
                 if _number(priority.get("committed_vnd")) >= _number(priority.get("buy_limit_vnd"))
                 and _number(priority.get("limit_vnd")) > 0
-                else "VỐN ĐÃ GIỮ CHO PRIORITY"
+                else "VỐN ĐỂ DÀNH" if priority.get("first_come") else "VỐN ĐÃ GIỮ CHO PRIORITY"
             )
         elif budget <= 0:
             reason = "HẾT VỐN NO-COMPOUND" if checks.get("no_compound_limited") else "NGÂN SÁCH MUA = 0"
@@ -136,7 +168,8 @@ def _auto_quantity_feedback(
         if reason in {"THIẾU TIỀN CHO 100 CP", "TIỀN KHẢ DỤNG = 0"}:
             lines.append("Cần tăng tiền khả dụng; hạn mức không phải tiền sẵn có.")
         elif priority and quantity <= 0:
-            lines.append(f"Dành cho mã khác/tiết kiệm: {_compact_vnd(priority.get('reserved_cash'))}.")
+            reserved_caption = "Để dành/chưa chia" if priority.get("first_come") else "Dành cho mã khác/tiết kiệm"
+            lines.append(f"{reserved_caption}: {_compact_vnd(priority.get('reserved_cash'))}.")
         if checks.get("priority_capital_enabled") and reason not in {"THIẾU TIỀN CHO 100 CP", "TIỀN KHẢ DỤNG = 0"}:
             lines.append("MARKET tính theo giá trần; LO theo giá nhập.")
     else:
@@ -195,7 +228,7 @@ def _rsi_comparison_preview(current: Any, previous: Any) -> tuple[str, str]:
         return f"{text} ↑", COL_GREEN
     if current_number < previous_number:
         return f"{text} ↓", COL_RED
-    return f"{text} =", COL_TEXT
+    return text, COL_TEXT
 
 
 class DashboardPanelsMixin:
@@ -217,7 +250,7 @@ class DashboardPanelsMixin:
         self.btn_refresh_account = ctk.CTkButton(
             nav_header, text="↻ NAV", width=64, height=25,
             font=("Segoe UI", 11, "bold"),
-            fg_color="#282D34", hover_color="#3A414B",
+            fg_color="#E2E8F0", hover_color="#CBD5E1",
             text_color=COL_TEXT, corner_radius=6,
             command=self._refresh_account_now,
         )
@@ -250,7 +283,7 @@ class DashboardPanelsMixin:
         self.lbl_brain.pack(fill="x", pady=(2, 0))
 
         self.lbl_account = ctk.CTkLabel(
-            account, text=f"ID: {self.account_id}  ·  PAPER",
+            account, text=f"ID: {self.account_id}  ·  PAPER · MÔ PHỎNG",
             font=("Segoe UI", 11, "bold"), text_color=COL_TEXT, anchor="w",
             justify="left",
         )
@@ -264,25 +297,37 @@ class DashboardPanelsMixin:
         account_footer.grid_columnconfigure(1, minsize=120)
         account_footer.grid_columnconfigure(2, weight=1)
         self.lbl_pnl = ctk.CTkLabel(
-            account_footer, text="PNL NGÀY: 0", font=("Segoe UI", 12, "bold"), anchor="w"
+            account_footer, text="PNL: ĐANG TÍNH", font=("Segoe UI", 12, "bold"), anchor="w"
         )
         self.lbl_pnl.grid(row=0, column=0, sticky="w")
         self.lbl_cash = ctk.CTkLabel(
-            account_footer, text="FEE NGÀY: 0", font=("Segoe UI", 12, "bold"),
+            account_footer, text="PHÍ: 0", font=("Segoe UI", 12, "bold"),
             text_color=COL_WARN, anchor="w",
         )
-        self.lbl_cash.grid(row=0, column=1, sticky="w", padx=(24, 0))
-        _HoverHint(self.lbl_cash, "Phí đã ghi nhận từ broker; CHỜ DNSE nghĩa là lệnh khớp nhưng chưa có phí.\n"
-                   "Phí có dấu ~ ở bảng lệnh là ước tính, không cộng vào số phí đã ghi nhận.\n"
-                   "Chốt ngày theo giờ đã đặt; giữ kết quả đến 09:00 sáng hôm sau.")
+        self.lbl_cash.grid(row=0, column=1, sticky="w", padx=(12, 0))
+        _HoverHint(self.lbl_cash, self._account_stats_hint)
+        _HoverHint(self.lbl_pnl, self._account_stats_hint)
         self.btn_reset_daily_stats = ctk.CTkButton(
             account_footer, text="↻", width=25, height=22,
             font=("Segoe UI Symbol", 12, "bold"),
-            fg_color="#282D34", hover_color="#3A414B",
+            fg_color="#E2E8F0", hover_color="#CBD5E1",
             text_color=COL_TEXT, corner_radius=6,
             command=self._reset_daily_stats,
         )
-        self.btn_reset_daily_stats.grid(row=0, column=3, sticky="e", padx=(14, 0))
+        self.btn_reset_daily_stats.grid(row=0, column=3, sticky="e", padx=(8, 0))
+        def fit_stats(_event=None):
+            scale = account_footer._get_widget_scaling()
+            required = self.lbl_pnl._label.winfo_reqwidth() + self.lbl_cash._label.winfo_reqwidth() + round(58 * scale)
+            stacked = required > account_footer.winfo_width()
+            if stacked == getattr(self, "_account_stats_stacked", None):
+                return
+            self._account_stats_stacked = stacked
+            self.lbl_pnl.grid_configure(columnspan=2 if stacked else 1)
+            self.lbl_cash.grid_configure(row=1 if stacked else 0, column=0 if stacked else 1,
+                                         columnspan=2 if stacked else 1, padx=0 if stacked else (12, 0))
+            self.btn_reset_daily_stats.grid_configure(rowspan=2 if stacked else 1)
+        self._fit_account_stats = fit_stats
+        account_footer.bind("<Configure>", fit_stats, add="+")
         # Compatibility name for lightweight UI integrations which still
         # address the former fee-only control.
         self.btn_reset_daily_fee = self.btn_reset_daily_stats
@@ -322,7 +367,7 @@ class DashboardPanelsMixin:
             variable=self.symbol, command=self._symbol_changed,
             font=FONT_BOLD, height=32, corner_radius=7,
             border_color=COL_BORDER, fg_color=COL_SURFACE_2,
-            button_color=COL_GRAY, button_hover_color="#4B515B",
+            button_color=COL_GRAY, button_hover_color="#BFDBFE",
         )
         self.symbol_entry.grid(row=0, column=0, sticky="ew")
 
@@ -331,48 +376,49 @@ class DashboardPanelsMixin:
         mode_row.grid_columnconfigure(1, weight=1)
         self.mode = tk.StringVar(value="PAPER" if self.settings.paper_mode else "REAL")
         ctk.CTkSegmentedButton(
-            mode_row, values=["REAL", "PAPER"], variable=self.mode,
+            mode_row, values=["PAPER"] if config.VIKING_MODE else ["REAL", "PAPER"], variable=self.mode,
             command=self._mode_changed, height=32, font=FONT_VALUE,
             width=1,
-            selected_color=COL_GREEN, selected_hover_color="#16A34A",
-            unselected_color=COL_GRAY, unselected_hover_color="#4B515B",
-            text_color=COL_TEXT,
+            selected_color="#1D4ED8", selected_hover_color="#1E40AF",
+            unselected_color=COL_GRAY, unselected_hover_color="#BFDBFE",
+            text_color="#FFFFFF",
             corner_radius=7,
         ).grid(row=0, column=0, sticky="ew", padx=(0, 5))
         self.bot_button = ctk.CTkButton(
-            mode_row, text="MUA AUTO · OFF", height=32, font=("Segoe UI", 11, "bold"),
+            mode_row, text="BOT · OFF", height=32, font=("Segoe UI", 11, "bold"),
             width=1,
-            fg_color=COL_GRAY, hover_color="#4B515B", corner_radius=7,
+            fg_color=COL_GRAY, hover_color="#BFDBFE", corner_radius=7,
             command=self._toggle_bot,
+            text_color="#172B4D",
         )
         self.bot_button.grid(row=0, column=1, sticky="ew")
-        _HoverHint(
-            self.bot_button,
-            "MUA AUTO ON (xanh): được phép tạo và gửi BUY tự động.\n"
-            "CHỜ (vàng): đang khóa BUY tạm thời sau SELL MANUAL; SELL/SL/PROTECT vẫn chạy.\n"
-            "MUA AUTO OFF (xám): không tạo hoặc gửi BUY BOT; vị thế đang giữ vẫn được quản lý.",
-        )
+        _HoverHint(self.bot_button, BOT_CONTROL_HINT)
 
         tools_row = setting_row(2, "TOOLS")
         tool_specs = [
             ("⚙  RULE", self._rule_settings),
             ("⛓  KẾT NỐI", self._advanced),
         ]
+        if config.VIKING_MODE:
+            tool_specs = [(text, command) for text, command in tool_specs if "RULE" not in text]
         for column, (text, command) in enumerate(tool_specs):
             tools_row.grid_columnconfigure(column, weight=1, uniform="tool")
             button = ctk.CTkButton(
                 tools_row, text=text, height=32, font=("Segoe UI", 11, "bold"),
                 width=1,
-                fg_color=COL_GRAY, hover_color="#4B515B", corner_radius=7,
+                fg_color=COL_GRAY, hover_color="#BFDBFE", corner_radius=7,
                 command=command,
+                text_color="#172B4D",
             )
             button.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else 3, 0))
-            if column == 0:
+            if "RULE" in text:
                 self.rule_button = button
             else:
                 self.connection_button = button
 
         em_row = setting_row(3, "E/M")
+        if config.VIKING_MODE:
+            em_row.grid_remove()
         self._em_specs = {
             "normal_protection": "PROTECT",
             "indicator_exit": "E",
@@ -386,7 +432,7 @@ class DashboardPanelsMixin:
                 em_row, text=f"{title} · OFF", height=32,
                 font=("Segoe UI", 11, "bold"),
                 width=1,
-                fg_color="#282D34", hover_color="#363C45",
+                fg_color="#E2E8F0", hover_color="#CBD5E1",
                 text_color=COL_MUTED, corner_radius=7,
                 command=lambda name=key: self._toggle_em_frontend(name),
             )
@@ -406,7 +452,7 @@ class DashboardPanelsMixin:
         quote.grid_columnconfigure(1, weight=1)
         self.lbl_quote_symbol = ctk.CTkLabel(
             quote, text=self.symbol.get(), width=72, height=28,
-            font=("Segoe UI", 14, "bold"), fg_color="#2B3440",
+            font=("Segoe UI", 14, "bold"), fg_color="#DBEAFE",
             corner_radius=7, text_color=COL_TEXT, anchor="center",
         )
         self.lbl_quote_symbol.grid(row=0, column=0, sticky="w", padx=(11, 5), pady=(6, 0))
@@ -420,7 +466,7 @@ class DashboardPanelsMixin:
         change_hint = ctk.CTkButton(
             change_box, text="ⓘ", width=24, height=24, corner_radius=7,
             font=("Segoe UI Symbol", 12, "bold"),
-            fg_color="#343A43", hover_color="#4B515B", text_color=COL_TEXT,
+            fg_color="#CBD5E1", hover_color="#BFDBFE", text_color=COL_TEXT,
         )
         change_hint.pack(side="left", padx=(7, 0))
         _HoverHint(
@@ -428,11 +474,24 @@ class DashboardPanelsMixin:
             "Mức tăng hoặc giảm so với giá đóng cửa phiên trước. "
             "Mốc giá và dữ liệu hiện tại đều lấy từ DNSE; đây không phải giá đặt lệnh.",
         )
+        price_row = ctk.CTkFrame(quote, fg_color="transparent")
+        price_row.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10)
+        price_row.grid_columnconfigure((0, 2), weight=1, uniform="daily-price-bounds")
+        self.lbl_floor = ctk.CTkLabel(
+            price_row, text="SÀN\n—", font=("Cascadia Mono", 11, "bold"),
+            text_color="#0E7490", anchor="center",
+        )
+        self.lbl_floor.grid(row=0, column=0, sticky="ew", padx=(0, 5))
         self.lbl_price = ctk.CTkLabel(
-            quote, text="---", font=("Cascadia Mono", 36, "bold"),
+            price_row, text="---", font=("Cascadia Mono", 36, "bold"),
             text_color=COL_TEXT, anchor="center", corner_radius=4,
         )
-        self.lbl_price.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 0))
+        self.lbl_price.grid(row=0, column=1, sticky="ew")
+        self.lbl_ceiling = ctk.CTkLabel(
+            price_row, text="TRẦN\n—", font=("Cascadia Mono", 11, "bold"),
+            text_color="#7E22CE", anchor="center",
+        )
+        self.lbl_ceiling.grid(row=0, column=2, sticky="ew", padx=(5, 0))
         _HoverHint(self.lbl_price, PRICE_DIRECTION_HINT)
         self.lbl_market = ctk.CTkLabel(
             quote, text="CHỜ DỮ LIỆU", font=("Segoe UI", 11, "bold"),
@@ -444,7 +503,7 @@ class DashboardPanelsMixin:
         preview.grid(row=3, column=0, columnspan=2, sticky="ew", padx=7, pady=(0, 6))
         preview.grid_columnconfigure(0, weight=1)
 
-        pnl_panel = ctk.CTkFrame(preview, fg_color="#1B1F25", corner_radius=7)
+        pnl_panel = ctk.CTkFrame(preview, fg_color="#F1F5F9", corner_radius=7)
         pnl_panel.grid(row=0, column=0, sticky="ew")
         pnl_panel.grid_columnconfigure((0, 1, 2), weight=1, uniform="pnl_preview")
         pnl_specs = (
@@ -454,9 +513,9 @@ class DashboardPanelsMixin:
         )
         pnl_hints = {
             "TP": "Lãi ước tính trước phí/thuế theo giá vào và khối lượng đang nhập hoặc AUTO.\n"
-                  "100 CP × 20.000 đồng, TP +7% → +140.000 đồng. Chỉ preview, không phải lãi chắc chắn.",
+                  "100 CP × 20.000 đồng, TP +7% → +140.000 đồng. *: tham khảo 100 CP khi AUTO = 0, chưa được đặt.",
             "SL": "Lỗ ước tính trước phí/thuế theo giá vào và khối lượng đang nhập hoặc AUTO.\n"
-                  "100 CP × 20.000 đồng, SL −3,5% → −70.000 đồng; không bảo đảm khớp đúng giá SL.",
+                  "100 CP × 20.000 đồng, SL −3,5% → −70.000 đồng. *: tham khảo 100 CP khi AUTO = 0, chưa được đặt.",
         }
         for column, (title, title_attr, value_attr, title_color) in enumerate(pnl_specs):
             box = ctk.CTkFrame(pnl_panel, fg_color="transparent")
@@ -475,7 +534,7 @@ class DashboardPanelsMixin:
             setattr(self, title_attr, title_label)
             setattr(self, value_attr, label)
 
-        money_panel = ctk.CTkFrame(preview, fg_color="#1B1F25", corner_radius=7)
+        money_panel = ctk.CTkFrame(preview, fg_color="#F1F5F9", corner_radius=7)
         money_panel.grid(row=1, column=0, sticky="ew", pady=(5, 0))
         money_panel.grid_columnconfigure(1, weight=1)
         self.lbl_order_value_title = ctk.CTkLabel(
@@ -500,8 +559,8 @@ class DashboardPanelsMixin:
             action, values=["MARKET", "LO", "ATO", "ATC"],
             variable=self.order_type, command=self._order_type_changed,
             width=115, height=38, font=("Segoe UI", 11, "bold"),
-            fg_color=COL_GRAY, button_color="#4B515B",
-            button_hover_color="#59616D", corner_radius=8,
+            fg_color=COL_GRAY, button_color="#BFDBFE",
+            button_hover_color="#64748B", corner_radius=8,
             dynamic_resizing=False,
         )
         self.order_type_menu.grid(row=0, column=0, sticky="ew", padx=(0, 7))
@@ -510,12 +569,13 @@ class DashboardPanelsMixin:
             height=38, fg_color="#16A34A", hover_color="#15803D",
             border_width=1, border_color=COL_GREEN,
             corner_radius=8, command=lambda: self._submit("BUY"),
+            text_color="#FFFFFF",
         )
         self.execute_button.grid(row=0, column=1, sticky="ew")
         action_hint = ctk.CTkButton(
             action, text="ⓘ", width=30, height=38, corner_radius=8,
             font=("Segoe UI Symbol", 13, "bold"),
-            fg_color="#343A43", hover_color="#4B515B", text_color=COL_TEXT,
+            fg_color="#CBD5E1", hover_color="#BFDBFE", text_color=COL_TEXT,
         )
         action_hint.grid(row=0, column=2, padx=(7, 0))
         _HoverHint(
@@ -576,13 +636,24 @@ class DashboardPanelsMixin:
         self._current_market_status = ""
         self._sync_default_sl(force=True, refresh=False)
         self._update_order_preview()
+        if config.VIKING_MODE:
+            for widget in control.grid_slaves(row=3):
+                widget.grid_remove()
+            self.tp.master.grid_remove()
+            self.sl.master.grid_remove()
 
         brand = ctk.CTkFrame(self.left, fg_color="transparent")
         brand.pack(fill="x", padx=6, pady=(1, 0))
-        ctk.CTkLabel(
-            brand, text=f"{APP_NAME} · v{APP_VERSION}", font=("Segoe UI", 19, "bold"),
-            text_color="#A78BFA",
-        ).pack()
+        self._startup_git_revision = git_revision()
+        self.brand_label = ctk.CTkLabel(
+            brand, text=footer_text(self._startup_git_revision), font=("Segoe UI", 19, "bold"),
+            text_color="#1D4ED8", width=1, height=28,
+        )
+        self.brand_label.pack(fill="x")
+        _HoverHint(self.brand_label, f"Git HEAD khi mở app: {self._startup_git_revision}" if self._startup_git_revision
+                   else "LOCAL: chưa xác định được Git HEAD của bản nguồn này.", placement="inside")
+        self.brand_label.bind("<Configure>", lambda _event:
+            fit_label_text(self.brand_label, base_font=("Segoe UI", 19, "bold"), minimum_size=11), add="+")
 
     @staticmethod
     def _manual_input(
@@ -612,7 +683,7 @@ class DashboardPanelsMixin:
         title_widget.grid(row=0, column=0, sticky="w", padx=(8, 2), pady=4)
         entry = ctk.CTkEntry(
             box, width=1, font=FONT_MONO_VALUE, height=32,
-            justify="right", fg_color="#1A1E23", border_width=0,
+            justify="right", fg_color="#FFFFFF", border_width=0,
             text_color=COL_MUTED if dimmed else COL_TEXT,
             placeholder_text=placeholder,
             placeholder_text_color=COL_MUTED,
@@ -651,8 +722,9 @@ class DashboardPanelsMixin:
         self.running_legend_button = ctk.CTkButton(
             header, text="ⓘ", width=28, height=28,
             font=("Segoe UI Symbol", 13, "bold"),
-            fg_color="#2A2E34", hover_color="#4B515B",
+            fg_color="#E2E8F0", hover_color="#BFDBFE",
             corner_radius=8, command=self._show_running_legend,
+            text_color="#172B4D",
         )
         self.running_legend_button.pack(side="left", padx=(6, 0))
         _HoverHint(
@@ -665,34 +737,38 @@ class DashboardPanelsMixin:
         )
         self.info_button = ctk.CTkButton(
             header, text="▤ INFO", width=68, height=31, font=("Segoe UI", 11, "bold"),
-            fg_color=COL_GRAY, hover_color="#4B515B", corner_radius=8,
+            fg_color=COL_GRAY, hover_color="#BFDBFE", corner_radius=8,
             command=self._open_info_popup,
+            text_color="#172B4D",
         )
         self.info_button.pack(side="left", padx=(6, 0))
         self.history_button = ctk.CTkButton(
             header, text="◷ LỊCH SỬ", width=88, height=31, font=("Segoe UI", 11, "bold"),
-            fg_color=COL_GRAY, hover_color="#4B515B", corner_radius=8,
+            fg_color=COL_GRAY, hover_color="#BFDBFE", corner_radius=8,
             command=self._open_history_popup,
+            text_color="#172B4D",
         )
         self.history_button.pack(side="right")
         self.portfolio_button = ctk.CTkButton(
             header, text="▦ DANH MỤC", width=100, height=31, font=("Segoe UI", 11, "bold"),
-            fg_color=COL_GRAY, hover_color="#4B515B", corner_radius=8,
+            fg_color=COL_GRAY, hover_color="#BFDBFE", corner_radius=8,
             command=self._open_portfolio_popup,
+            text_color="#172B4D",
         )
         self.portfolio_button.pack(side="right", padx=5)
         self.backtest_button = ctk.CTkButton(
             header, text="◫ BACKTEST", width=94, height=31, font=("Segoe UI", 11, "bold"),
-            fg_color=COL_GRAY, hover_color="#4B515B", corner_radius=8,
+            fg_color=COL_GRAY, hover_color="#BFDBFE", corner_radius=8,
             command=self._open_backtest_popup,
+            text_color="#172B4D",
         )
         self.backtest_button.pack(side="right")
         self.cancel_button = ctk.CTkButton(
             header, text="HỦY LỆNH CHỜ", width=112, height=31, font=("Segoe UI", 11, "bold"),
-            fg_color="#2A2E34", hover_color="#D97706", corner_radius=8,
+            fg_color="#E2E8F0", hover_color="#D97706", corner_radius=8,
             state="disabled",
             command=self._cancel_selected
-        )
+        , text_color="#172B4D")
         self.cancel_button.pack(side="right", padx=(0, 5))
         _HoverHint(self.cancel_button, "Hủy yêu cầu BUY/SELL còn chờ gửi hoặc chờ khớp của dòng chọn.\n"
                    "Ví dụ: BUY 100 CP chưa khớp → hủy phần còn chờ.\n"
@@ -701,7 +777,7 @@ class DashboardPanelsMixin:
         self.close_selected_button = ctk.CTkButton(
             header, text="BÁN ĐÃ CHỌN", width=115, height=31, font=("Segoe UI", 11, "bold"),
             fg_color="#B91C1C", hover_color="#DC2626", corner_radius=8,
-            state="disabled", command=self._close_running_selection)
+            state="disabled", command=self._close_running_selection, text_color="#FFFFFF")
         self.close_selected_button.pack(side="right", padx=(0, 5))
         _HoverHint(self.close_selected_button,
                    "Ctrl + click: chọn nhiều mã. Shift + click: chọn một dải. Ctrl + A: chọn tất cả vị thế.\n"
@@ -714,7 +790,7 @@ class DashboardPanelsMixin:
             segmented_button_selected_color=COL_GREEN,
             segmented_button_selected_hover_color="#16A34A",
             segmented_button_unselected_color=COL_GRAY,
-            segmented_button_unselected_hover_color="#4B515B",
+            segmented_button_unselected_hover_color="#BFDBFE",
         )
         self.tabs.grid(row=1, column=0, sticky="nsew")
         self.trees: dict[str, ttk.Treeview] = {}
@@ -722,17 +798,17 @@ class DashboardPanelsMixin:
         style.theme_use("clam")
         style.configure(
             "Running.Treeview", background=COL_SURFACE_2, foreground=COL_TEXT,
-            fieldbackground=COL_SURFACE_2, rowheight=running_row_height(self), font=RUNNING_FONT,
+            fieldbackground=COL_SURFACE_2, rowheight=running_row_height(self), font=running_font(self),
             borderwidth=0, relief="flat", bordercolor=COL_BORDER,
             lightcolor=COL_BORDER, darkcolor=COL_BORDER,
         )
         style.configure(
             "Running.Treeview.Heading", background=COL_SURFACE, foreground=COL_TITLE,
-            font=RUNNING_HEADING_FONT, relief="flat", padding=(10, 6),
+            font=running_font(self, heading=True), relief="flat", padding=(10, 6),
         )
         style.map(
             "Running.Treeview.Heading",
-            background=[("active", "#252A32"), ("pressed", "#252A32")],
+            background=[("active", "#F1F5F9"), ("pressed", "#F1F5F9")],
             foreground=[("active", COL_TITLE), ("pressed", COL_TITLE)],
         )
         style.map(
@@ -740,27 +816,28 @@ class DashboardPanelsMixin:
             background=[("selected", COL_RUNNING_SELECTED)],
             foreground=[("selected", "#FFFFFF")],
         )
-        for mode in ("CKCS REAL", "CKCS PAPER"):
+        for mode in (("CKCS PAPER",) if config.VIKING_MODE else ("CKCS REAL", "CKCS PAPER")):
             frame = self.tabs.add(mode)
             frame.grid_columnconfigure(0, weight=1)
             frame.grid_rowconfigure(0, weight=1)
             tree = ttk.Treeview(frame, show="tree headings", selectmode="extended", style="Running.Treeview")
-            tree.tag_configure("buy_row", background="#193524", foreground=COL_TEXT)
-            tree.tag_configure("sell_row", background="#3A2024", foreground=COL_TEXT)
-            tree.tag_configure("pending_order", background="#42351B", foreground="#FDE68A")
+            tree.tag_configure("buy_row", background="#DCFCE7", foreground=COL_TEXT)
+            tree.tag_configure("sell_row", background="#FEE2E2", foreground=COL_TEXT)
+            tree.tag_configure("pending_order", background="#FEF3C7", foreground="#92400E")
+            tree.tag_configure("filled_order", background="#DCFCE7", foreground="#166534")
             tree.tag_configure("reference_order", background=COL_BUY_REFERENCE_BG, foreground=COL_BUY_REFERENCE_TEXT)
             tree.tag_configure("armed_order", background=COL_BUY_ARMED_BG, foreground=COL_BUY_ARMED_TEXT)
             tree.tag_configure("reference_armed_order", background=COL_BUY_HISTORY_BG, foreground=COL_BUY_HISTORY_TEXT)
             tree.tag_configure("settlement_order", background=COL_SETTLEMENT_BG, foreground=COL_SETTLEMENT_TEXT)
-            tree.tag_configure("position_profit", background="#193524", foreground="#E7F8ED")
-            tree.tag_configure("position_loss", background="#3A2024", foreground="#FBEAEC")
+            tree.tag_configure("position_profit", background="#DCFCE7", foreground="#166534")
+            tree.tag_configure("position_loss", background="#FEE2E2", foreground="#991B1B")
             tree.tag_configure("position_flat", background=COL_SURFACE_2, foreground=COL_TEXT)
             tree.tag_configure("position_waiting", background=COL_SETTLEMENT_BG, foreground=COL_SETTLEMENT_TEXT)
-            tree.tag_configure("position_closing", background="#5A4214", foreground="#FFE0B2")
-            tree.tag_configure("dnse_order", background="#123F6B", foreground="#D7ECFF")
-            tree.tag_configure("partial_order", background="#6A3F08", foreground="#FFE0B2")
-            tree.tag_configure("sending_order", background="#0B4F5C", foreground="#B2EBF2")
-            tree.tag_configure("error_order", background="#5A1E1E", foreground="#FFCDD2")
+            tree.tag_configure("position_closing", background="#FEF3C7", foreground="#92400E")
+            tree.tag_configure("dnse_order", background="#DBEAFE", foreground="#1E40AF")
+            tree.tag_configure("partial_order", background="#FFEDD5", foreground="#92400E")
+            tree.tag_configure("sending_order", background="#CFFAFE", foreground="#155E75")
+            tree.tag_configure("error_order", background="#FEE2E2", foreground="#991B1B")
             tree.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
             tree.bind("<<TreeviewSelect>>", lambda _event: self._sync_cancel_button())
             tree.bind("<Button-1>", self._clear_running_selection_on_blank, add="+")
@@ -768,11 +845,14 @@ class DashboardPanelsMixin:
             tree.bind("<Button-3>", self._running_right_click)
             tree.bind("<Control-a>", self._select_all_running_positions, add="+")
             tree.bind("<Control-A>", self._select_all_running_positions, add="+")
+            tree.bind("<Control-c>", lambda event: copy_running_status(event.widget), add="+")
+            tree.bind("<Control-C>", lambda event: copy_running_status(event.widget), add="+")
             scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
             scroll.grid(row=0, column=1, sticky="ns")
             scroll_x = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
             scroll_x.grid(row=1, column=0, sticky="ew")
-            tree.configure(yscrollcommand=scroll.set, xscrollcommand=scroll_x.set)
+            tree.configure(yscrollcommand=lambda first, last, bar=scroll: _auto_scrollbar(bar, first, last),
+                           xscrollcommand=lambda first, last, bar=scroll_x: _auto_scrollbar(bar, first, last))
             self.trees["REAL" if "REAL" in mode else "PAPER"] = tree
         self.tabs.set("CKCS PAPER" if self.settings.paper_mode else "CKCS REAL")
         try:
@@ -781,7 +861,7 @@ class DashboardPanelsMixin:
             pass
 
         log_frame = ctk.CTkFrame(
-            self.right, height=360, fg_color=COL_SURFACE, corner_radius=10,
+            self.right, height=INFO_PANEL_HEIGHT, fg_color=COL_SURFACE, corner_radius=10,
             border_width=1, border_color=COL_BORDER,
         )
         self.info_panel = log_frame
@@ -811,7 +891,7 @@ class DashboardPanelsMixin:
             selected_color="#2563A6",
             selected_hover_color="#2E73BB",
             unselected_color=COL_GRAY,
-            unselected_hover_color="#4B515B",
+            unselected_hover_color="#BFDBFE",
             command=self._select_info_tab,
         )
         self.info_tab_selector.grid(row=0, column=3, padx=(8, 0))
@@ -839,7 +919,7 @@ class DashboardPanelsMixin:
             corner_radius=6,
             font=("Segoe UI Symbol", 14, "bold"),
             fg_color=COL_GRAY,
-            hover_color="#4B515B",
+            hover_color="#BFDBFE",
             text_color=COL_TEXT,
             command=self._toggle_info_panel,
         )
@@ -850,12 +930,12 @@ class DashboardPanelsMixin:
             placement="inside",
         )
         self.log_tabview = ctk.CTkTabview(
-            log_frame, fg_color="#111318", corner_radius=0, border_width=0,
+            log_frame, fg_color="#F4F7FB", corner_radius=0, border_width=0,
             segmented_button_fg_color=COL_SURFACE_2,
             segmented_button_selected_color="#2563A6",
             segmented_button_selected_hover_color="#2E73BB",
             segmented_button_unselected_color=COL_GRAY,
-            segmented_button_unselected_hover_color="#4B515B",
+            segmented_button_unselected_hover_color="#BFDBFE",
             command=self._on_log_tab_change,
         )
         self.log_tabview.grid(row=1, column=0, sticky="nsew", padx=4, pady=(0, 4))
@@ -894,8 +974,8 @@ class DashboardPanelsMixin:
                 log_shell,
                 width=10,
                 fg_color=COL_SURFACE_2,
-                button_color="#343A43",
-                button_hover_color="#4B515B",
+                button_color="#CBD5E1",
+                button_hover_color="#BFDBFE",
                 command=text.yview,
             )
             scrollbar.grid(row=0, column=1, sticky="ns", padx=(3, 4), pady=6)
@@ -906,7 +986,7 @@ class DashboardPanelsMixin:
         if callable(restore_logs):
             restore_logs()
         self.log_bot.insert(
-            "end", "Mua tự động khởi động OFF; vị thế đang giữ vẫn được quản lý.\n"
+            "end", "BOT khởi động OFF: dừng mua/bán tự động; vẫn cập nhật dữ liệu và đối soát.\n"
         )
         self._select_info_tab("PREVIEW")
         self._select_preview_tab("TỔNG QUAN")
@@ -932,7 +1012,7 @@ class DashboardPanelsMixin:
             page_header, values=["TỔNG QUAN", "LỆNH", "HỆ THỐNG"], width=320, height=28,
             dynamic_resizing=False, font=("Segoe UI", 11, "bold"),
             selected_color="#2563A6", selected_hover_color="#2E73BB",
-            unselected_color=COL_GRAY, unselected_hover_color="#4B515B",
+            unselected_color=COL_GRAY, unselected_hover_color="#BFDBFE",
             command=self._select_preview_tab,
         )
         self.preview_tab_selector.grid(row=0, column=1 if selector_parent is not None else 0,
@@ -959,6 +1039,7 @@ class DashboardPanelsMixin:
         order_group.grid_rowconfigure(2, weight=1)
         order_header = ctk.CTkFrame(order_group, width=1, height=32, fg_color="transparent")
         order_header.grid(row=0, column=0, sticky="ew", padx=10, pady=(5, 1))
+        order_header.grid_propagate(False)
         order_header.grid_columnconfigure(0, weight=2)
         order_header.grid_columnconfigure(1, weight=3)
         order_header.grid_columnconfigure(2, weight=0)
@@ -980,8 +1061,8 @@ class DashboardPanelsMixin:
         _HoverHint(self.preview_status_reason, self._order_status_hint, placement="inside", fixed_size=True)
         self.preview_status_badge = StatusLabel(
             order_header, text="CHỜ", width=82, height=24,
-            font=("Segoe UI", 10, "bold"), fg_color="#4A3B16",
-            text_color="#FFF3B0", corner_radius=6,
+            font=("Segoe UI", 10, "bold"), fg_color="#FEF3C7",
+            text_color="#92400E", corner_radius=6,
         )
         self.preview_status_badge.grid(
             row=0, column=2, sticky="e", padx=(5, 0)
@@ -1002,7 +1083,7 @@ class DashboardPanelsMixin:
             widget.bind("<Configure>", fit_order_header, add="+")
         self._fit_order_preview_header = fit_order_header
 
-        metrics = ctk.CTkFrame(order_group, height=62, fg_color="transparent")
+        metrics = ctk.CTkFrame(order_group, height=54, fg_color="transparent")
         metrics.grid(row=1, column=0, sticky="ew", padx=6, pady=(3, 2))
         metrics.grid_propagate(False)
         self._preview_metric_cards = []
@@ -1021,23 +1102,32 @@ class DashboardPanelsMixin:
             card.grid(row=0, column=column, sticky="nsew", padx=3, pady=3)
             card.grid_columnconfigure(0, weight=1)
             title_widget = StatusLabel(
-                card, text=f"{title}{'  ⓘ' if hint else ''}", height=18,
+                card, text=f"{title}{'  ⓘ' if hint else ''}", width=1, height=16,
                 font=("Segoe UI", 12, "bold", "italic"),
                 text_color=title_color, anchor="w",
             )
-            title_widget.grid(row=0, column=0, sticky="ew", padx=2, pady=(4, 0))
+            title_widget.grid(row=0, column=0, sticky="ew", padx=2, pady=(3, 0))
+            # Font fitting must not change the geometry it is measuring.
+            # CTkLabel otherwise propagates the native text request back into
+            # the key/value columns, producing Configure/font feedback.
+            title_widget.grid_propagate(False)
             if title == "KL":
                 self.preview_qty_title = title_widget
+            elif column == 3:
+                self.preview_cash_title = title_widget
+            elif column == 4:
+                self.preview_fee_title = title_widget
             if hint:
                 _HoverHint(title_widget, hint, placement="inside")
             title_widget.bind("<Configure>", lambda _event, widget=title_widget: fit_label_text(
                 widget, base_font=("Segoe UI", 12, "bold", "italic"), minimum_size=5), add="+")
             value = StatusLabel(
-                card, text="NA", width=1, height=24,
+                card, text="NA", width=1, height=20,
                 font=("Cascadia Mono", 13), text_color=COL_TEXT,
                 anchor="w", justify="left", wraplength=0,
             )
-            value.grid(row=1, column=0, sticky="ew", padx=2, pady=(1, 4))
+            value.grid(row=1, column=0, sticky="ew", padx=2, pady=(1, 3))
+            value.grid_propagate(False)
             value.bind("<Configure>", lambda _event, widget=value: fit_label_text(
                 widget, base_font=("Cascadia Mono", 13), minimum_size=5), add="+")
             if hint:
@@ -1056,7 +1146,7 @@ class DashboardPanelsMixin:
         self.preview_route_value = metric_card(
             5,
             "LỆNH",
-            "#60A5FA",
+            "#1D4ED8",
             self._order_lifecycle_hint,
         )
 
@@ -1108,7 +1198,7 @@ class DashboardPanelsMixin:
         _HoverHint(_tp_title, "Mốc TP của lệnh MANUAL đang nhập, không phải số tiền lãi chắc chắn.\nVí dụ mua 100, TP +7% → giá kích hoạt 107; khớp thực tế và phí quyết định lãi ròng.")
         _HoverHint(_sl_title, "SL tính từ giá vốn khi vị thế có bật SL; kích hoạt bán 100% phần còn lại.\nMua 100, SL −3,5% → giá kích hoạt 96,5; không bảo đảm khớp đúng giá đó.")
         atr_title, self.preview_atr, self.preview_atr_detail = level_card(
-            0, 2, "ATR14 · 1D", "#60A5FA",
+            0, 2, "ATR14 · 1D", "#1D4ED8",
         )
         _HoverHint(
             atr_title,
@@ -1138,16 +1228,16 @@ class DashboardPanelsMixin:
         for row in (1, 2, 3, 4):
             rule_group.grid_rowconfigure(row, weight=0)
         rule_header = ctk.CTkFrame(rule_group, height=18, fg_color="transparent")
-        rule_header.grid(row=0, column=0, sticky="ew", padx=8, pady=(4, 2))
+        rule_header.grid(row=0, column=0, sticky="ew", padx=8, pady=(3, 1))
         rule_header.grid_columnconfigure(0, weight=1)
         StatusLabel(
             rule_header, text="QUYẾT ĐỊNH HỆ THỐNG", height=14, font=("Segoe UI", 13, "bold"),
-            text_color="#60A5FA", anchor="w",
+            text_color="#1D4ED8", anchor="w",
         ).grid(row=0, column=0, sticky="w")
         rule_hint = ctk.CTkButton(
             rule_header, text="ⓘ", width=22, height=20, corner_radius=6,
             font=("Segoe UI Symbol", 11, "bold"),
-            fg_color="#343A43", hover_color="#4B515B", text_color=COL_TEXT,
+            fg_color="#CBD5E1", hover_color="#BFDBFE", text_color=COL_TEXT,
         )
         rule_hint.grid(row=0, column=1, sticky="e", padx=(4, 5))
         _HoverHint(
@@ -1155,27 +1245,28 @@ class DashboardPanelsMixin:
             "P1: tỷ trọng cổ / tiền.\nP2: EMA và RSI.\nP3: vốn và khóa BUY.",
         )
         self.preview_rule_title = StatusLabel(
-            rule_header, text="MUA · OFF", width=72, height=16,
+            rule_header, text="BOT · OFF", width=72, height=16,
             font=("Segoe UI", 11, "bold"), text_color=COL_RED,
             fg_color=COL_SURFACE_2, corner_radius=5,
         )
         self.preview_rule_title.grid(row=0, column=2, sticky="e")
+        _HoverHint(self.preview_rule_title, BOT_CONTROL_HINT, placement="inside")
 
         def phase_card(row: int, title: str, hint: str = "", *, icon_hint: bool = False):
             card = ctk.CTkFrame(rule_group, width=1, fg_color=COL_SURFACE_2, corner_radius=6)
-            card.grid(row=row, column=0, sticky="nsew", padx=8, pady=2)
+            card.grid(row=row, column=0, sticky="nsew", padx=8, pady=1)
             card.grid_columnconfigure(0, weight=0)
             card.grid_columnconfigure(1, weight=1)
             title_host = card
             if icon_hint:
                 title_host = ctk.CTkFrame(card, fg_color="transparent")
-                title_host.grid(row=0, column=0, sticky="w", padx=(8, 6), pady=4)
+                title_host.grid(row=0, column=0, sticky="w", padx=(8, 6), pady=1)
             title_widget = StatusLabel(
                 title_host, text=f"{title}{'  ⓘ' if hint and not icon_hint else ''}", height=18, font=("Segoe UI", 12, "bold", "italic"),
-                text_color="#60A5FA", anchor="w",
+                text_color="#1D4ED8", anchor="w",
             )
             title_widget.grid(row=0, column=0, sticky="w", padx=0 if icon_hint else (8, 6),
-                              pady=0 if icon_hint else 4)
+                              pady=0 if icon_hint else 2)
             card._viking_title_widget = title_widget
             compact_title = {"P1 · VNINDEX": "P1 · VNI", "P3 · VỐN & KHÓA": "P3 · VỐN"}.get(title)
             if compact_title:
@@ -1190,7 +1281,7 @@ class DashboardPanelsMixin:
                     icon = ctk.CTkButton(
                         title_host, text="ⓘ", width=22, height=22, corner_radius=5,
                         font=("Segoe UI Symbol", 12, "bold"),
-                        fg_color="#343A43", hover_color="#4B515B", text_color="#60A5FA",
+                        fg_color="#CBD5E1", hover_color="#BFDBFE", text_color="#1D4ED8",
                     )
                     icon.grid(row=0, column=1, padx=(4, 0))
                     help_hint = _HoverHint(icon, hint, placement="inside")
@@ -1206,7 +1297,7 @@ class DashboardPanelsMixin:
             font=("Segoe UI", 12), text_color=COL_PREVIEW_TEXT,
             anchor="w", justify="left", wraplength=0,
         )
-        self.preview_rule_market.grid(row=0, column=1, sticky="ew", padx=(0, 4), pady=4)
+        self.preview_rule_market.grid(row=0, column=1, sticky="ew", padx=(0, 4), pady=2)
         self.preview_rule_market.bind("<Configure>", lambda _event: fit_label_text(
             self.preview_rule_market, base_font=("Segoe UI", 12)), add="+")
         _HoverHint(self.preview_rule_market, self._market_confirmation_hint, placement="inside")
@@ -1214,16 +1305,17 @@ class DashboardPanelsMixin:
             phase1, text="CHỜ PHÂN LOẠI", height=14, font=("Segoe UI", 10),
             text_color=COL_PREVIEW_TEXT, anchor="w",
         )
-        self.preview_rule_market_detail.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 4))
+        self.preview_rule_market_detail.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 3))
         self.preview_rule_market_detail.grid_remove()
         _HoverHint(self.preview_rule_market_detail, self._market_confirmation_hint, placement="inside")
         # This is a display switch, not the trading override control in RULE.
         self.preview_p1_swap = ctk.CTkButton(
             phase1, text="⇄", width=24, height=20, corner_radius=5,
-            font=("Segoe UI Symbol", 12), fg_color="#343A43", hover_color="#4B515B",
+            font=("Segoe UI Symbol", 12), fg_color="#CBD5E1", hover_color="#BFDBFE",
             command=self._swap_phase1_preview,
+            text_color="#172B4D",
         )
-        self.preview_p1_swap.grid(row=0, column=2, sticky="e", padx=(0, 6), pady=3)
+        self.preview_p1_swap.grid(row=0, column=2, sticky="e", padx=(0, 6), pady=1)
         _HoverHint(self.preview_p1_swap,
                    "Đổi góc xem P1: chọn tay ↔ theo rule VNINDEX.\n"
                    "Chỉ xem tham khảo; không đổi setting, vốn hoặc đặt lệnh.", placement="inside")
@@ -1252,53 +1344,84 @@ class DashboardPanelsMixin:
             self._indicator_preview_hint,
             icon_hint=True,
         )
+        self.preview_rule_phase2_card = phase2
         phase2._viking_title_widget.grid(columnspan=1)
         phase2.grid_columnconfigure(1, weight=2, minsize=165)
         phase2.grid_columnconfigure(2, weight=2, minsize=140)
         # Keep mode and condition slots fixed so swapping VA/X cannot move values.
-        mode_header = ctk.CTkFrame(phase2, width=165, height=24, fg_color="transparent")
-        mode_header.grid(row=0, column=1, sticky="ew", padx=(0, 4), pady=3)
+        mode_header = ctk.CTkFrame(phase2, width=165, height=32, fg_color="transparent")
+        mode_header.grid(row=0, column=1, sticky="ew", padx=(0, 4), pady=1)
         mode_header.grid_propagate(False)
         mode_header.grid_columnconfigure(0, weight=1)
+        from .ema_history import preview_window_title
         self.preview_rule_cross_title = StatusLabel(
-            mode_header, text="∞ VA", width=1, height=18,
+            mode_header, text=preview_window_title(self.settings.rule_parameters), width=1, height=18,
             font=("Segoe UI", 10, "bold"), text_color=COL_PREVIEW_TEXT, anchor="e",
         )
         self.preview_rule_cross_title.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        cross_header = ctk.CTkFrame(phase2, width=140, height=24, fg_color="transparent")
-        cross_header.grid(row=0, column=2, sticky="ew", padx=(4, 6), pady=3)
+        self.preview_ema_view_swap = ctk.CTkButton(
+            mode_header, text="⇄", width=22, height=20, corner_radius=4,
+            font=("Segoe UI Symbol", 12), fg_color="#CBD5E1", hover_color="#BFDBFE",
+            command=self._toggle_ema_preview_view,
+            text_color="#172B4D",
+        )
+        self.preview_ema_view_swap.grid(row=0, column=1, padx=(0, 2))
+        _HoverHint(self.preview_ema_view_swap,
+                   "Đổi góc xem số cắt: X phiên gần nhất ↔ tổng từ khi theo dõi.\n"
+                   "Chỉ đổi Preview; màu CẮT và quyền BUY vẫn theo mode trong RULE.", placement="inside")
+        cross_header = ctk.CTkFrame(phase2, width=140, height=22, fg_color="transparent")
+        cross_header.grid(row=0, column=2, sticky="ew", padx=(4, 6), pady=1)
         cross_header.grid_propagate(False)
         cross_header.grid_columnconfigure(0, weight=1)
         self.preview_ema_entry_gate = StatusLabel(
-            cross_header, text="EMA CẮT: CHỜ", width=1, height=18,
+            cross_header, text="EMA CẮT: THIẾU DỮ LIỆU", width=1, height=18,
             font=("Segoe UI", 10, "bold"), text_color=COL_MUTED, anchor="w",
         )
         self.preview_ema_entry_gate.grid(row=0, column=0, sticky="ew")
+        self.preview_ema_entry_gate.set_status_icon("×", COL_RED)
         self.preview_ema_hint = ctk.CTkButton(
             cross_header, text="ⓘ", width=22, height=22, corner_radius=5,
             font=("Segoe UI Symbol", 12, "bold"),
-            fg_color="#343A43", hover_color="#4B515B", text_color=COL_TEXT,
+            fg_color="#CBD5E1", hover_color="#BFDBFE", text_color=COL_TEXT,
         )
         self.preview_ema_hint.grid(row=0, column=1, padx=(3, 0))
         cross_hint = _HoverHint(self.preview_ema_hint, self._ema_cross_hint, placement="inside")
         self.preview_ema_hint.configure(command=cross_hint._show)
         self.preview_ema_swap = ctk.CTkButton(
-            cross_header, text="⇄", width=22, height=20, corner_radius=4,
-            font=("Segoe UI Symbol", 12), fg_color="#343A43", hover_color="#4B515B",
+            cross_header, text="↻", width=22, height=20, corner_radius=4,
+            font=("Segoe UI Symbol", 12), fg_color="#CBD5E1", hover_color="#BFDBFE",
             command=self._swap_ema_preview,
+            text_color="#172B4D",
         )
         self.preview_ema_swap.grid(row=0, column=2, padx=(3, 0))
+        self.preview_ema_override = ctk.CTkButton(
+            cross_header, text="BỎ", width=22, height=20, corner_radius=4,
+            font=("Segoe UI", 8, "bold"), fg_color="#CBD5E1", hover_color="#BFDBFE",
+            command=lambda: self._toggle_ema_cross_override(),
+            text_color="#172B4D",
+        )
+        if not config.VIKING_MODE:
+            self.preview_ema_override.grid(row=0, column=3, padx=(3, 0))
+        _HoverHint(self.preview_ema_override,
+                   "Bỏ yêu cầu EMA cắt lên cho mã/sổ đang chọn. Bấm lại: theo RULE.\n"
+                   "Vẫn cần EMA nhanh > chậm và các điều kiện mua khác.\n"
+                   "Không sửa RULE, không tạo giao cắt; khởi động lại thì về RULE.", placement="inside")
         self.preview_rule_cross_counts = StatusLabel(
-            phase2, text="↑— ↓—", width=1, height=22,
-            font=("Segoe UI", 14, "bold"), text_color=COL_MUTED, anchor="w",
+            phase2, text="THEO DÕI EMA", width=1, height=18,
+            font=("Segoe UI", 13, "bold"), text_color=COL_MUTED, anchor="w",
         )
         self.preview_rule_cross_counts.grid(row=1, column=2, sticky="ew", padx=8)
         self.preview_rule_cross_detail = StatusLabel(
-            phase2, text="", width=1, height=14,
+            phase2, text="", width=1, height=20,
             font=("Segoe UI", 10), text_color=COL_PREVIEW_TEXT, anchor="w",
         )
         self.preview_rule_cross_detail.grid(row=2, column=2, sticky="ew", padx=8)
         self.preview_rule_cross = self.preview_rule_cross_detail  # One shared information line.
+        self.preview_rule_cross_scope = StatusLabel(
+            phase2, text="", width=1, height=14, font=("Segoe UI", 9),
+            text_color=COL_MUTED, anchor="w",
+        )
+        self.preview_rule_cross_scope.grid(row=3, column=2, sticky="ew", padx=8, pady=(0, 3))
         for row, name in ((1, "buy_ema"), (2, "sell_ema"), (3, "rsi")):
             key = StatusLabel(
                 phase2, text="--:", width=1, height=14,
@@ -1343,9 +1466,17 @@ class DashboardPanelsMixin:
                     value.grid(padx=(0, 0) if narrow else (0, 8))
                 self.preview_rule_cross_detail.grid_configure(padx=(4, 6))
                 self.preview_rule_cross_counts.grid_configure(padx=(4, 6))
+                self.preview_rule_cross_scope.grid_configure(padx=(4, 6))
             gate = getattr(self.preview_ema_entry_gate, "_viking_full_gate_text", self.preview_ema_entry_gate.cget("text"))
-            self.preview_ema_entry_gate.configure(text=gate.removeprefix("EMA "))
-            fit_label_text(self.preview_ema_entry_gate, base_font=("Segoe UI", 10, "bold"), minimum_size=9)
+            compact_gate = (gate.removeprefix("EMA CẮT: ")
+                            if getattr(self, "_preview_ema_order_status", {}) or gate.endswith("THIẾU DỮ LIỆU")
+                            else gate.removeprefix("EMA "))
+            if narrow:
+                compact_gate = compact_gate.removeprefix("CẮT: ")
+                compact_gate = {"LỆNH CŨ CHƯA RÕ": "LỆNH CŨ", "BUY CHỜ KHỚP": "CHỜ KHỚP",
+                                "KIỂM TRA LỆNH": "KIỂM TRA", "BỎ CẮT · CHỜ EMA": "CHỜ EMA"}.get(compact_gate, compact_gate)
+            self.preview_ema_entry_gate.configure(text=compact_gate)
+            fit_label_text(self.preview_ema_entry_gate, base_font=("Segoe UI", 10, "bold"), minimum_size=8 if narrow else 9)
             for name in ("buy_ema", "sell_ema", "rsi"):
                 key_widget = getattr(self, f"preview_rule_{name}_key")
                 key_widget.grid_configure(padx=(6, 4) if narrow else (8, 6))
@@ -1363,7 +1494,12 @@ class DashboardPanelsMixin:
             detail = getattr(self.preview_rule_cross_detail, "_viking_full_detail_text", self.preview_rule_cross_detail.cget("text"))
             compact_detail = getattr(self.preview_rule_cross_detail, "_viking_compact_detail_text", detail)
             self.preview_rule_cross_detail.configure(text=compact_detail if narrow else detail)
+            fit_label_text(self.preview_rule_cross_counts, base_font=("Segoe UI", 13, "bold"), minimum_size=9)
             fit_label_text(self.preview_rule_cross_detail, base_font=("Segoe UI", 10), minimum_size=9)
+            # Explain the range in full; wrap long captions instead of clipping
+            # them or shrinking the meaning back to ambiguous abbreviations.
+            for label in (self.preview_rule_cross_title, self.preview_rule_cross_scope):
+                label.configure(wraplength=max(60, label.winfo_width() / label._get_widget_scaling() - 4))
         self._fit_phase2_row = fit_phase2_row
         phase2.bind("<Configure>", fit_phase2_row, add="+")
 
@@ -1372,39 +1508,92 @@ class DashboardPanelsMixin:
             "P3 · VỐN & KHÓA",
             self._entry_capital_hint,
         )
+        self.preview_rule_phase3_card = phase3
         self.preview_rule_phase3 = StatusLabel(
             phase3, text="--/-- · --/MÃ", width=1, height=18, font=("Segoe UI", 11),
-            text_color=COL_PREVIEW_TEXT, anchor="w",
+            text_color="#93C5FD", fg_color="#DBEAFE", corner_radius=4, anchor="w",
         )
         self.preview_rule_phase3.grid(
-            row=0, column=1, sticky="ew", padx=(0, 8), pady=4
+            row=0, column=1, sticky="ew", padx=(0, 8), pady=2
         )
         self.preview_rule_phase3.bind("<Configure>", lambda _event: fit_label_text(
             self.preview_rule_phase3, base_font=("Segoe UI", 11), minimum_size=7), add="+")
         _HoverHint(self.preview_rule_phase3, self._entry_capital_hint, placement="inside")
+        guards = ctk.CTkFrame(phase3, width=1, height=26, fg_color="transparent")
+        guards.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 3))
+        guards.grid_columnconfigure(0, weight=3, uniform="phase3_guards")
+        guards.grid_columnconfigure(1, weight=2, uniform="phase3_guards")
+        background, border, foreground = _P3_GUARD_COLORS["WAIT"]
+        whipsaw_card = ctk.CTkFrame(
+            guards, width=1, height=26, corner_radius=5, border_width=1,
+            fg_color=background, border_color=border,
+        )
+        whipsaw_card.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        whipsaw_card.grid_propagate(False)
+        whipsaw_card.grid_columnconfigure(0, weight=1)
+        self.preview_whipsaw_card = whipsaw_card
         self.preview_rule_phase3_detail = StatusLabel(
-            phase3, text="AUTO --", width=1, height=16, font=("Segoe UI", 12),
-            text_color=COL_PREVIEW_TEXT, anchor="w",
+            whipsaw_card, text="WHIPSAW: THIẾU NẾN", width=1, height=22,
+            font=("Segoe UI", 12), text_color=foreground, anchor="w",
         )
         self.preview_rule_phase3_detail.grid(
-            row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 4)
+            row=0, column=0, sticky="ew", padx=8, pady=2
         )
         self.preview_rule_phase3_detail.bind("<Configure>", lambda _event: fit_label_text(
             self.preview_rule_phase3_detail, base_font=("Segoe UI", 12), minimum_size=7), add="+")
         _HoverHint(self.preview_rule_phase3_detail, self._whipsaw_preview_hint, placement="inside")
+        self.preview_whipsaw_unlock = ctk.CTkButton(
+            whipsaw_card, text="MỞ", width=42, height=22, corner_radius=4,
+            font=("Segoe UI", 10, "bold"), state="disabled",
+            fg_color="#E2E8F0", hover_color="#1D4ED8", text_color="white",
+            text_color_disabled="#A8B5C7", border_width=1, border_color="#CBD5E1",
+            command=lambda: self._unlock_preview_whipsaw(),
+        )
+        self.preview_whipsaw_unlock.grid(row=0, column=1, padx=(3, 4), pady=2)
+        _HoverHint(self.preview_whipsaw_unlock, lambda: (
+            "MỞ riêng WHIPSAW của mã và REAL/PAPER đang chọn.\n"
+            "Bỏ các lần cắt đến hết phiên bấm MỞ; đếm mới từ phiên sau.\n"
+            "Giữ chuỗi lỗ, lịch sử và điều kiện EMA BUY. Chỉ bật khi đang khóa, đủ dữ liệu."
+        ), placement="inside")
         self.preview_rule_phase3_guard = StatusLabel(
-            phase3, text="WHIPSAW -- · LOSS --", font=("Segoe UI", 11),
+            phase3, text="WHIPSAW --", font=("Segoe UI", 11),
             text_color=COL_PREVIEW_TEXT, anchor="w",
         )
         self.preview_rule_phase3_guard.grid_remove()
 
+        loss_row = ctk.CTkFrame(
+            guards, width=1, height=26, corner_radius=5, border_width=1,
+            fg_color=background, border_color=border,
+        )
+        loss_row.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        loss_row.grid_propagate(False)
+        loss_row.grid_columnconfigure(0, weight=1)
+        self.preview_loss_card = loss_row
+        self.preview_loss_label = StatusLabel(
+            loss_row, text="LỖ --/-- · CHỜ", width=1, height=22,
+            font=("Segoe UI", 11), text_color=foreground, anchor="w")
+        self.preview_loss_label.grid(row=0, column=0, sticky="ew", padx=(8, 0), pady=2)
+        self.preview_loss_label.bind("<Configure>", lambda _event: fit_label_text(
+            self.preview_loss_label, base_font=("Segoe UI", 11), minimum_size=8), add="+")
+        self.preview_loss_unlock = ctk.CTkButton(
+            loss_row, text="MỞ", width=42, height=22, corner_radius=4, font=("Segoe UI", 10, "bold"),
+            state="disabled", fg_color="#E2E8F0", hover_color="#1D4ED8",
+            text_color="#FFFFFF", text_color_disabled="#A8B5C7", border_width=1, border_color="#CBD5E1",
+            command=lambda: self._unlock_preview_loss())
+        self.preview_loss_unlock.grid(row=0, column=1, padx=(6, 4), pady=2)
+        _HoverHint(self.preview_loss_label, lambda: getattr(self, "_loss_preview_hint", "Đang đọc khóa lỗ."), placement="inside")
+        _HoverHint(self.preview_loss_unlock,
+                   "Chỉ bật khi mã và sổ đang xem bị khóa do chuỗi lỗ; không reset PNL/phí.\n"
+                   "MỞ WHIPSAW dùng nút riêng ở ô bên trái; hai khóa độc lập.")
+
         self.preview_rule_reason = StatusLabel(
-            rule_group, text="CHỜ DỮ LIỆU", width=1, height=22,
+            rule_group, text="CHỜ QUYẾT ĐỊNH", width=1, height=20,
             font=("Segoe UI", 9, "bold"), text_color=COL_WARN,
             fg_color=COL_SURFACE_2, corner_radius=6,
-            anchor="w", justify="left", wraplength=300,
+            anchor="w", justify="left", wraplength=0,
         )
-        self.preview_rule_reason.grid(row=4, column=0, sticky="ew", padx=8, pady=(2, 6))
+        self.preview_rule_reason.grid(row=4, column=0, sticky="ew", padx=8, pady=(1, 3))
+        self.preview_rule_reason.bind("<Configure>", lambda _event: self._fit_rule_reason(), add="+")
         _HoverHint(self.preview_rule_reason, self._rule_decision_hint, placement="inside", fixed_size=True)
 
         health_host = health_parent if health_parent is not None else parent
@@ -1428,7 +1617,7 @@ class DashboardPanelsMixin:
             health_title, text="HEALTH", width=1,
             height=20,
             font=("Segoe UI", 10, "bold", "italic"),
-            text_color="#60A5FA", anchor="w",
+            text_color="#1D4ED8", anchor="w",
         )
         self.preview_health_title.grid(row=0, column=0, sticky="ew", padx=(8, 1))
         self.preview_health_title.configure(cursor="hand2")
@@ -1437,7 +1626,7 @@ class DashboardPanelsMixin:
         self.preview_health_hint = StatusLabel(
             health_title, text="ⓘ", width=20, height=20,
             font=("Segoe UI Symbol", 10, "bold"), text_color=COL_TEXT,
-            fg_color="#343A43", corner_radius=5,
+            fg_color="#CBD5E1", corner_radius=5,
         )
         self.preview_health_hint.grid(row=0, column=1, sticky="e", padx=(1, 3), pady=2)
         self.preview_health_hint.bind("<Button-1>", self._copy_api_health_hint, add="+")
@@ -1488,6 +1677,11 @@ class DashboardPanelsMixin:
         compact = overview and pages.winfo_width() / pages._get_widget_scaling() < 940
         layout = "compact_overview" if compact else "overview" if overview else "single"
         scale = pages._get_widget_scaling()
+        if hasattr(self, "info_panel") and not getattr(self, "_info_collapsed", False):
+            height = self._expanded_info_height()
+            if self.info_panel.cget("height") != height:
+                self.info_panel.configure(height=height)
+                self.right.grid_rowconfigure(2, weight=0, minsize=height)
         if (getattr(self, "_preview_page_layout", None) != layout
                 or getattr(self, "_preview_page_scale", None) != scale):
             self._preview_page_layout = layout
@@ -1501,7 +1695,9 @@ class DashboardPanelsMixin:
                        sticky="nsew", padx=(0, 3) if overview else 0, pady=0)
             rules.grid(row=0, column=1 if overview else 0, columnspan=1 if overview else 2,
                        sticky="nsew", padx=(3, 0) if overview else 0, pady=0)
-            self.preview_metrics.configure(height=96 if compact else 62)
+            # Three 28px rows leave room for the existing Protect/E details
+            # inside the fixed 350px narrow panel, including fractional DPI.
+            self.preview_metrics.configure(height=84 if compact else 54)
             self.preview_management.grid_rowconfigure((0, 1), minsize=int(52 * scale))
             for column in range(6):
                 self.preview_metrics.grid_columnconfigure(
@@ -1512,15 +1708,19 @@ class DashboardPanelsMixin:
                           sticky="nsew", padx=3, pady=2 if compact else 3)
                 card.grid_columnconfigure(0, weight=0 if compact else 1)
                 card.grid_columnconfigure(1, weight=1 if compact else 0)
-                key.configure(text=("TT", "VÀO", "KL", "VỐN", "FEE", "LỆNH")[index] if compact else
+                reference = bool(getattr(self, "_preview_ticket_money", {}).get("reference_quantity"))
+                key.configure(text=("TT", "VÀO", "KL", "100 CP" if reference else "VỐN", "PHÍ", "LỆNH")[index] if compact else
                               getattr(key, "_viking_full_metric_key", full_key), width=45 if compact else 1)
                 key.grid(row=0, column=0, sticky="ew", padx=4 if compact else 2,
-                         pady=2 if compact else (4, 0))
+                         pady=2 if compact else (3, 0))
                 value.grid(row=0 if compact else 1, column=1 if compact else 0, sticky="ew",
-                           padx=4 if compact else 2, pady=2 if compact else (1, 4))
+                           padx=4 if compact else 2, pady=2 if compact else (1, 3))
             for fields in self._preview_level_cards:
                 for label in fields:
                     label.grid_configure(padx=4 if compact else 9)
+            # CTk defers native font/geometry updates after a mode or DPI
+            # change. Re-measure once those rows have their new positions.
+            pages.after(100, self._layout_preview_pages)
             for callback in ("_fit_order_preview_header", "_fit_phase2_row", "_fit_protect_preview"):
                 fit = getattr(self, callback, None)
                 if callable(fit):
@@ -1642,10 +1842,10 @@ class DashboardPanelsMixin:
             return str(notice["hint"])
         reason = str(self.preview_status_reason.cget("text") or "")
         manual_feedback = getattr(self, "_preview_manual_feedback", {})
-        if reason and reason == manual_feedback.get("reason"):
+        if reason and reason == short_order_reason(str(manual_feedback.get("reason") or "")):
             return str(manual_feedback.get("hint") or reason)
         feedback = getattr(self, "_preview_auto_feedback", {})
-        if reason == feedback.get("reason"):
+        if reason == short_order_reason(str(feedback.get("reason") or "")):
             return str(feedback.get("hint") or reason)
         return reason or "Chờ tính preview; chưa gửi lệnh."
 
@@ -1668,13 +1868,48 @@ class DashboardPanelsMixin:
         status_text = str(details.get("status_text") or "")
         if decision.get("reason") == "BUY_WINDOW_WAIT":
             status_text = f"Có tín hiệu; chờ từ {window.get('start') or 'giờ mua đã cài'} và kiểm tra lại điều kiện."
-        elif not decision:
-            status_text = "Chưa có quyết định mới."
+        elif not decision.get("reason") and not status_text:
+            status_text = getattr(self, "_preview_rule_wait_hint", "") or "Chưa có quyết định mới."
         return "\n".join(filter(None, (
+            getattr(self, "_preview_rule_reason_full", ""),
             status_text,
             "BUY cần BOT ON, đủ vốn và OTP REAL.",
             "Lệnh gửi/khớp: xem bảng lệnh.",
         )))
+
+    def _fit_rule_reason(self) -> None:
+        """One visible status line; full position/decision details stay in the hint."""
+        from .ui_compat import NativeFontMetrics
+        label = self.preview_rule_reason
+        if label.winfo_width() <= 1:
+            return
+        text = getattr(self, "_preview_rule_reason_full", str(label.cget("text"))).splitlines()[0]
+        label.configure(text=text)
+        font = NativeFontMetrics(label, label._label.cget("font"))
+        available = max(0, label.winfo_width() - 16 * label._get_widget_scaling())
+        if font.measure(text) > available:
+            while text and font.measure(text + "…") > available:
+                text = text[:-1]
+            label.configure(text=text.rstrip() + "…")
+
+    @staticmethod
+    def _rule_preview_wait_status(status: dict[str, Any], symbol: str) -> tuple[str, str]:
+        """Explain missing decisions using the existing price guard, without evaluating a rule."""
+        phases = status.get("symbol_phases") or {}
+        phase = str(phases.get(symbol) or status.get("market_status") or "").upper()
+        tick = (status.get("ticks") or {}).get(symbol)
+        if phase in {"ATO", "OPEN", "CONTINUOUS", "ATC"}:
+            health = quote_diagnostics(tick, symbol)
+            if not health["valid"]:
+                return "CHỜ GIÁ HỢP LỆ", (
+                    f"{symbol}: {health['reason_text']}\n"
+                    "Chưa có quyết định mới; daemon chờ giá khớp lệnh hợp lệ. "
+                    "WS OK chỉ xác nhận kết nối, không bảo đảm giá hợp lệ."
+                )
+        return "CHỜ QUYẾT ĐỊNH", (
+            f"Chưa nhận quyết định của daemon cho {symbol} ở sổ đang xem.\n"
+            "EMA/RSI/ATR có thể lấy từ nến lưu để tham khảo; chưa phải quyết định giao dịch mới."
+        )
 
     def _health_hint_status(self) -> dict[str, Any]:
         bridge = getattr(self, "bridge", None)
@@ -1708,9 +1943,13 @@ class DashboardPanelsMixin:
             state = "Ngoài phiên: giá chỉ để xem, không đánh giá chậm."
         else:
             state = "HỢP LỆ" if details["valid"] else f"BỊ LOẠI: {details['reason_text']}"
+        selected = market_display_quote(self, symbol, status)
+        selected_hint = (f"Giá MARKET/định giá {_display_price(selected['price'])}: {quote_time_hint(selected)}\n"
+                         if selected else "Giá MARKET/định giá: CHỜ GIÁ KHỚP HỢP LỆ.\n")
         return (
             f"{symbol} · nguồn: {source} · nhận {received}\n"
-            f"{state} · {age_text} · hạn {details['max_age_seconds']:g}s trong phiên."
+            f"{state} · {age_text} · hạn {details['max_age_seconds']:g}s trong phiên.\n"
+            + selected_hint
         )
 
     def _api_health_preview_hint(self) -> str:
@@ -1747,6 +1986,20 @@ class DashboardPanelsMixin:
         for origin, rest in (("UI", ui_rest or {}), ("DAEMON", daemon_rest)):
             if not isinstance(rest, dict):
                 continue
+            for row in secdef_failures(rest):
+                stamp = _number(row.get("last_request_at"))
+                clock = datetime.fromtimestamp(stamp, VN_TZ).strftime("%d/%m %H:%M:%S") if stamp > 0 else "chưa có"
+                age = row.get("cache_age_seconds")
+                cache = f"{age:g}s tại lần đọc" if isinstance(age, (int, float)) else "không dùng"
+                failures.append(
+                    f"{origin} · {secdef_failure_summary(row, secrets=secrets)}\n"
+                    f"Lần đọc: {clock} · {_number(row.get('last_latency_ms')):g}ms · cache: {cache}."
+                )
+            for row in ohlc_failures(rest):
+                failures.append(safe_detail(
+                    f"{origin} · {row.get('endpoint', 'GET /price/ohlc')} · {row.get('symbol', '')} {row.get('resolution', '')}"
+                    f" · HTTP {row.get('status', 0)} · {row.get('error', '')}", secrets=secrets,
+                ))
             last_status = rest.get("last_status")
             if int(rest.get("total_requests", 0) or 0) > 0 and (
                 not isinstance(last_status, (int, float)) or not 200 <= last_status < 300
@@ -1817,9 +2070,9 @@ class DashboardPanelsMixin:
         def copy():
             self.clipboard_clear()
             self.clipboard_append(text)
-        ctk.CTkButton(controls, text="MỞ LOG", width=110, command=open_logs).grid(row=0, column=0, sticky="w")
-        ctk.CTkButton(controls, text="SAO CHÉP", width=110, command=copy).grid(row=0, column=1, padx=8)
-        ctk.CTkButton(controls, text="ĐÓNG", width=100, command=top.destroy).grid(row=0, column=2)
+        ctk.CTkButton(controls, text="MỞ LOG", width=110, command=open_logs, text_color="#FFFFFF").grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(controls, text="SAO CHÉP", width=110, command=copy, text_color="#FFFFFF").grid(row=0, column=1, padx=8)
+        ctk.CTkButton(controls, text="ĐÓNG", width=100, command=top.destroy, text_color="#FFFFFF").grid(row=0, column=2)
         top.bind("<Escape>", lambda _event: top.destroy())
 
     def _copy_api_health_hint(self, _event: Any = None) -> None:
@@ -1840,7 +2093,8 @@ class DashboardPanelsMixin:
         money = getattr(self, "_preview_ticket_money", {})
         if money.get("fee") is None:
             return "Chưa có giá/khối lượng hoặc phí DNSE; dấu — không phải miễn phí."
-        return f"Phí mua {money['fee']:,.0f} đ đã nằm trong VỐN + PHÍ; không cộng lần nữa. Không gồm phí/thuế bán."
+        basis = "Tham khảo 100 CP, chưa được đặt. " if money.get("reference_quantity") else ""
+        return basis + f"Phí mua {money['fee']:,.0f} đ đã nằm trong VỐN + PHÍ; không cộng lần nữa. Không gồm phí/thuế bán."
 
     def _auto_quantity_hint(self) -> str:
         feedback = (getattr(self, "_preview_manual_feedback", {}) if self.quantity.get().strip()
@@ -1873,17 +2127,40 @@ class DashboardPanelsMixin:
         if (details.get("updated_at") or decision.get("timestamp")) and not decision_is_fresh(decision, symbol, mode):
             details = {}  # A stopped daemon must not pin old EMA/RSI over newer preview bars.
         params = StaticRuleParameters.from_dict(self.settings.rule_parameters)
+        reset_reader = getattr(self, "_whipsaw_reset_preview", None)
+        reset = reset_reader(symbol, mode) if callable(reset_reader) else {}
+        reset_loaded = reset is not None and not reset.get("error")
+        self._preview_whipsaw_reset_error = bool(reset and reset.get("error"))
+        active_reset = whipsaw_reset_profile(reset, params.buy_ema_fast, params.buy_ema_slow)
+        details["whipsaw_reset_record"] = reset or {}
         expected_periods = {
             "buy_ema_fast_period": params.buy_ema_fast, "buy_ema_slow_period": params.buy_ema_slow,
             "sell_ema_fast_period": params.sell_ema_fast, "sell_ema_slow_period": params.sell_ema_slow,
             "rsi_period": params.rsi_period,
         }
         indicators = dict(details.get("indicators") or {}) if isinstance(details.get("indicators"), dict) else {}
+        whipsaw_checks = details.get("entry_checks") or {}
+        if (any(indicators.get(key, expected_periods[key]) != expected_periods[key]
+                for key in ("buy_ema_fast_period", "buy_ema_slow_period"))
+                or any(whipsaw_checks.get(key, value) != value for key, value in (
+                    ("whipsaw_window", params.whipsaw_x), ("whipsaw_limit", params.whipsaw_n),
+                    ("whipsaw_enabled", params.whipsaw_enabled),
+                    ("buy_signal_use_ema", params.buy_signal_use_ema)))
+                or (reset_loaded and whipsaw_checks.get("whipsaw_reset_id", "") != active_reset.get("id", ""))):
+            details["entry_checks"] = {key: value for key, value in whipsaw_checks.items()
+                                       if not key.startswith("whipsaw_")}
         if any(indicators.get(key, value) != value for key, value in expected_periods.items()):
             indicators = {}  # Do not show a previous settings generation.
+        sample_at = timestamp_value(indicators.get("indicator_observed_at"))
+        if details.get("indicator_interval") == "TICK" and sample_at and not -2 <= time.time() - sample_at <= MAX_DECISION_AGE:
+            indicators = {}  # A fresh poll timestamp cannot make an old tick sample current.
         source = "DECISION" if indicators else "MISSING"
         asof = indicators.get("indicator_observed_at") or details.get("updated_at", "")
+        sample_price = finite(indicators.get("indicator_price"))
+        interval = str(details.get("indicator_interval") or self.settings.realtime_indicator_interval)
+        live_preview_tick = None
         rows = []
+        whipsaw_rows = []
         today = market_now().date()
         if getattr(self, "_preview_bars_symbol", "") == symbol:
             for raw in getattr(self, "_preview_bars", []):
@@ -1904,19 +2181,23 @@ class DashboardPanelsMixin:
                 tick = (status.get("ticks") or {}).get(symbol) or {}
                 if (not tick.get("frozen") and quote_is_fresh(tick, symbol)
                         and (status.get("symbol_phases") or {}).get(symbol) in {"ATO", "OPEN", "ATC"}):
-                    working = merge_tick_into_daily_bars(rows, tick)
+                    working = merge_tick_into_daily_bars(rows, tick, now=market_now())
+                    live_preview_tick = tick
             else:
                 working = completed
+            whipsaw_rows = working if live_preview_tick else completed
             calculated = indicator_snapshot(
                 working, params.buy_ema_fast, params.buy_ema_slow, params.rsi_period,
                 sell_fast=params.sell_ema_fast, sell_slow=params.sell_ema_slow,
             )
-            if not indicators or any(indicators.get(key) is None for key in (
-                "buy_ema_fast", "buy_ema_slow", "sell_ema_fast", "sell_ema_slow", "rsi",
-            )):
-                indicators = {**calculated, **{key: value for key, value in indicators.items() if value is not None}}
+            if not indicators:
+                # A snapshot is atomic: never combine old broker EMA values
+                # with RSI/EMA calculated at a different price or sample time.
+                indicators = dict(calculated)
                 source = "DAILY_PREVIEW"
-                asof = datetime.fromtimestamp(float(working[-1]["time"]), VN_TZ).strftime("%Y-%m-%d %H:%M") if working else ""
+                asof = (live_preview_tick.get("received_at", live_preview_tick.get("timestamp")) if live_preview_tick else
+                        working[-1]["time"] if working else "")
+                sample_price = finite(working[-1].get("close")) if working else None
             if len(completed) >= 14:
                 cached_value, cached_pct = average_true_range_snapshot(completed)
                 reported_pct = _number(details.get("atr14_daily_pct"))
@@ -1925,6 +2206,31 @@ class DashboardPanelsMixin:
                     details["atr14_daily_asof"] = completed[-1]["time"]
                 elif _number(details.get("atr14_daily_value")) <= 0 and math.isclose(reported_pct, cached_pct, rel_tol=1e-6):
                     details["atr14_daily_value"] = cached_value
+        values = closes(whipsaw_rows)
+        required = params.whipsaw_x + max(params.buy_ema_fast, params.buy_ema_slow)
+        ready = len(values) >= required and all(math.isfinite(value) for value in values)
+        counted = whipsaw_snapshot(whipsaw_rows, params.buy_ema_fast, params.buy_ema_slow,
+                                  params.whipsaw_x, reset=reset) if ready else {}
+        if (details.get("entry_checks") or {}).get("whipsaw_crossovers") is None:
+            # WHIPSAW is a daily-series statistic, not a fresh BUY decision.
+            # Keep this evidence outside entry_checks so preview cannot approve an order.
+            details["whipsaw_preview"] = {
+                **counted,
+                "ready": ready or not params.buy_signal_use_ema,
+                "crossovers": counted.get("whipsaw_crossovers")
+                    if params.buy_signal_use_ema else 0,
+                "source": "QUOTE" if live_preview_tick else "CLOSED",
+                "asof": (live_preview_tick.get("received_at", live_preview_tick.get("timestamp"))
+                         if live_preview_tick else whipsaw_rows[-1]["time"] if whipsaw_rows else ""),
+                "bars": len(values), "required_bars": required,
+                "pair": f"{params.buy_ema_fast}/{params.buy_ema_slow}",
+            }
+        self._preview_whipsaw_candidate = {
+            "key": whipsaw_preview_key(symbol, mode, self.settings.rule_parameters),
+            "rows": whipsaw_rows, "reset_id": (reset or {}).get("id", ""),
+            "reset_loaded": reset_loaded, "checked_at": time.monotonic(),
+            "ready": ready, "count": counted.get("whipsaw_crossovers"),
+        }
         details["indicators"] = {**expected_periods, **indicators}
         if source != "DECISION":
             details.pop("ema_cross", None)  # A price-only fallback cannot prove an observed crossing.
@@ -1935,11 +2241,15 @@ class DashboardPanelsMixin:
         # The displayed decision may be stale after the market closes. Prefer
         # the newest book-local durable memory, including a newer watch reset.
         candidates = (current_memory, saved_cross)
+        matching = [row for row in candidates if row and row.get("profile") in {None, "", profile}]
         memory = max(
-            (row for row in candidates if row and row.get("profile") in {None, "", profile}),
+            matching or [row for row in candidates if row],
             key=lambda row: finite(row.get("observed_at_epoch")) or finite(row.get("started_at_epoch")) or 0,
             default={},
         )
+        if memory and memory.get("profile") not in {None, "", profile}:
+            from ..rules.ema_memory import reprofile_memory
+            memory = reprofile_memory(memory, profile, market_now())
         if memory.get("tracking_version") == 2:
             from ..rules.ema_memory import refresh_memory
             details["ema_memory_preview_source"] = dict(memory)
@@ -1966,9 +2276,31 @@ class DashboardPanelsMixin:
         details["dynamic_start_pct"] = atr * params.normal_atr_activation_multiplier if params.normal_atr_activation_enabled else 0.0
         details["dynamic_trail_pct"] = atr * params.normal_atr_multiplier if params.normal_atr_trail_enabled else 0.0
         self._preview_indicator_source = {"symbol": symbol, "source": source, "asof": asof,
+                                          "price": sample_price, "interval": interval,
+                                          "live_preview": bool(source == "DAILY_PREVIEW" and live_preview_tick),
                                           "signal_ready": indicators.get("signal_ready"),
                                           "atr_asof": details.get("atr14_daily_asof", "")}
         return details
+
+    def _indicator_sample_caption(self) -> str:
+        sample = getattr(self, "_preview_indicator_source", {})
+        if sample.get("source", "MISSING") == "MISSING":
+            return "CHỜ MẪU EMA/RSI"
+        stamp = timestamp_value(sample.get("asof"))
+        clock = "CHƯA CÓ GIỜ MẪU"
+        if stamp > 0 and math.isfinite(stamp):
+            try:
+                at = datetime.fromtimestamp(stamp, VN_TZ)
+                clock = at.strftime("%H:%M:%S" if at.date() == market_now().date() else "%d/%m %H:%M:%S")
+            except (ValueError, OSError, OverflowError):
+                pass
+        if sample.get("source") == "DECISION":
+            label = "EMA/RSI của bot" if self.settings.signal_mode == "REALTIME" else "EMA/RSI của bot (nến đã đóng)"
+        else:
+            label = "THAM KHẢO GIÁ MỚI" if sample.get("live_preview") else "THAM KHẢO NẾN"
+        price = sample.get("price")
+        price_text = f"{_display_price(price)}đ" if price is not None and price > 0 else "CHƯA CÓ GIÁ MẪU"
+        return f"{label} · {clock} · {price_text}"
 
     def _last_closed_ema_preview(self, symbol, mode, params, saved_cross, rows) -> dict[str, Any]:
         profile = f"{params.buy_ema_fast}/{params.buy_ema_slow}"
@@ -2009,6 +2341,11 @@ class DashboardPanelsMixin:
             if params.get("buy_signal_require_ema_cross", True)
             else "BUY chỉ cần EMA nhanh > EMA chậm, không cần lần cắt."
         ) if params.get("buy_signal_use_ema", True) else "BUY không dùng điều kiện EMA."
+        sell_ema_rule = (
+            "E cũ: cần EMA SELL nhanh vừa cắt xuống chậm; với RECHECK, chờ cổ về có thể mất yêu cầu và phải đợi cắt lại."
+            if params.get("sell_signal_require_ema_cross", False)
+            else "E mới: EMA SELL nhanh đang dưới chậm là còn điều kiện thoát, kể cả chờ cổ về."
+        ) if params.get("sell_signal_use_ema", True) else "E không dùng điều kiện EMA."
         rsi_basis = (
             "RSI: phiên trước → phiên nay, không so với tick trước."
             if str(self.settings.signal_mode).upper() == "REALTIME"
@@ -2016,9 +2353,12 @@ class DashboardPanelsMixin:
         )
         basis = "cập nhật theo giá trong phiên" if str(self.settings.signal_mode).upper() == "REALTIME" else "chỉ dùng nến đã đóng"
         text = (
-            f"EMA 1D: {basis}.\n{buy_ema_rule}\n"
+            self._indicator_sample_caption() + "\n"
+            f"EMA 1D: {basis}.\n{buy_ema_rule}\n{sell_ema_rule}\n"
             f"{rsi_basis} BUY cần tăng, E cần giảm; bằng không đạt.\n"
             "Preview chỉ để xem, không tạo tín hiệu hoặc đặt lệnh."
+            "\nLịch sử giữ giá/chỉ báo lúc phát tín hiệu; preview dùng mẫu ghi trong thông tin này, có thể đã đổi chiều."
+            "\nGiá trên ô thị trường có thể mới hơn mẫu BOT. CẮT: ĐẠT chỉ là điều kiện EMA, chưa đủ điều kiện BUY."
         )
         if preview.get("signal_ready") is False:
             return text + "\nChờ mẫu phút; chỉ số nền 1D chưa dùng để BUY/E."
@@ -2033,31 +2373,42 @@ class DashboardPanelsMixin:
         params = self.settings.rule_parameters
         required = bool(params.get("buy_signal_use_ema", True)
                         and params.get("buy_signal_require_ema_cross", True))
+        preview_symbol = details.get("_preview_symbol") or (self.symbol.get() if hasattr(self, "symbol") else "")
+        preview_book = details.get("_preview_book") or (self.mode.get() if hasattr(self, "mode") else "")
+        bridge = getattr(self, "bridge", None)
+        bypass = bool(bridge and bridge.read_config().ema_cross_bypassed(preview_symbol, preview_book))
+        button = getattr(self, "preview_ema_override", None)
+        if button is not None:
+            button.configure(fg_color=COL_WARN if bypass else "#CBD5E1",
+                             text_color="#F1F5F9" if bypass else COL_TEXT,
+                             state="normal" if (required or bypass) and preview_symbol
+                             and not getattr(self, "_ema_override_busy", False) else "disabled")
+        self._preview_ema_override = bypass
+        required = required and not bypass
         self._preview_ema_details = details
         evidence = dict(details.get("ema_cross") or {})
         gate_evidence = evidence
         raw = dict(details.get("ema_memory_preview_source") or evidence)
         rule_mode = params.get("buy_ema_cross_mode", "VA")
-        view_mode = ("SESSIONS" if rule_mode == "VA" else "VA") if getattr(self, "_preview_ema_alternate", False) else rule_mode
-        tracking = raw.get("tracking_version") == 2
+        view_mode = getattr(self, "_ema_preview_view_mode", "SESSIONS")
         history_status = {}
         loader = getattr(self, "_alternate_ema_history", None)
-        if tracking and view_mode == "SESSIONS" and getattr(self, "_preview_ema_alternate", False) and callable(loader):
-            from .ema_history import with_history
+        if callable(loader):
             history_status = loader(raw)
-            raw = with_history(raw, history_status)
         self._preview_ema_history_status = history_status
+        tracking = raw.get("tracking_version") == 2 or bool(history_status.get("ready"))
         if tracking:
-            from ..rules.ema_memory import refresh_memory
-            if raw.get("cross_id") and not raw.get("cross_source"):
-                raw["cross_source"] = "LIVE"
-            evidence = refresh_memory(raw, now=market_now(), mode=view_mode,
-                                      sessions=int(params.get("buy_ema_cross_sessions", 3)),
-                                      exchange=raw.get("exchange") or "HOSE", holidays=self.settings.trading_holidays,
-                                      va_lookback_enabled=bool(params.get("buy_ema_va_lookback_enabled", False)))
-            if (view_mode == "SESSIONS" or (view_mode == "VA" and params.get("buy_ema_va_lookback_enabled"))) and raw.get("lookback_ready") is not True and raw.get("cross_source") != "LIVE":
-                evidence.update(ready=False, valid=False, state="UNKNOWN")
-            gate_evidence = dict(evidence)
+            from .ema_history import entry_evidence
+            from ..rules.business import StaticRuleParameters
+            marks = details.get("indicators") or {}
+            if finite(marks.get("buy_ema_fast")) is None or finite(marks.get("buy_ema_slow")) is None:
+                marks = history_status.get("indicators") or {}
+            selected_symbol = details.get("_preview_symbol") or (self.symbol.get() if hasattr(self, "symbol") else "")
+            gate_evidence = entry_evidence(raw, history_status, StaticRuleParameters.from_dict(params),
+                                          now=market_now(), exchange=raw.get("exchange") or
+                                          (self._symbol_exchange(selected_symbol) if hasattr(self, "_symbol_exchange") else "HOSE"),
+                                          holidays=self.settings.trading_holidays, indicators=marks)
+            evidence = dict(gate_evidence)
             if details.get("ema_cross_preview_closed"):
                 evidence["valid"] = False
                 if evidence["state"] in {"SESSION_ACTIVE", "WAIT_UP", "WAIT_DOWN"}:
@@ -2074,55 +2425,147 @@ class DashboardPanelsMixin:
         # Report the EMA prerequisite independently of the market being closed
         # and of the remaining RSI, money, bot and order-execution checks.
         gate_state = gate_evidence.get("state", "UNKNOWN")
+        from .ema_status import cross_order_status, preview_entry_context
+        queue, trades = getattr(self, "queue", None), getattr(self, "trade_state", None)
+        symbol, book = getattr(self, "symbol", None), getattr(self, "mode", None)
+        preview_symbol = details.get("_preview_symbol") or (symbol.get() if symbol else "")
+        preview_book = details.get("_preview_book") or (book.get() if book else "")
+        linkable = (gate_evidence.get("watch_id") and gate_evidence.get("cross_id")
+                    and gate_evidence.get("used_phase") != "FILLED")
+        orders = queue.list_all() if queue and linkable else ()
+        order_status = cross_order_status(
+            gate_evidence, symbol=preview_symbol, book=preview_book,
+            orders=orders, cycles=trades.list_cycles()
+            if trades and any(order.filled_quantity > 0 for order in orders) else ())
+        entry_context = preview_entry_context(self, preview_symbol, preview_book)
+        self._preview_ema_entry_context = entry_context
+        if entry_context:
+            order_status = entry_context
+        self._preview_ema_order_status = order_status
         if not required:
             gate_text, gate_color = "EMA CẮT: OFF", COL_MUTED
+        elif order_status:
+            gate_text = f"EMA CẮT: {order_status['label']}"
+            gate_color = COL_WARN if order_status["role"] == "wait" else COL_MUTED
         elif gate_state == "UNKNOWN":
-            gate_text, gate_color = "EMA CẮT: CHỜ", COL_MUTED
+            gate_text, gate_color = "EMA CẮT: THIẾU DỮ LIỆU", COL_MUTED
         else:
             allowed = (bool(gate_evidence.get("ready") and gate_evidence.get("valid")
                             and not gate_evidence.get("used") and gate_state == "SESSION_ACTIVE")
                        if tracking else role == "ok")
-            gate_text, gate_color = ("EMA CẮT: ĐẠT", COL_GREEN) if allowed else ("EMA CẮT: CHƯA ĐẠT", COL_WARN)
+            if allowed:
+                gate_text, gate_color = "EMA CẮT: ĐẠT", COL_GREEN
+            else:
+                # A historical count can stay high after the latest up-cross
+                # was consumed. Show why it is unavailable, independently of RSI.
+                state_text = {
+                    "WAIT_UP": "CHỜ LÊN",
+                    "WAIT_DOWN": "CHỜ XUỐNG",
+                    "EXPIRED": "HẾT HẠN",
+                }.get(gate_state, "CHỜ")
+                gate_text = f"EMA CẮT: {state_text}"
+                gate_color = COL_MUTED if gate_state == "SESSION_USED" else COL_WARN
+        from .ema_status import p2_entry_status, p2_scale_in_available
+        ema_ready = (not required or
+                     (bool(gate_evidence.get("ready") and gate_evidence.get("valid")
+                           and not gate_evidence.get("used") and gate_state == "SESSION_ACTIVE")
+                      if tracking else role == "ok"))
+        if bypass:
+            marks = details.get("indicators") or history_status.get("indicators") or {}
+            fast, slow = finite(marks.get("buy_ema_fast")), finite(marks.get("buy_ema_slow"))
+            ema_ready = not params.get("buy_signal_use_ema", True) or (fast is not None and slow is not None and fast > slow)
+            gate_text = "EMA CẮT: BỎ CẮT" if ema_ready else "EMA CẮT: BỎ CẮT · CHỜ EMA"
+        mark, status_role, self._preview_buy_availability_hint = p2_entry_status(
+            {**gate_evidence, "used": False} if bypass else gate_evidence,
+            details.get("entry_checks") or {}, order_status, ema_ready=ema_ready,
+        )
+        if bypass and mark != "=":
+            self._preview_buy_availability_hint = (
+                "Đang bỏ yêu cầu cắt lên; EMA nhanh > chậm đạt. BUY còn các điều kiện khác."
+                if ema_ready else "Đang bỏ yêu cầu cắt lên; chờ EMA nhanh > chậm và đủ dữ liệu.")
+        if p2_scale_in_available(details.get("entry_checks") or {}, order_status):
+            gate_text = "EMA CẮT: EMA ĐẠT · MUA THÊM" if mark == "✓" else "EMA CẮT: CHỜ MUA THÊM"
+        gate_color = {"ok": COL_GREEN, "down": COL_RED, "wait": COL_WARN}[status_role]
+        self.preview_ema_entry_gate.set_status_icon(mark, gate_color)
         self.preview_ema_entry_gate._viking_full_gate_text = gate_text
         self.preview_ema_entry_gate.configure(text=gate_text, text_color=gate_color)
         self._preview_ema_gate_evidence = gate_evidence
+        # The selected history window is always visible. Keep downloaded
+        # statistics separate from the active rule's crossing/consumption.
+        evidence = {**evidence, "_preview_signal_mode": self.settings.signal_mode}
+        evidence = {**evidence, "ema_history_preview": history_status} if history_status else evidence
         self._preview_ema_cross_evidence = (caption, evidence)
-        prior_sessions = (int(params.get("buy_ema_cross_sessions", 3))
-                          if view_mode == "SESSIONS" or params.get("buy_ema_va_lookback_enabled") else 0)
-        if tracking:
-            from .ema_history import view_counts
-            counts = view_counts(evidence, now=market_now(), prior_sessions=prior_sessions,
+        sessions = int(params.get("buy_ema_cross_sessions", 3))
+        prior_sessions = sessions if view_mode == "SESSIONS" else 0
+        total_crosses = None
+        counts = {"up": None, "down": None, "start": "", "end": ""}
+        if tracking or history_status.get("ready"):
+            from .ema_history import display_counts
+            count_evidence = {**evidence, "mode": "VA"} if view_mode == "VA" else evidence
+            counts = display_counts(count_evidence, now=market_now(), prior_sessions=prior_sessions,
                                  holidays=self.settings.trading_holidays)
-            if history_status and not history_status.get("ready"):
+            if prior_sessions and history_status and not history_status.get("ready"):
                 counts.update(up=None, down=None)
-            total_crosses = counts["up"] + counts["down"] if counts["up"] is not None else "—"
-            self.preview_rule_cross_counts.configure(
-                text=f"{total_crosses} CẮT · VA" if counts.get("retained") else f"{total_crosses} CẮT - {prior_sessions}P",
-                text_color={"ok": COL_GREEN, "wait": COL_WARN}.get(role, COL_MUTED),
-            )
+            total_crosses = counts["up"] + counts["down"] if counts["up"] is not None else None
             self.preview_rule_cross_counts.grid()
-        else:
-            self.preview_rule_cross_counts.configure(text=f"— CẮT - {prior_sessions}P", text_color=COL_MUTED)
-        title = (f"∞ VA+{int(params.get('buy_ema_cross_sessions', 3))}P" if params.get("buy_ema_va_lookback_enabled") else "∞ VA") if view_mode == "VA" else f"⏳ {int(params.get('buy_ema_cross_sessions', 3))}P"
-        self.preview_rule_cross_title.configure(text=title, text_color=COL_WARN if getattr(self, "_preview_ema_alternate", False) else COL_PREVIEW_TEXT)
-        from .ema_history import preview_info
+        position_text = entry_context["count"] if entry_context else "0 CP"
+        total_text = f"{total_crosses if total_crosses is not None else 0} LẦN CẮT"
+        self.preview_rule_cross_counts.configure(
+            text=f"{position_text} · {total_text}", text_color=COL_PREVIEW_TEXT,
+        )
+        self._preview_ema_view_counts = counts
+        from .ema_history import preview_window_title
+        title = preview_window_title(params, view_mode)
+        self.preview_rule_cross_title.configure(text=title, text_color=COL_PREVIEW_TEXT)
+        from .ema_history import preview_info, preview_scope, preview_anchor
+        scope, self._preview_ema_scope_hint = preview_scope(
+            evidence, counts, now=market_now(), view_mode=view_mode, sessions=sessions, history_status=history_status)
+        if title.startswith("LÙI "):
+            self._preview_ema_scope_hint = (
+                f"VA QUÉT TRƯỚC: hôm nay + {max(0, sessions - 1)} phiên giao dịch trước (X={sessions}).\n"
+                + self._preview_ema_scope_hint)
+        anchor, anchor_hint = preview_anchor(
+            evidence, now=market_now(), symbol=preview_symbol, book=preview_book,
+            cycles=getattr(self, "_account_trade_cycles", ()))
+        if anchor:
+            scope_start = scope.split(" · ", 1)[0]
+            if scope_start != anchor:
+                scope = f"{scope_start} · {anchor}"
+            self._preview_ema_scope_hint += "\n" + anchor_hint
+        self.preview_rule_cross_scope.configure(text=scope)
         information = dict(evidence)
         if not tracking and not information.get("cross_at"):
             saved = (details.get("buy_window") or {}).get("ema_cross") or {}
             if saved.get("crossed_up"):
                 information["cross_at"] = saved.get("cross_at")
-        text, info_role = preview_info(information, now=market_now(), mode=view_mode,
+        text, info_role = preview_info(information, now=market_now(), mode=rule_mode,
                                       sessions=int(params.get("buy_ema_cross_sessions", 3)),
                                       holidays=self.settings.trading_holidays, history_status=history_status)
+        if title.startswith("LÙI ") and text == f"ĐÃ QUÉT {sessions}P":
+            text = f"ĐÃ QUÉT · LÙI {max(0, sessions - 1)}P"
+        if order_status:
+            info_role = "muted"  # Historical crossing time is not a new BUY signal.
+        detail_color = {"ok": COL_GREEN, "down": COL_RED, "wait": COL_WARN}.get(info_role, COL_MUTED)
+        # A large arrow describes the latest crossing, independently of entry status.
+        direction = "↑" if text.startswith("LÊN ") else "↓" if text.startswith("XUỐNG ") else ""
+        if direction:
+            text = text.split(" ", 1)[1]
+        widget.set_status_icon(direction, COL_GREEN if direction == "↑" else COL_RED, size=20)
         widget._viking_full_detail_text = widget._viking_compact_detail_text = text
-        widget.configure(text=text, text_color={"ok": COL_GREEN, "down": COL_RED,
-                                               "wait": COL_WARN}.get(info_role, COL_MUTED))
+        widget.configure(text=text, text_color=detail_color)
         fit = getattr(self, "_fit_phase2_row", None)
         if callable(fit) and widget.master.winfo_width() > 1:
             fit()
 
     def _swap_ema_preview(self) -> None:
-        self._preview_ema_alternate = not getattr(self, "_preview_ema_alternate", False)
+        # Refresh prices only; selecting the trading mode belongs to RULE.
+        cache = getattr(self, "_ema_history_views", None)
+        if cache is not None:
+            cache.clear()
+        self._render_ema_cross_preview(getattr(self, "_preview_ema_details", {}))
+
+    def _toggle_ema_preview_view(self) -> None:
+        self._ema_preview_view_mode = "VA" if getattr(self, "_ema_preview_view_mode", "SESSIONS") == "SESSIONS" else "SESSIONS"
         self._render_ema_cross_preview(getattr(self, "_preview_ema_details", {}))
 
     def _ema_entry_gate_hint(self) -> str:
@@ -2134,12 +2577,23 @@ class DashboardPanelsMixin:
         if fast is None or slow is None:
             initial = "Chưa có mẫu đầu đã lưu."
         elif fast < slow:
-            initial = f"Mẫu đầu: {pair[0]} < {pair[1]}. Chỉ cần một lần cắt lên."
+            initial = f"Mẫu đầu: {pair[0]} < {pair[1]}."
         elif fast > slow:
-            initial = f"Mẫu đầu: {pair[0]} > {pair[1]}. Chưa có lần cắt: chờ xuống rồi lên."
+            initial = f"Mẫu đầu: {pair[0]} > {pair[1]}."
         else:
             initial = "Mẫu đầu bằng nhau: chưa tính là giao cắt."
-        return initial + "\nĐẠT chỉ là điều kiện EMA; BUY còn RSI, giờ mua và vốn."
+        state = evidence.get("state", "UNKNOWN")
+        current = getattr(self, "_preview_ema_order_status", {}).get("hint") or {
+            "SESSION_ACTIVE": "Lần cắt lên còn hiệu lực, chưa dùng.",
+            "WAIT_UP": f"Chờ {pair[0]} cắt lên {pair[1]}.",
+            "WAIT_DOWN": "Chưa có cắt lên hợp lệ; chờ xuống rồi lên.",
+            "EXPIRED": "Lần cắt lên hết hạn; cần lần cắt lên mới.",
+        }.get(state, "Chưa đủ dữ liệu xác nhận cắt lên.")
+        if state == "SESSION_USED":
+            order_id = evidence.get("used_order_id")
+            current += (f"\n{evidence.get('used_side', 'BUY')} #{order_id[:8]} · {evidence.get('used_at', '—')}." if order_id else
+                        "\nBản ghi cũ chưa lưu ID/giờ BUY đã dùng lần cắt này.")
+        return current + "\n" + initial + "\nĐẠT chỉ là điều kiện EMA; BUY còn RSI, giờ mua và vốn."
 
     def _ema_cross_hint(self) -> str:
         """Explain the counter and entry condition only from the explicit help icon."""
@@ -2148,51 +2602,76 @@ class DashboardPanelsMixin:
         params = self.settings.rule_parameters
         fast, slow = params.get("buy_ema_fast", 3), params.get("buy_ema_slow", 6)
         state = evidence.get("state", "UNKNOWN")
-        condition = {
+        condition = getattr(self, "_preview_ema_order_status", {}).get("hint") or {
             "WAIT_UP": f"Chờ EMA{fast} cắt từ dưới lên trên EMA{slow}.",
             "WAIT_DOWN": "Đang ở trên, chưa có cắt lên: chờ xuống rồi lên.",
             "SESSION_ACTIVE": "Cắt lên đạt; BUY còn RSI, giờ mua và vốn.",
-            "SESSION_USED": "Lần cắt lên đã dùng; cần lần cắt lên mới.",
             "EXPIRED": "Lần cắt lên hết hạn; cần lần cắt lên mới.",
         }.get(state, "Chưa đủ dữ liệu xác nhận cắt lên.")
         if evidence.get("tracking_version") != 2:
             condition = getattr(self, "_preview_ema_cross_evidence", (condition, {}))[0].removeprefix("CẮT EMA · ")
         if not (params.get("buy_signal_use_ema", True) and params.get("buy_signal_require_ema_cross", True)):
             condition = "Điều kiện chờ EMA cắt lên đang OFF."
-        from .ema_history import watch_started
+        if getattr(self, "_preview_ema_override", False):
+            condition = "BỎ CẮT đang ON cho mã/sổ này; vẫn cần EMA nhanh > chậm. Bấm lại để theo RULE."
+        from .ema_history import latest_cross, watch_started
+        from .ema_status import ENTRY_STATUS_HELP
+        availability = getattr(self, "_preview_buy_availability_hint", "")
+        status_help = (availability + "\n\n" if availability else "") + ENTRY_STATUS_HELP
         admitted = watch_started(evidence, now=market_now())
         started = f"\nTheo dõi từ {admitted:%d/%m %H:%M}." if admitted else ""
-        return f"{lines[0]}\n{condition}\n{lines[-1]}{started}"
+        displayed = getattr(self, "_preview_ema_cross_evidence", ("", evidence))[1]
+        event = latest_cross(displayed, now=market_now())
+        last_cross = (f"Lần cắt gần nhất: {'LÊN' if event['direction'] == 'UP' else 'XUỐNG'} "
+                      f"{datetime.fromisoformat(event['at']):%d/%m/%Y %H:%M:%S}." if event else
+                      "Chưa ghi nhận ngày giờ lần cắt gần nhất; không suy từ dấu >/< hiện tại.")
+        context = getattr(self, "_preview_ema_entry_context", {})
+        if context:
+            return (f"{context['hint']}\n{last_cross}\n\n{status_help}\n\nLịch sử EMA tham khảo:\n{lines[0]}"
+                    f"\n{getattr(self, '_preview_ema_scope_hint', '')}"
+                    f"\nSố CẮT cộng cả lên và xuống; không phải số tín hiệu BUY còn hiệu lực.{started}")
+        return (f"{lines[0]}\nSố CẮT cộng cả lên và xuống; không phải số tín hiệu BUY còn hiệu lực."
+                f"\n{getattr(self, '_preview_ema_scope_hint', '')}"
+                f"\n{condition}\n{last_cross}\n{lines[-1]}{started}\n\n{status_help}")
 
     def _ema_memory_preview_hint(self) -> str:
-        from .ema_history import view_counts
+        from .ema_history import display_counts
         _caption, evidence = getattr(self, "_preview_ema_cross_evidence", ("", {}))
         active = self.settings.rule_parameters.get("buy_ema_cross_mode", "VA")
-        mode = evidence.get("mode", active)
+        mode = active
+        view_mode = getattr(self, "_ema_preview_view_mode", "SESSIONS")
         sessions = int(self.settings.rule_parameters.get("buy_ema_cross_sessions", 3))
-        scan = sessions if mode == "SESSIONS" or self.settings.rule_parameters.get("buy_ema_va_lookback_enabled") else 0
-        counts = view_counts(evidence, now=market_now(), prior_sessions=scan,
+        scan = sessions if view_mode == "SESSIONS" else 0
+        count_evidence = {**evidence, "mode": "VA"} if view_mode == "VA" else evidence
+        counts = display_counts(count_evidence, now=market_now(), prior_sessions=scan,
                              holidays=self.settings.trading_holidays)
-        period = ((f"{counts['start']} → {counts['end']}" if counts['start'] else "Chưa đủ lịch phiên")
-                  if scan else "Từ lúc theo dõi mã (VA)")
+        period = f"{counts['start']} → {counts['end']}" if counts['start'] else "Chưa đủ lịch phiên"
         counted = (f"{period}: {counts['up']} lên + {counts['down']} xuống."
-                   if counts["up"] is not None else f"{period}: chưa đủ dữ liệu để đếm.")
+                   if counts["up"] is not None else
+                   f"{period}: chưa đủ dữ liệu đếm; không phải 0 lần cắt.")
         if counts["partial"]:
             counted += f" Đếm từ {str(counts['from'])[11:16]}."
-        if counts.get("retained"):
-            from ..rules.ema_memory import memory_day_counts
-            daily = memory_day_counts(evidence, now=market_now())
-            if daily["up"] is not None:
-                counted += f"\nHôm nay: {daily['up']} lên + {daily['down']} xuống."
+        from ..rules.ema_memory import memory_day_counts
+        daily = memory_day_counts(evidence, now=market_now())
+        if (history_day := (getattr(self, "_preview_ema_history_status", {}).get("count_days") or {}).get(
+                market_now().date().isoformat())):
+            daily = history_day
+        if daily["up"] is not None:
+            counted += f"\nHôm nay: {daily['up']} lên + {daily['down']} xuống."
         history_status = getattr(self, "_preview_ema_history_status", {})
-        if history_status.get("pending"):
-            counted = f"Đang tải lịch sử {scan} phiên trước."
-        elif history_status and not history_status.get("ready"):
+        if scan and history_status.get("pending"):
+            counted = f"Đang tải lịch sử {scan} phiên gần nhất."
+        elif scan and history_status and not history_status.get("ready"):
             counted = {
                 "CONNECTION": "Cần kết nối DNSE để tải lịch sử.",
                 "DAILY_HISTORY": "Chưa đủ nến ngày nền để tính EMA; thử lại sau 60 giây.",
                 "CALENDAR": "Chưa đủ lịch phiên để quét.",
             }.get(history_status.get("issue"), "API lịch sử chưa sẵn sàng; thử lại sau 60 giây.")
+        elif scan and history_status.get("ready"):
+            sample_kind = "nến ngày" if history_status.get("sample_mode") == "CLOSED" else "mẫu phút"
+            counted += (f"\nĐã quét {scan} phiên gần nhất: {history_status.get('start')} → {history_status.get('end')}."
+                        f"\nDNSE: {history_status.get('samples', '—')} {sample_kind}; "
+                        f"{history_status.get('api_requests', '—')} lượt API lần tải này; phần đã có dùng cache.")
         when = str(evidence.get("cross_at") or "")
         remembered = f" {when[8:10]}/{when[5:7]}" if len(when) >= 10 else ""
         if mode == "SESSIONS":
@@ -2201,10 +2680,11 @@ class DashboardPanelsMixin:
             policy = (f"Còn {evidence.get('remaining_sessions', 0)}/{sessions}P; hạn {deadline:%d/%m %H:%M}, gồm phiên cắt."
                       if deadline else f"Cắt lên có hiệu lực {sessions} phiên, tính cả phiên cắt.")
         else:
-            policy = f"VA: nhớ lần cắt lên{remembered} tới khi dùng."
-        history = (f"{scan}P: hôm nay + {scan} phiên trước; bỏ ngày nghỉ." if scan else
-                   "VA: đếm các lần cắt đã quan sát từ lúc theo dõi, giữ qua ngày và restart.")
-        return f"{counted}\n{history}\n{policy} ⇄ chỉ đổi góc xem."
+            policy = f"VA: nhớ lần cắt lên{remembered} tới khi dùng, giữ qua ngày và restart."
+        history = (f"{scan}P: {scan} phiên gần nhất, gồm phiên hiện tại khi đã mở; bỏ ngày nghỉ. Tải để xem ở cả VA và X PHIÊN."
+                   if scan else "VA: tổng cắt từ khi theo dõi, giữ số hiển thị qua BUY; không suy tổng từ một mốc cắt cũ.")
+        return (f"{counted}\n{history}\nRULE: {'VA' if active == 'VA' else f'{sessions} PHIÊN'} · {policy}"
+                " ⇄ chỉ đổi góc xem, ↻ chỉ tải lại dữ liệu; mode giao dịch đổi trong RULE.")
 
     def _atr_preview_hint(self) -> str:
         from datetime import datetime
@@ -2270,9 +2750,49 @@ class DashboardPanelsMixin:
 
     def _whipsaw_preview_hint(self) -> str:
         summary = getattr(self, "_preview_whipsaw_summary", "WHIPSAW: chờ dữ liệu")
-        return (f"{summary}.\n"
+        losses = getattr(self, "_preview_loss_summary", "Chuỗi lệnh lỗ: chưa có dữ liệu")
+        evidence = getattr(self, "_preview_whipsaw_evidence", {})
+        reset_after = getattr(self, "_preview_whipsaw_reset_after", "")
+        source_hint = ""
+        if evidence.get("ready"):
+            at = timestamp_value(evidence.get("asof"))
+            clock = datetime.fromtimestamp(at, VN_TZ).strftime("%d/%m/%Y %H:%M:%S") if at else "chưa có mốc"
+            origin = "nến đã đóng" if evidence.get("source") == "CLOSED" else "nến ngày + giá mới hợp lệ"
+            source_hint = (f"Tính lại tham khảo từ {origin}, EMA BUY {evidence.get('pair')}; mốc {clock}.\n"
+                           "Không cấp tín hiệu BUY/E hoặc thay kiểm tra giá mới của bot.\n")
+        elif evidence:
+            source_hint = f"Có {evidence.get('bars', 0)} nến; cần ít nhất {evidence.get('required_bars', '--')} nến gồm nền EMA và cửa sổ đếm.\n"
+        reset_hint = (f"Đã mở thủ công: bỏ các lần cắt đến hết {reset_after}, đếm từ phiên sau.\n" if reset_after else "")
+        if getattr(self, "_preview_whipsaw_reset_error", False):
+            reset_hint += "Chưa đọc được mốc mở WHIPSAW; nút MỞ tạm vô hiệu và sẽ thử đọc lại.\n"
+        return (f"{summary}.\n" + source_hint + reset_hint +
                 "Số lần cắt / ngưỡng khóa BUY; đếm giữa nến ngày, không cộng từng tick VA.\n"
-                "LỖ: chuỗi lỗ / ngưỡng khóa. SELL vẫn hoạt động.")
+                f"{losses}.\n"
+                "Chuỗi lệnh lỗ liên tiếp / ngưỡng khóa BUY mới; SELL vẫn theo cấu hình riêng.\n"
+                "-- là chưa nhận số liệu của sổ đang xem, không phải 0.\n"
+                "THIẾU NẾN: chưa có đủ lịch sử ngày để tính, không phải chờ thêm lần giao cắt.\n"
+                "MỞ tại ô WHIPSAW chỉ reset WHIPSAW đúng mã/sổ; nút MỞ ô LỖ chỉ mở chuỗi lỗ.")
+
+    def _render_loss_lock_preview(self, symbol: str) -> None:
+        key = loss_lock_key(symbol, self.mode.get(), self.settings.rule_parameters)
+        reader = getattr(self, "_loss_lock_preview", None)
+        status = reader(key[0], key[1]) if callable(reader) else None
+        text, hint, locked = loss_lock_caption(status, key, now=time.time())
+        self._loss_preview_display_key = key
+        self._loss_preview_hint = hint
+        role = "LOCK" if locked else "WAIT" if (
+            status is None or status.get("error") or status.get("streak", 0) > 0) else "OK"
+        background, border, foreground = _P3_GUARD_COLORS[role]
+        self.preview_loss_label.configure(text=text, text_color=foreground)
+        card = getattr(self, "preview_loss_card", None)
+        if card is not None:
+            card.configure(fg_color=background, border_color=border)
+        fit_label_text(self.preview_loss_label, base_font=("Segoe UI", 11), minimum_size=8)
+        self.preview_loss_unlock.configure(
+            state="normal" if locked and not getattr(self, "_loss_unlock_busy", False) else "disabled",
+            fg_color="#2563EB" if locked else "#E2E8F0",
+            border_color="#3B82F6" if locked else "#CBD5E1",
+        )
 
     def _protect_preview_hint(self) -> str:
         preview = getattr(self, "_preview_protect_prices", {})
@@ -2331,7 +2851,8 @@ class DashboardPanelsMixin:
             enabled = "NORMAL" in (details.get("em_modes") or [])
             mfe = finite(details.get("normal_mfe_pct", details.get("peak_profit_pct")))
         store = getattr(self, "trade_state", None)
-        active = store.active_for(symbol, self.mode.get()) if store is not None else None
+        active = (store.get(str(details["trade_id"])) if store is not None and details.get("trade_id") else
+                  store.active_for(symbol, self.mode.get()) if store is not None else None)
         paused = details.get("auto_sell_enabled") is False or details.get("bot_trade_enabled") is False
         unverified = bool(details.get("protection_history_unverified"))
         if active and active.open_quantity > 0 and active.avg_entry_price > 0:
@@ -2375,14 +2896,19 @@ class DashboardPanelsMixin:
         policy = preview.get("policy", "ALERT")
         status = ("CHƯA CÓ CỔ" if quantity <= 0 else
                   "CÓ TÍN HIỆU THOÁT" if signal == "SELL" else "CHỜ TÍN HIỆU THOÁT")
-        behavior = ("tự gửi bán 100% phần còn lại khi có tín hiệu và đủ điều kiện lệnh."
+        pct = preview.get("sell_pct", 100.)
+        basis = "GỐC (KL đã mua khớp)" if preview.get("sell_basis") == "ORIGINAL" else "CÒN LẠI"
+        behavior = (f"tự gửi bán {pct:g}% theo {basis} khi có tín hiệu và đủ điều kiện lệnh."
                     if policy == "AUTO" else "chỉ báo tín hiệu, không đặt lệnh.")
         behavior = (f"{policy}: {behavior}" if enabled else
                     f"OFF: chỉ preview. Khi bật {policy}: {behavior}")
         return (
             f"E thoát theo EMA/RSI · giữ {quantity:,} CP · {status}.\n"
             f"Giá TT: {price_text}.\n"
-            f"{behavior}"
+            f"{behavior}\n"
+            + ("LẶP ON: chỉ bán tiếp khi E hết rồi xuất hiện lại." if preview.get("repeat_enabled", True) else
+               "LẶP OFF: mỗi lượt chỉ bán E một lần; lệnh bán dở vẫn được khớp tiếp.")
+            + "\nLàm tròn lô 100, tối thiểu 1 lô; không vượt CP còn giữ."
         )
 
     def _exit_preview_quantity(self, details: dict[str, Any], symbol: str) -> int:
@@ -2510,6 +3036,10 @@ class DashboardPanelsMixin:
         order_type = self.order_type.get().upper()
         live_price = float(getattr(self, "_current_tick_price", 0.0) or 0.0)
         tick = (status.get("ticks") or {}).get(symbol) or {}
+        if order_type == "MARKET":
+            selected = market_display_quote(self, symbol, status)
+            live_price = _price_unit(selected.get("price", 0))
+            tick = {**tick, **selected}
         preview_market_status = str(
             status.get("market_status", getattr(self, "_current_market_status", "")) or ""
         ).upper()
@@ -2567,7 +3097,7 @@ class DashboardPanelsMixin:
         preview_capital = gross
         money = self._ticket_money_preview(symbol, mode, order_type, quantity, entry_price, tick)
         estimated_fee = money["fee"]
-        fee_value = _compact_vnd(estimated_fee) if estimated_fee is not None else "—"
+        fee_value = _compact_vnd(estimated_fee) if estimated_fee is not None else "CHỜ" if money["gross"] > 0 else "—"
         working_dates = status.get("working_dates") or None
         phase, phase_label = market_phase(
             working_dates=working_dates,
@@ -2591,27 +3121,27 @@ class DashboardPanelsMixin:
         auto_waiting = auto_waiting and bool(symbol) and not price_error
 
         if auto_waiting or manual_waiting:
-            badge, badge_bg, badge_fg = "CHỜ", "#4A3B16", "#FFF3B0"
+            badge, badge_bg, badge_fg = "CHỜ", "#FEF3C7", "#92400E"
             reason, route = invalid_reason, "CHỜ"
         elif pending_block and not price_error and not quantity_error and bool(symbol):
-            badge, badge_bg, badge_fg = "BUY CHỜ", "#4A3B16", "#FFF3B0"
+            badge, badge_bg, badge_fg = "BUY CHỜ", "#FEF3C7", "#92400E"
             reason, route = auto_block_reason, "CHỜ"
         elif invalid_reason:
-            badge, badge_bg, badge_fg = "CHẶN" if manual_capital_reason else "LỖI", "#5A1E1E", "#FFCDD2"
+            badge, badge_bg, badge_fg = "CHẶN" if manual_capital_reason or auto_block_reason else "LỖI", "#FEE2E2", "#991B1B"
             reason = invalid_reason
             route = "CHẶN"
         elif auto_quantity:
             if forced_minimum:
-                badge, badge_bg, badge_fg = "AUTO 100", "#6B4A0B", "#FFF3B0"
+                badge, badge_bg, badge_fg = "AUTO 100", "#6B4A0B", "#92400E"
                 reason = (
                     f"AUTO 100 · {_compact_vnd(gross)} > {_compact_vnd(budget)}"
                 )
             else:
-                badge, badge_bg, badge_fg = "THEO VỐN", "#123F6B", "#D7ECFF"
+                badge, badge_bg, badge_fg = "THEO VỐN", "#DBEAFE", "#1E40AF"
                 reason = auto_block_reason or f"{quantity:,} CP · VỐN/MÃ {_compact_vnd(budget)}"
             route = "ĐẶT" if due else "CACHE"
         elif due and mode == "REAL" and not token_ready:
-            badge, badge_bg, badge_fg = "TOKEN", "#4A3B16", "#FFF3B0"
+            badge, badge_bg, badge_fg = "TOKEN", "#FEF3C7", "#92400E"
             reason = f"ĐẶT · {phase} · OTP"
             route = "ĐẶT"
         elif due:
@@ -2619,7 +3149,7 @@ class DashboardPanelsMixin:
             reason = f"ĐẶT · {phase}"
             route = "GỬI DNSE"
         else:
-            badge, badge_bg, badge_fg = "CACHE", "#4A3B16", "#FFF3B0"
+            badge, badge_bg, badge_fg = "CACHE", "#FEF3C7", "#92400E"
             reason = f"CACHE · {expected_phase}"
             route = "CACHE"
 
@@ -2627,9 +3157,11 @@ class DashboardPanelsMixin:
             invalid_reason, due, token_ready,
         )
         if auto_waiting or manual_waiting:
-            button_text, button_bg, button_hover, button_border = "CHỜ DỮ LIỆU", "#4A3B16", "#605020", COL_WARN
+            button_text, button_bg, button_hover, button_border = "CHỜ DỮ LIỆU", "#FEF3C7", "#FEF3C7", COL_WARN
         elif pending_block and not price_error and bool(symbol):
-            button_text, button_bg, button_hover, button_border = "BUY ĐANG CHỜ", "#4A3B16", "#605020", COL_WARN
+            button_text, button_bg, button_hover, button_border = "BUY ĐANG CHỜ", "#FEF3C7", "#FEF3C7", COL_WARN
+        elif auto_block_reason and quantity <= 0:
+            button_text = short_order_reason(auto_block_reason)
         self.execute_button.configure(
             text=button_text,
             fg_color=button_bg,
@@ -2647,8 +3179,11 @@ class DashboardPanelsMixin:
             or not market_active
             or bool(age is not None and age > 10.0)
         )
+        from ..rules.protection import sale_quantity
+        tp_quantity = sale_quantity(quantity, quantity,
+            float(self.settings.rule_parameters.get("take_profit_sell_pct", 100)) / 100, "ORIGINAL")
         tp_value, tp_pnl = self._preview_level_details(
-            self.tp.get(), entry_price, quantity, preview_capital,
+            self.tp.get(), entry_price, tp_quantity, entry_price * tp_quantity * 1000,
         )
         sl_value, sl_pnl = self._preview_level_details(
             self.sl.get(), entry_price, quantity, preview_capital,
@@ -2657,7 +3192,7 @@ class DashboardPanelsMixin:
         self.preview_order_title.configure(text=f"{symbol or '---'} · {mode} · BUY · {order_type}")
         self.preview_status_badge.configure(text=badge, fg_color=badge_bg, text_color=badge_fg)
         self.preview_status_reason.configure(
-            text=reason,
+            text=short_order_reason(reason),
             text_color=badge_fg if invalid_reason else COL_PREVIEW_TEXT,
         )
         fit_header = getattr(self, "_fit_order_preview_header", None)
@@ -2694,6 +3229,16 @@ class DashboardPanelsMixin:
                 "CHỜ GIÁ" if money["waiting_price"] else "CHỜ PHÍ" if money["gross"] > 0 else "--"
             )
         )
+        for name, text in (("preview_cash_title", "100 CP + PHÍ" if money.get("reference_quantity") else "VỐN + PHÍ"),
+                           ("preview_fee_title", "PHÍ/100" if money.get("reference_quantity") else "FEE")):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget._viking_full_metric_key = text
+                compact = getattr(self, "_preview_page_layout", "") == "compact_overview"
+                short = "PHÍ"
+                if name == "preview_cash_title":
+                    short = "100 CP" if money.get("reference_quantity") else "VỐN"
+                widget.configure(text=short if compact else text)
         fit_label_text(self.preview_cash_value, base_font=("Cascadia Mono", 13), minimum_size=5)
         self.preview_fee_value.configure(
             text=fee_value,
@@ -2705,14 +3250,16 @@ class DashboardPanelsMixin:
             text_color=COL_GREEN if tp_pnl is not None and tp_pnl >= 0 else COL_TEXT,
         )
         self.preview_tp_detail.configure(
-            text=f"+{_compact_vnd(tp_pnl)}" if tp_pnl is not None and tp_pnl >= 0 else ""
+            text=(f"+{_compact_vnd(tp_pnl)}" if tp_pnl is not None and tp_pnl >= 0 else "")
+                 if not money.get("reference_quantity") else "Xem 100 CP",
         )
         self.preview_sl_value.configure(
             text=sl_value.split('·')[-1].strip(),
             text_color=COL_RED if sl_pnl is not None and sl_pnl <= 0 else COL_TEXT,
         )
         self.preview_sl_detail.configure(
-            text=f"-{_compact_vnd(abs(sl_pnl))}" if sl_pnl is not None and sl_pnl <= 0 else ""
+            text=(f"-{_compact_vnd(abs(sl_pnl))}" if sl_pnl is not None and sl_pnl <= 0 else "")
+                 if not money.get("reference_quantity") else "Xem 100 CP",
         )
         self.preview_route_value.configure(text=route, text_color=badge_fg)
         params = self.settings.rule_parameters if isinstance(self.settings.rule_parameters, dict) else {}
@@ -2775,6 +3322,8 @@ class DashboardPanelsMixin:
         decisions = status.get("decisions") if isinstance(status.get("decisions"), dict) else {}
         decision = decisions.get(symbol) if isinstance(decisions.get(symbol), dict) else {}
         decision_details = self._preview_indicator_details(status, symbol)
+        if getattr(self, "_preview_indicator_source", {}).get("source") != "DECISION":
+            decision = {}  # Cached-bar preview cannot inherit a live BUY/SELL action.
         atr_pct = _number(decision_details.get("atr14_daily_pct"))
         atr_value = _number(decision_details.get("atr14_daily_value"))
         start_pct = _number(decision_details.get("dynamic_start_pct"))
@@ -2782,7 +3331,7 @@ class DashboardPanelsMixin:
         self.preview_atr.configure(
             text=(f"{_display_price(atr_value)}đ {atr_pct:.2f}%" if atr_value > 0
                   else f"{atr_pct:.2f}%" if atr_pct > 0 else "--"),
-            text_color=(COL_GREEN if normal_dynamic and atr_pct > 0 else "#60A5FA"),
+            text_color=(COL_GREEN if normal_dynamic and atr_pct > 0 else "#1D4ED8"),
         )
         start_enabled = bool(params.get("normal_atr_activation_enabled", True))
         trail_enabled = bool(params.get("normal_atr_trail_enabled", True))
@@ -2891,8 +3440,11 @@ class DashboardPanelsMixin:
         status = self._book_preview_status(status)
         decisions = status.get("decisions") if isinstance(status.get("decisions"), dict) else {}
         decision = decisions.get(symbol) if isinstance(decisions.get(symbol), dict) else {}
+        details = dict(self._preview_indicator_details(status, symbol))
+        details.update(_preview_symbol=symbol, _preview_book=self.mode.get())
+        if getattr(self, "_preview_indicator_source", {}).get("source") != "DECISION":
+            decision = {}
         self._preview_rule_decision = decision
-        details = self._preview_indicator_details(status, symbol)
         indicators = details.get("indicators") if isinstance(details.get("indicators"), dict) else {}
         rule_params = self.settings.rule_parameters if isinstance(self.settings.rule_parameters, dict) else {}
         buy_ema_enabled = bool(rule_params.get("buy_signal_use_ema", True))
@@ -2910,7 +3462,7 @@ class DashboardPanelsMixin:
         )
         bot_enabled = bool(status.get("bot_enabled", False))
         self.preview_rule_title.configure(
-            text=f"MUA · {'ON' if bot_enabled else 'OFF'}",
+            text=f"BOT · {'ON' if bot_enabled else 'OFF'}",
             text_color=COL_GREEN if bot_enabled else COL_RED,
         )
         self._render_phase1_preview(details, market_state)
@@ -2958,8 +3510,6 @@ class DashboardPanelsMixin:
             widget.configure(text=value if key_widget is not None else f"{key} {value}", text_color=color)
             widget._viking_full_value_text = value if key_widget is not None else f"{key} {value}"
 
-        self._render_ema_cross_preview(details)
-
         checks = details.get("entry_checks") if isinstance(details.get("entry_checks"), dict) else {}
         budget_fn = getattr(self, "_preview_entry_checks", None)
         budget_checks = budget_fn(symbol, status) if callable(budget_fn) else None
@@ -2969,17 +3519,33 @@ class DashboardPanelsMixin:
             checks = {**checks, **budget_checks}
             for key in ("order_budget", "available_capital", "available_cash", "nav", "minimum_order_room"):
                 checks[key] = budget_checks.get(key, 0.0)
+        self._render_ema_cross_preview({**details, "entry_checks": checks})
         open_positions = max(0, int(checks.get("open_positions", 0) or 0))
         max_positions = max(0, int(checks.get("max_positions", 0) or 0))
         capital = _number(checks.get("order_budget") or checks.get("available_capital"))
         rule_params = self.settings.rule_parameters or {}
-        whipsaw_on = bool(checks.get("whipsaw_enabled", rule_params.get("whipsaw_enabled", False)))
         whipsaw_has_count = checks.get("whipsaw_crossovers") is not None
-        crosses = max(0, int(checks.get("whipsaw_crossovers", 0) or 0))
-        whipsaw_limit = max(0, int(checks.get("whipsaw_limit", rule_params.get("whipsaw_n", 0)) or 0))
-        whipsaw_window = max(0, int(checks.get("whipsaw_window", rule_params.get("whipsaw_x", 0)) or 0))
+        preview_evidence = details.get("whipsaw_preview") or {}
+        preview_count = not whipsaw_has_count and preview_evidence.get("ready", False)
+        self._preview_whipsaw_evidence = dict(preview_evidence) if not whipsaw_has_count else {}
+        self._preview_whipsaw_reset_after = (preview_evidence if preview_count else checks).get("whipsaw_reset_after", "")
+        count = preview_evidence.get("crossovers") if preview_count else checks.get("whipsaw_crossovers")
+        whipsaw_has_count = whipsaw_has_count or preview_count
+        whipsaw_closed = bool(preview_count and preview_evidence.get("source") == "CLOSED")
+        crosses = max(0, int(count or 0))
+        whipsaw_on = bool(rule_params.get("whipsaw_enabled", False) if preview_count else
+                          checks.get("whipsaw_enabled", rule_params.get("whipsaw_enabled", False)))
+        whipsaw_limit = max(0, int((rule_params.get("whipsaw_n", 0) if preview_count else
+                                   checks.get("whipsaw_limit", rule_params.get("whipsaw_n", 0))) or 0))
+        whipsaw_window = max(0, int((rule_params.get("whipsaw_x", 0) if preview_count else
+                                    checks.get("whipsaw_window", rule_params.get("whipsaw_x", 0))) or 0))
+        losses_present = checks.get("loss_streak") is not None
         losses = max(0, int(checks.get("loss_streak", 0) or 0))
-        loss_limit = max(0, int(checks.get("loss_lock_count", 0) or 0))
+        loss_limit = checks.get("loss_lock_count")
+        if loss_limit is None:
+            loss_limit = rule_params.get("loss_lock_count", 3)
+        loss_limit = max(0, int(loss_limit or 0))
+        loss_count_text = str(losses) if losses_present else "--"
         force_min_lot = bool(checks.get("force_min_lot_enabled", False))
         whipsaw_locked = bool(whipsaw_on and whipsaw_limit and crosses >= whipsaw_limit)
         loss_locked = bool(checks.get("loss_blocked")) or bool(loss_limit and losses >= loss_limit)
@@ -3011,7 +3577,7 @@ class DashboardPanelsMixin:
         self._preview_entry_summary = " · ".join(phase3_parts)
         self.preview_rule_phase3.configure(
             text=f"Mã: {slot_used}/{slot_max or '--'} · {phase3_parts[-1]}",
-            text_color=COL_WARN if guard_warn else COL_TEXT,
+            text_color="#93C5FD" if capital else COL_MUTED,
         )
         fit_label_text(self.preview_rule_phase3, base_font=("Segoe UI", 11), minimum_size=7)
         symbol_tick = (status.get("ticks") or {}).get(symbol) or {}
@@ -3037,33 +3603,56 @@ class DashboardPanelsMixin:
         forced_minimum = phase3_sizing.used_minimum
         whipsaw_status = (
             "OFF" if not whipsaw_on
-            else "CHỜ DỮ LIỆU" if not whipsaw_has_count or not whipsaw_limit or not whipsaw_window
+            else "EMA OFF" if not buy_ema_enabled
+            else "THIẾU NẾN" if not whipsaw_has_count or not whipsaw_limit or not whipsaw_window
             else "KHÓA BUY" if whipsaw_locked
+            else "NẾN ĐÓNG" if whipsaw_closed
             else "OK"
         )
         self._preview_whipsaw_summary = (
             f"WHIPSAW: {crosses if whipsaw_has_count else '--'}/{whipsaw_limit or '--'}"
-            f" · {whipsaw_window or '--'} nến 1D · {whipsaw_status}"
+            f" · {whipsaw_window or '--'} phiên · {whipsaw_status}"
         )
+        self._preview_loss_summary = f"Chuỗi lệnh lỗ: {loss_count_text}/{loss_limit or '--'}"
+        guard_summary = self._preview_whipsaw_summary
+        if loss_locked:
+            guard_summary += " · KHÓA BUY: CHUỖI LỖ"
+            self._preview_loss_summary += " · ĐANG KHÓA BUY"
+        whipsaw_role = ("LOCK" if whipsaw_locked else "WAIT" if forced_minimum
+                        else "OFF" if not whipsaw_on or not buy_ema_enabled or whipsaw_closed
+                        else "WAIT" if whipsaw_status == "THIẾU NẾN" else "OK")
+        background, border, foreground = _P3_GUARD_COLORS[whipsaw_role]
         self.preview_rule_phase3_detail.configure(
-            text=(
-                f"⚠ AUTO 100 · {self._preview_whipsaw_summary} · LỖ: {losses}/{loss_limit or '--'}"
-                if forced_minimum
-                else f"{self._preview_whipsaw_summary} · LỖ: {losses}/{loss_limit or '--'}"
-            ),
-            text_color=COL_RED if guard_warn else COL_WARN if forced_minimum else COL_PREVIEW_TEXT,
+            text=("⚠ AUTO 100 · " if forced_minimum else "") + self._preview_whipsaw_summary,
+            text_color=foreground,
         )
+        card = getattr(self, "preview_whipsaw_card", None)
+        if card is not None:
+            card.configure(fg_color=background, border_color=border)
+        candidate = getattr(self, "_preview_whipsaw_candidate", {})
+        candidate["locked"] = whipsaw_locked and buy_ema_enabled
+        button = getattr(self, "preview_whipsaw_unlock", None)
+        if button is not None:
+            actionable = bool(candidate.get("locked") and candidate.get("reset_loaded")
+                              and candidate.get("ready") and candidate.get("count", -1) >= whipsaw_limit
+                              and not getattr(self, "_whipsaw_unlock_busy", False))
+            button.configure(state="normal" if actionable else "disabled",
+                             fg_color="#2563EB" if actionable else "#E2E8F0",
+                             border_color="#3B82F6" if actionable else "#CBD5E1")
         fit_label_text(self.preview_rule_phase3_detail, base_font=("Segoe UI", 12), minimum_size=7)
         self.preview_rule_phase3_guard.configure(
-            text=(
-                f"{self._preview_whipsaw_summary} · LOSS: {losses}/{loss_limit or '--'}"
-                f"{' · KHÓA MÃ' if loss_locked else ''}"
-            ),
+            text=guard_summary,
             text_color=COL_RED if guard_warn else COL_PREVIEW_TEXT,
         )
+        if hasattr(self, "preview_loss_label"):
+            self._render_loss_lock_preview(symbol)
         reason = str(decision.get("reason") or "").upper()
+        wait_text = "CHỜ QUYẾT ĐỊNH"
+        self._preview_rule_wait_hint = ""
+        if not reason:
+            wait_text, self._preview_rule_wait_hint = self._rule_preview_wait_status(status, symbol)
         reason_labels = {
-            "": "CHỜ DỮ LIỆU",
+            "": wait_text,
             "NO_NEW_BUY_SIGNAL": "CHỜ · CHƯA CÓ BUY",
             "INDICATOR_BUCKET_WAIT": "CHỜ · MẪU CHỈ BÁO PHÚT",
             "BUY_SIGNAL": "BUY · ĐỦ ĐIỀU KIỆN",
@@ -3113,8 +3702,12 @@ class DashboardPanelsMixin:
             "UNKNOWN_EXCHANGE": "CHƯA XÁC ĐỊNH SÀN",
         }
         reason_text = str(details.get("status_text") or "") or reason_labels.get(
-            reason, reason.replace("_", " ") if reason else "CHỜ DỮ LIỆU"
+            reason, reason.replace("_", " ") if reason else wait_text
         )
+        if reason == "NO_NEW_BUY_SIGNAL" and rule_params.get("buy_signal_use_rsi", True):
+            current_rsi, previous_rsi = finite(indicators.get("rsi")), finite(indicators.get("rsi_previous"))
+            if current_rsi is not None and previous_rsi is not None and current_rsi <= previous_rsi:
+                reason_text = "CHỜ BUY · RSI CHƯA ĐẠT"
         if reason == "PROTECT_WAITING_SETTLEMENT":
             stage_label = "DYNAMIC" if details.get("protection_stage") == "DYN" else "ARM"
             reason_text = f"{stage_label}: CHỜ CỔ VỀ · CHƯA TẠO SELL"
@@ -3136,17 +3729,18 @@ class DashboardPanelsMixin:
             reason_color = COL_RED
         else:
             reason_color = COL_WARN if action == "WAIT" else COL_PREVIEW_TEXT
-        from .position_status import preview_position_status
+        from .position_status import preview_position_status, compact_position_reason
         self._preview_position_status = preview_position_status(self, symbol, status)
         reason_font = ("Segoe UI", 9, "bold")
         if self._preview_position_status:
-            availability, _em, summary = self._preview_position_status[0].splitlines()
-            urgent = any(word in availability + " " + summary for word in ("SELL", "ĐÃ CHẠM", "TẠM DỪNG", "CÓ TÍN HIỆU"))
-            compact = availability.replace("BÁN ĐƯỢC ", "Bán ").replace("CHỜ VỀ ", "Chờ ").replace("CÒN", "Còn")
-            reason_text = f"{compact}\n{summary}"
+            availability = self._preview_position_status[0].splitlines()[0]
+            reason_text, urgent = compact_position_reason(self._preview_position_status[0])
             reason_color = COL_WARN if urgent or "CHỜ VỀ" in availability else COL_PREVIEW_TEXT
             reason_font = ("Segoe UI", 11)
-        self.preview_rule_reason.configure(text=reason_text, text_color=reason_color, font=reason_font)
+        self._preview_rule_reason_full = reason_text
+        self.preview_rule_reason.configure(text=reason_text.splitlines()[0], text_color=reason_color, font=reason_font)
+        self._fit_rule_reason()
+        self._layout_preview_pages()
 
     def _select_info_tab(self, name: str) -> None:
         if not hasattr(self, "log_tabview"):
@@ -3162,6 +3756,40 @@ class DashboardPanelsMixin:
     def _toggle_info_panel(self) -> None:
         self._set_info_panel_collapsed(not getattr(self, "_info_collapsed", False))
 
+    def _expanded_info_height(self) -> int:
+        pages = self.preview_page_area
+        width = pages.winfo_width() / pages._get_widget_scaling()
+        minimum = INFO_PANEL_NARROW_HEIGHT if width < 1040 else INFO_PANEL_HEIGHT
+        rules = self.preview_pages["HỆ THỐNG"]
+        panel = getattr(self, "info_panel", None)
+        if panel is None:
+            return minimum
+
+        def vertical_padding(widget):
+            padding = widget.grid_info().get("pady", 0)
+            return sum(map(int, padding)) if isinstance(padding, (tuple, list)) else 2 * int(padding)
+
+        # Count fixed native requests and padding, rather than subtracting
+        # expanding frame heights that can belong to different resize events.
+        # This also avoids growth/oscillation at fractional Windows DPI.
+        overhead = (self.info_header.winfo_reqheight() + self.preview_health_group.winfo_reqheight()
+                    + sum(vertical_padding(widget) for widget in
+                          (self.info_header, self.preview_health_group, self.log_tabview, pages)))
+        minimum = max(minimum, math.ceil((rules.grid_bbox()[3] + overhead + 2) / pages._get_widget_scaling()))
+        management = getattr(self, "preview_management", None)
+        if management is not None:
+            # The compact ticket has three metric rows above two management
+            # rows. Its frame cannot propagate that minimum up to the panel.
+            # Use fixed row minima, not its expanding grid_bbox(), so repeated
+            # Configure events do not keep increasing the panel height.
+            rows = sum(management.grid_rowconfigure(row)["minsize"] for row in (0, 1))
+            needed = max(management.winfo_reqheight(), rows)
+            header = self.preview_order_title.master
+            needed += header.winfo_reqheight() + self.preview_metrics.winfo_reqheight()
+            needed += sum(vertical_padding(widget) for widget in (header, self.preview_metrics, management))
+            minimum = max(minimum, math.ceil((needed + overhead + 2) / pages._get_widget_scaling()))
+        return minimum
+
     def _set_info_panel_collapsed(self, collapsed: bool) -> None:
         if not hasattr(self, "info_panel") or not hasattr(self, "log_tabview"):
             return
@@ -3174,9 +3802,10 @@ class DashboardPanelsMixin:
             self.info_collapse_button.configure(text="⌄")
         else:
             self.log_tabview.grid()
-            self.info_panel.configure(height=360)
+            height = self._expanded_info_height()
+            self.info_panel.configure(height=height)
             self.info_panel.grid_rowconfigure(1, weight=1, minsize=0)
-            self.right.grid_rowconfigure(2, weight=0, minsize=360)
+            self.right.grid_rowconfigure(2, weight=0, minsize=height)
             self.info_collapse_button.configure(text="⌃")
 
     def _render_exit_sell_preview(
@@ -3187,12 +3816,16 @@ class DashboardPanelsMixin:
         policy: str = "ALERT",
     ) -> None:
         policy = str(policy or "ALERT").upper()
+        params = StaticRuleParameters.from_dict(getattr(getattr(self, "settings", None), "rule_parameters", {}))
+        sell_pct = params.indicator_exit_sell_pct
         if position_quantity > 0 and getattr(self, "_preview_dynamic_start", {}).get("auto_sell_paused"):
             policy = "ALERT"
         price = _number(getattr(self, "_current_tick_price", 0))
         signal = str(signal or "--").upper()
         self._preview_exit_state = {"price": price, "signal": signal, "enabled": enabled,
-                                    "quantity": position_quantity, "policy": policy}
+                                    "quantity": position_quantity, "policy": policy,
+                                    "sell_pct": sell_pct, "sell_basis": params.indicator_exit_sell_basis,
+                                    "repeat_enabled": params.indicator_exit_repeat_enabled}
         market_price = f"TT: {_display_price(price)}" if price > 0 else "CHỜ GIÁ TT"
         # Enable switches control execution, not read-only preview data.
         if position_quantity <= 0:
@@ -3201,9 +3834,9 @@ class DashboardPanelsMixin:
             if policy == "ALERT":
                 value, detail, color = market_price, "SELL · CHỈ BÁO", COL_WARN
             else:
-                value, detail, color = market_price, "SELL · 100%", COL_RED
+                value, detail, color = market_price, f"SELL · {sell_pct:g}%", COL_RED
         else:
-            detail = "CHỜ · CHỈ BÁO" if policy == "ALERT" else "CHỜ SELL · 100%"
+            detail = "CHỜ · CHỈ BÁO" if policy == "ALERT" else f"CHỜ SELL · {sell_pct:g}%"
             value, color = market_price, COL_PREVIEW_TEXT
         if not enabled:
             color = COL_MUTED
@@ -3261,7 +3894,7 @@ class DashboardPanelsMixin:
         # Each process has its own request counter. A busy healthy daemon must
         # not conceal an account/API failure in the UI client, or vice versa.
         observed_rest = [row for row in rest_rows if int(row.get("total_requests", 0) or 0) > 0]
-        problem_rest = [row for row in rest_rows if bool(row.get("snapshot_errors")) or (
+        problem_rest = [row for row in rest_rows if bool(row.get("snapshot_errors")) or ohlc_failures(row) or secdef_failures(row) or (
             int(row.get("total_requests", 0) or 0) > 0 and (
                 not isinstance(row.get("last_status"), (int, float))
                 or not 200 <= row["last_status"] < 300
@@ -3397,9 +4030,8 @@ class DashboardPanelsMixin:
         fit_label_text(self.preview_health_token, base_font=("Segoe UI", 10), minimum_size=8)
 
     def _show_running_legend(self) -> None:
-        top = ctk.CTkToplevel(self)
-        top.title("Chú thích lệnh đang chạy")
-        top.geometry("570x520")
+        from .windows import _window
+        top = _window(self, "Chú thích lệnh đang chạy", "570x520")
         top.minsize(520, 470)
         top.transient(self)
         top.grid_columnconfigure(0, weight=1)
@@ -3418,19 +4050,19 @@ class DashboardPanelsMixin:
         body.grid_columnconfigure(1, weight=1)
 
         rows = (
-            ("CACHE", "#42351B", "Chưa gửi: chờ phiên, token hoặc tạm dừng trong app."),
-            ("○ THAM KHẢO", COL_BUY_REFERENCE_BG, "Khớp 0 rồi hủy/hết hạn. Chưa bật mua; không giữ vốn/lượt, không chặn BUY mới. Lưu hết phiên kế tiếp."),
+            ("CACHE", "#FEF3C7", "Chưa gửi: chờ phiên, token hoặc tạm dừng trong app."),
+            ("○ THAM KHẢO", COL_BUY_REFERENCE_BG, "Khớp 0 rồi hủy/hết hạn. LO/PnL/MAE/MFE/SL/TP/Protect là giả định; không giữ vốn/lượt, không chặn BUY mới. Chuột phải để sửa LO hoặc bật mua thật. Lưu hết phiên kế tiếp."),
             ("▶ BẬT MUA TAY", COL_BUY_ARMED_BG, "Đã xác nhận mua tay, đang chờ gửi LO trong phiên kế tiếp. Không cần tín hiệu BUY mới; MUA AUTO OFF vẫn được mua."),
             ("✓ ĐÃ TẠO LỆNH TAY", COL_BUY_HISTORY_BG, "Dòng tham khảo gốc đã tạo lệnh mua tay riêng. Xem dòng MUA TAY để biết trạng thái hiện tại."),
-            ("ĐANG GỬI", "#0B4F5C", "Đang xử lý gửi; chưa được coi là đã khớp."),
-            ("CHỜ KHỚP", "#123F6B", "Chờ khớp hoặc xác nhận sửa/hủy. REAL: DNSE; PAPER: mô phỏng."),
-            ("KHỚP MỘT PHẦN", "#6A3F08", "Mới khớp một phần khối lượng; phần còn lại vẫn chờ."),
+            ("ĐANG GỬI", "#CFFAFE", "Đang xử lý gửi; chưa được coi là đã khớp."),
+            ("CHỜ KHỚP", "#DBEAFE", "Chờ khớp hoặc xác nhận sửa/hủy. REAL: DNSE; PAPER: mô phỏng."),
+            ("KHỚP MỘT PHẦN", "#FFEDD5", "Mới khớp một phần khối lượng; phần còn lại vẫn chờ."),
             ("T+2", COL_SETTLEMENT_BG, "Cổ chưa được phép bán hoặc SELL đang chờ cổ về."),
-            ("CHỜ ĐÓNG", "#5A4214", "Vị thế có yêu cầu SELL đang xử lý; đọc trạng thái chữ để biết bước."),
-            ("LÃI", "#193524", "Vị thế đang có PnL ròng dương."),
-            ("LỖ", "#3A2024", "Vị thế đang có PnL ròng âm."),
+            ("CHỜ ĐÓNG", "#FEF3C7", "Vị thế có yêu cầu SELL đang xử lý; đọc trạng thái chữ để biết bước."),
+            ("LÃI", "#DCFCE7", "Vị thế đang có PnL ròng dương."),
+            ("LỖ", "#FEE2E2", "Vị thế đang có PnL ròng âm."),
             ("HÒA VỐN", COL_SURFACE_2, "Vị thế có PnL ròng bằng 0."),
-            ("UNKNOWN", "#5A1E1E", "Chưa rõ kết quả. Đối chiếu lệnh; không tự gửi lại để tránh trùng."),
+            ("UNKNOWN", "#FEE2E2", "Chưa rõ kết quả. Đối chiếu lệnh; không tự gửi lại để tránh trùng."),
             ("ĐANG CHỌN", COL_RUNNING_SELECTED, "Chỉ đang chọn dòng để thao tác; không bật mua. Đọc nhãn chữ để biết trạng thái."),
         )
         for index, (label, color, explanation) in enumerate(rows):
@@ -3449,13 +4081,13 @@ class DashboardPanelsMixin:
         ctk.CTkLabel(
             body, text="TAG RULE", width=142, height=34,
             font=("Segoe UI", 11, "bold"),
-            fg_color="#343A46", text_color=COL_TEXT, corner_radius=7,
+            fg_color="#CBD5E1", text_color=COL_TEXT, corner_radius=7,
         ).grid(row=rule_row, column=0, sticky="ew", padx=(8, 10), pady=(12, 5))
         ctk.CTkLabel(
             body,
             text=(
                 "PROTECT: bảo vệ lợi nhuận theo rule đang chọn\n"
-                "E: AUTO bán 100% phần còn lại; ALERT chỉ báo\n"
+                "E: AUTO bán theo tỷ lệ cấu hình (mặc định 100%); ALERT chỉ báo\n"
                 "WAIT: đang chờ  |  ARM: đã kích hoạt  |  DONE: đã xử lý"
             ),
             font=("Segoe UI", 11), text_color=COL_TEXT,

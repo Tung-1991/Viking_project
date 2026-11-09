@@ -82,6 +82,11 @@ class TradeStateStore:
             None,
         )
 
+    def active_positions(self, symbol: str, execution_mode: str) -> list[TradeCycle]:
+        key = self._key(symbol, execution_mode)
+        return [cycle for cycle in self.list_cycles() if cycle.status == "OPEN"
+                and cycle.open_quantity > 0 and self._key(cycle.symbol, cycle.execution_mode) == key]
+
     def create(
         self,
         symbol: str,
@@ -102,9 +107,14 @@ class TradeStateStore:
         entry_budget: float = 0.0,
         loan_package_id: str = "",
         deal_id: str = "",
+        independent_entry: bool = False,
     ) -> TradeCycle:
         with self._lock:
-            active = self.active_for(symbol, execution_mode, loan_package_id)
+            active = self.get(trade_id) if trade_id else None
+            if active and (active.symbol != symbol or active.execution_mode != execution_mode):
+                raise ValueError("Trade ID belongs to another book or symbol")
+            if not active and not independent_entry:
+                active = self.active_for(symbol, execution_mode, loan_package_id)
             if active:
                 return active
             streak = self.loss_streak(symbol, execution_mode)
@@ -127,6 +137,7 @@ class TradeStateStore:
                 entry_budget=entry_budget,
                 loan_package_id=str(loan_package_id or ""),
                 deal_id=str(deal_id or ""),
+                independent_entry=independent_entry,
             )
             raw = self._read()
             raw["cycles"].append(cycle.to_dict())
@@ -180,7 +191,7 @@ class TradeStateStore:
         return cycle
 
     def record_buy_fill(self, trade_id: str, quantity: int, price: float, fee: float = 0.0,
-                        *, order_id: str = "") -> TradeCycle | None:
+                        *, order_id: str = "", filled_at: float | None = None) -> TradeCycle | None:
         with self._lock:
             cycle = self.get(trade_id)
             if not cycle:
@@ -188,6 +199,8 @@ class TradeStateStore:
             if order_id and cycle.entry_quantity > 0 and not cycle.entry_order_ids:
                 cycle.entry_order_ids = [f"legacy:{cycle.id}"]
             cycle.record_buy_fill(quantity, price, fee)
+            if cycle.independent_entry and quantity > 0 and price > 0:
+                cycle.buy_fills.append({"quantity": int(quantity), "at": filled_at or time.time()})
             if order_id and quantity > 0 and price > 0 and order_id not in cycle.entry_order_ids:
                 cycle.entry_order_ids.append(order_id)
             return self.save(cycle)
@@ -296,45 +309,81 @@ class TradeStateStore:
         """
         key = self._key(symbol, execution_mode)
         limit = max(1, int(threshold or 3))
-        duration = max(0.0, float(lock_hours or 0.0)) * 3600.0
         current = float(time.time() if now is None else now)
         with self._lock:
             raw = self._read()
             streak = max(0, int(raw["loss_streaks"].get(key, 0) or 0))
-            if raw["loss_blocks"].get(key):
+            status = self._loss_lock_status(raw, key, limit, lock_hours, lock_mode, current)
+            if status["permanent"]:
+                if not raw["loss_blocks"].get(key):
+                    raw["loss_blocks"][key] = True
+                    self.store.write(raw)
                 return streak
             if streak < limit:
                 return streak
-            if str(lock_mode).upper() == "BLOCK":
-                raw["loss_blocks"][key] = True
-                self.store.write(raw)
-                return streak
-
-            started = float(raw["loss_streak_updated_at"].get(key, 0.0) or 0.0)
-            if started <= 0:
-                # Migrate state written before cooldown timestamps existed.
-                closed_losses = [
-                    TradeCycle.from_dict(row)
-                    for row in raw["cycles"]
-                    if isinstance(row, dict)
-                    and self._key(row.get("symbol", ""), row.get("execution_mode", "")) == key
-                    and str(row.get("status", "")).upper() == "CLOSED"
-                ]
-                latest = max(
-                    (cycle.closed_at for cycle in closed_losses if cycle.outcome == "LOSS"),
-                    default=0.0,
-                )
-                started = float(latest or current)
+            if float(raw["loss_streak_updated_at"].get(key, 0.0) or 0.0) <= 0:
+                # Only rule evaluation migrates legacy timestamps. Preview is read-only.
+                started = status["started_at"] or current
                 raw["loss_streak_updated_at"][key] = started
                 self.store.write(raw)
-
-            if duration > 0 and current < started + duration:
+                status = self._loss_lock_status(raw, key, limit, lock_hours, lock_mode, current)
+            if status["locked"]:
                 return streak
 
             raw["loss_streaks"][key] = 0
             raw["loss_streak_updated_at"].pop(key, None)
             self.store.write(raw)
             return 0
+
+    @staticmethod
+    def _loss_lock_status(raw, key, threshold, lock_hours, lock_mode, now) -> dict[str, Any]:
+        limit = max(1, int(threshold or 3))
+        streak = max(0, int(raw["loss_streaks"].get(key, 0) or 0))
+        permanent = bool(raw["loss_blocks"].get(key)) or (
+            str(lock_mode).upper() == "BLOCK" and streak >= limit)
+        started = float(raw["loss_streak_updated_at"].get(key, 0.0) or 0.0)
+        if started <= 0 and streak >= limit:
+            losses = [TradeCycle.from_dict(row) for row in raw["cycles"]
+                      if isinstance(row, dict) and
+                      TradeStateStore._key(row.get("symbol", ""), row.get("execution_mode", "")) == key
+                      and str(row.get("status", "")).upper() == "CLOSED"]
+            started = max((cycle.closed_at for cycle in losses if cycle.outcome == "LOSS"), default=0.0)
+        duration = max(0.0, float(lock_hours or 0.0)) * 3600.0
+        until = started + duration if started > 0 and not permanent and streak >= limit else None
+        locked = permanent or (streak >= limit and duration > 0 and (until is None or now < until))
+        return {
+            "streak": streak if locked or streak < limit else 0,
+            "threshold": limit, "locked": locked, "permanent": permanent,
+            "mode": "BLOCK" if permanent or str(lock_mode).upper() == "BLOCK" else "TIMED",
+            "lock_hours": float(lock_hours or 0.0),
+            "started_at": started or None, "until": until,
+            "remaining_seconds": max(0.0, until - now) if until is not None else None,
+        }
+
+    def loss_lock_status(self, symbol: str, execution_mode: str, *, threshold: int = 3,
+                         lock_hours: float = 24.0, lock_mode: str = "TIMED",
+                         now: float | None = None) -> dict[str, Any]:
+        """Read the same cooldown as the rule without migrating/expiring ledger state."""
+        with self._lock:
+            return self._loss_lock_status(self._read(), self._key(symbol, execution_mode),
+                threshold, lock_hours, lock_mode, float(time.time() if now is None else now))
+
+    def unlock_loss_lock(self, symbol: str, execution_mode: str, *, threshold: int = 3,
+                         lock_hours: float = 24.0, lock_mode: str = "TIMED",
+                         now: float | None = None) -> bool:
+        """Explicit operator action for one timed/permanent lock; no other reset."""
+        key = self._key(symbol, execution_mode)
+        with self._lock:
+            raw = self._read()
+            status = self._loss_lock_status(raw, key, threshold, lock_hours, lock_mode,
+                                            float(time.time() if now is None else now))
+            if not status["locked"]:
+                return False
+            raw["loss_blocks"].pop(key, None)
+            raw["loss_streaks"][key] = 0
+            raw["loss_streak_updated_at"].pop(key, None)
+            self.store.write(raw)
+            return True
 
     def is_loss_locked(
         self,

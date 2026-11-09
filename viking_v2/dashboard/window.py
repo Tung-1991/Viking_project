@@ -18,7 +18,7 @@ from ..backtest.window import BacktestPopup
 from ..rules.planner import StrategyOrderPlanner
 from ..rules.state import RuleStateStore
 from ..rules.window import RuleSettingsPopup
-from ..services.runtime import RuntimeBridge, setup_logging
+from ..services.runtime import RuntimeBridge, UIHangWatchdog, setup_logging
 from ..storage import DailyFeeTracker, JSONLineJournal, SignalLog
 from ..trading.execution import ExecutionService
 from ..trading.orders import OrderQueue
@@ -28,11 +28,18 @@ from .info import InfoPopup
 from .windows import DataTablePopup, HistoryPopup, install_fast_scroll
 
 from .actions import DashboardActionsMixin
-from .panels import DashboardPanelsMixin
+from .panels import DashboardPanelsMixin, INFO_PANEL_HEIGHT
 from .tables import DashboardTablesMixin
+from .display import initial_geometry, manage_window_display
 
 
 class VikingApp(DashboardPanelsMixin, DashboardActionsMixin, DashboardTablesMixin, ctk.CTk):
+    def report_callback_exception(self, exc_type, exc_value, exc_traceback) -> None:
+        logger = getattr(self, "logger", None)
+        if logger is not None:
+            logger.error("Tk callback failed", exc_info=(exc_type, exc_value, exc_traceback))
+        ctk.CTk.report_callback_exception(self, exc_type, exc_value, exc_traceback)
+
     def __init__(self, *, account_id: str | None = None):
         super().__init__()
         self.account_id = str(account_id or config.active_account_id())
@@ -42,7 +49,8 @@ class VikingApp(DashboardPanelsMixin, DashboardActionsMixin, DashboardTablesMixi
         self._account_lease = AccountLease(self.bridge.root)
         self.bridge.disarm(self.settings.watchlist, self.settings.paper_mode)
         self.logger = setup_logging(self.bridge.log_dir, "ui")
-        self.real = DNSEClient(account_no=None if self.account_id == "PAPER" else self.account_id)
+        self._ui_watchdog = UIHangWatchdog(self.logger)
+        self.real = DNSEClient(account_no=None if self.account_id == "PAPER" else self.account_id, log=self.logger)
         self.real.connect()
         self.paper = PaperBroker(
             self.bridge.paper_state_path,
@@ -91,10 +99,15 @@ class VikingApp(DashboardPanelsMixin, DashboardActionsMixin, DashboardTablesMixi
                 and mode == ("PAPER" if self.bridge.read_config().paper_mode else "REAL")
             ),
             bot_entry_guard=self._check_bot_entry_limits,
+            ema_cross_override_provider=lambda symbol, mode: self.bridge.read_config().ema_cross_override_id(symbol, mode),
+            ema_cross_override_reset=self._reset_ema_cross_override_after_send,
             manual_buy_guard=self._check_manual_buy_capital,
             protection_policy_provider=self._protection_policy,
             bot_trade_allowed_provider=lambda symbol: not config.is_priority_alert(self.settings, symbol),
             protection_history_allowed_provider=self._protection_history_allowed,
+            bot_orders_allowed_provider=lambda _mode: bool(
+                getattr(self, "_bot_enabled", False) and self.bridge.read_config().bot_enabled
+            ),
             working_dates_provider=lambda: [
                 value for value in self.real.get_working_dates()
                 if str(value)[:10] not in set(self.settings.trading_holidays)
@@ -153,30 +166,27 @@ class VikingApp(DashboardPanelsMixin, DashboardActionsMixin, DashboardTablesMixi
         self.after(600, self._process_orders)
         self.after(800, self._refresh_snapshots)
         self._schedule_rule_preload()
+        self._ui_watchdog.pulse()
+        self._ui_watchdog.start()
 
     def _build_window(self) -> None:
-        self.title(window_title("CKCS — Static Rule"))
-        screen_w = max(1024, int(self.winfo_screenwidth() or 1024))
-        screen_h = max(720, int(self.winfo_screenheight() or 720))
-        width = min(1650, max(1100, screen_w - 60))
-        # Use a little more vertical room on scaled Windows displays so the
-        # compact left panel and brand footer fit without a pointless scrollbar.
-        height = min(1000, max(720, screen_h - 40))
-        self.geometry(f"{width}x{height}+{max(0, (screen_w-width)//2)}+{max(0, (screen_h-height)//2)}")
+        self.title(window_title("TÍN HIỆU · MÔ PHỎNG"))
+        self.geometry(initial_geometry(self, 1650, 1000))
         self.minsize(1080, 700)
+        manage_window_display(self)
 
     def _build_layout(self) -> None:
         # Giữ bố cục hai cột cũ. Panel trái chỉ rộng hơn một chút để font lớn
         # không ép hoặc cắt nhãn; phần bảng vẫn nhận toàn bộ không gian còn lại.
-        self.configure(fg_color="#111318")
+        self.configure(fg_color="#F4F7FB")
         self.grid_columnconfigure(0, weight=0, minsize=420)
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
         self.left = ctk.CTkScrollableFrame(
-            self, width=405, corner_radius=0, fg_color="#15171B",
-            scrollbar_fg_color="#15171B",
-            scrollbar_button_color="#262B32",
-            scrollbar_button_hover_color="#3A3F47",
+            self, width=405, corner_radius=0, fg_color="#FFFFFF",
+            scrollbar_fg_color="#FFFFFF",
+            scrollbar_button_color="#CBD5E1",
+            scrollbar_button_hover_color="#DBEAFE",
         )
         self.left.grid(row=0, column=0, sticky="nsew")
         self.left.grid_columnconfigure(0, weight=1)
@@ -187,13 +197,17 @@ class VikingApp(DashboardPanelsMixin, DashboardActionsMixin, DashboardTablesMixi
         # weight used to stretch it on tall screens, leaving a large empty
         # strip below PREVIEW while taking space away from the orders table.
         self.right.grid_rowconfigure(1, weight=1)
-        self.right.grid_rowconfigure(2, weight=0, minsize=360)
+        self.right.grid_rowconfigure(2, weight=0, minsize=INFO_PANEL_HEIGHT)
         self._left_panel()
         self._right_panel()
         self.after_idle(self._sync_left_scrollbar)
         self.bind("<Configure>", self._on_dashboard_resize, add="+")
 
     def _on_dashboard_resize(self, _event=None) -> None:
+        if _event is not None and _event.widget not in (
+            self, self.left, self.left._parent_canvas,
+        ):
+            return
         # DPI updates emit Configure for many descendants. One deferred pass
         # lets layout settle without creating thousands of recursive idle jobs.
         if not self.running or getattr(self, "_dashboard_resize_after", None) is not None:

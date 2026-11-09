@@ -18,6 +18,9 @@ from .exit_modes import normalize_exit_modes
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_ROOT.parent
+# Product capability, deliberately not controlled by settings, credentials or .env.
+VIKING_MODE = True
+REAL_DISABLED = "VIKING_REAL_DISABLED"
 ENV_PATH = PACKAGE_ROOT / ".env"
 RUNTIME_ROOT = PACKAGE_ROOT / "runtime"
 ACCOUNTS_ROOT = RUNTIME_ROOT / "accounts"
@@ -148,7 +151,11 @@ DEFAULT_RULE_PARAMETERS: dict[str, Any] = {
     "buy_volume_min_ratio": 1.0,
     "sell_signal_use_ema": True,
     "sell_signal_use_rsi": True,
+    "sell_signal_require_ema_cross": False,
     "indicator_exit_policy": "ALERT",
+    "indicator_exit_sell_pct": 100.0,
+    "indicator_exit_sell_basis": "REMAINING",
+    "indicator_exit_repeat_enabled": True,
     "max_positions": 5,
     "initial_sl_pct": -3.5,
     "reentry_sl_pct": -2.5,
@@ -158,6 +165,7 @@ DEFAULT_RULE_PARAMETERS: dict[str, Any] = {
     "no_compound_enabled": True,
     "force_min_lot_enabled": True,
     "take_profit_pct": 7.0,
+    "take_profit_sell_pct": 100.0,
     "normal_arm_pct": 7.0,
     "normal_sell_pct": 33.0,
     "normal_sell_basis": "ORIGINAL",
@@ -175,6 +183,7 @@ DEFAULT_RULE_PARAMETERS: dict[str, Any] = {
     "normal_dynamic_enabled": True,
     "normal_t2_reset_enabled": False,
     "normal_repeat_enabled": True,
+    "normal_repeat_below_arm_enabled": False,
     "dynamic_sell_pct": 33.0,
     "dynamic_sell_basis": "ORIGINAL",
     "dynamic_repeat_enabled": True,
@@ -363,6 +372,22 @@ def is_priority_alert(settings: Any, symbol: str) -> bool:
             and normalized in getattr(settings, "priority_alert_symbols", ()))
 
 
+def trading_priority_symbols(settings: Any) -> list[str]:
+    """Only funded, enabled Priority codes reserve a new BOT slot."""
+    return priority_slot_symbols(
+        getattr(settings, "priority_symbols", ()),
+        getattr(settings, "priority_alert_symbols", ()),
+        getattr(settings, "priority_capital_enabled", False),
+        getattr(settings, "priority_allocations", {}),
+    )
+
+
+def priority_slot_symbols(symbols: Any, alerts: Any, private: bool, allocations: Any) -> list[str]:
+    rows = normalize_priority_allocations(allocations, symbols) if private else {}
+    return [symbol for symbol in symbols if symbol not in alerts
+            and (not private or priority_buy_limit(rows.get(symbol, {})) > 0)]
+
+
 @dataclass(slots=True)
 class AppSettings:
     watchlist: list[str] = field(default_factory=_watchlist_from_env)
@@ -387,6 +412,7 @@ class AppSettings:
     # notices. Broker validation, cash, quantities, tokens and sessions remain.
     skip_order_popups: bool = True
     telegram_enabled: bool = False
+    telegram_replay_missed: bool = False
     telegram_chat_id: str = ""
     telegram_token_env: str = "TELE_BOT_KEY"
     telegram_buy_delivery_mode: str = "IMMEDIATE"
@@ -469,6 +495,8 @@ class AppSettings:
             for symbol, exchange in (self.symbol_exchanges or {}).items()
             if str(symbol).strip() and str(exchange).strip().upper() in aliases
         }
+        if VIKING_MODE:
+            self.paper_mode = True
         self.paper_initial_balance = max(0.0, float(self.paper_initial_balance or 0.0))
         self.daily_stats_mode = str(self.daily_stats_mode or "DAILY").strip().upper()
         if self.daily_stats_mode not in {"DAILY", "SINCE_RESET"}:
@@ -484,6 +512,7 @@ class AppSettings:
         # Malformed values must not silently enable confirmation bypass.
         self.skip_order_popups = self.skip_order_popups is True
         self.telegram_chat_id = str(self.telegram_chat_id or "").strip()
+        self.telegram_replay_missed = self.telegram_replay_missed is True
         self.telegram_token_env = str(self.telegram_token_env or "TELE_BOT_KEY").strip()
         self.telegram_buy_delivery_mode = str(
             self.telegram_buy_delivery_mode or "IMMEDIATE"

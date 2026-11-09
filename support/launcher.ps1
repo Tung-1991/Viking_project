@@ -8,10 +8,12 @@ $ProjectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $PythonExe = Join-Path $ProjectRoot 'ckvnvenv\Scripts\python.exe'
 $PythonVersion = '3.13.16'
 $RepositoryUrl = $null
+$PreviousRepositoryUrls = @()
 $repositoryConfig = Join-Path $ProjectRoot 'support\repository.json'
 if (Test-Path -LiteralPath $repositoryConfig -PathType Leaf) {
     $repositorySettings = Get-Content -LiteralPath $repositoryConfig -Raw -Encoding UTF8 | ConvertFrom-Json
     $RepositoryUrl = [string]$repositorySettings.url
+    $PreviousRepositoryUrls = @($repositorySettings.previous_urls | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 }
 
 function Invoke-Native {
@@ -39,7 +41,7 @@ function Assert-AppStopped {
             $commandLine.IndexOf($PythonExe, [StringComparison]::OrdinalIgnoreCase) -ge 0
         )
         if ($sameEnvironment -and $commandLine -match 'viking_v2\.(main|services\.daemon)\b') {
-            throw 'Money Hunter dang chay. Dong app va launcher cu truoc khi cai package/cap nhat.'
+            throw 'VIKING dang chay. Dong app va launcher cu truoc khi cai package/cap nhat.'
         }
     }
 }
@@ -284,6 +286,40 @@ function Install-Packages {
     Write-Host '[OK] Git, VC++ x64, UTC+7, Python x64/Tk, package/DLL va source da qua kiem tra.'
 }
 
+function Remove-OldUpdateBackups {
+    param([string]$KeepPath)
+    # Only completed, launcher-owned snapshots inside this exact workspace.
+    $artifacts = [IO.Path]::GetFullPath((Join-Path $ProjectRoot '.artifacts'))
+    $backupRoot = [IO.Path]::GetFullPath((Join-Path $artifacts 'update-backups'))
+    foreach ($path in @($artifacts, $backupRoot)) {
+        if (-not (Test-Path -LiteralPath $path -PathType Container)) { return }
+        if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+    }
+    if ((Resolve-Path -LiteralPath $backupRoot).ProviderPath -ne $backupRoot) { return }
+    $completed = @(Get-ChildItem -LiteralPath $backupRoot -Directory -Force | Where-Object {
+        $_.Name -match '^\d{8}_\d{6}_[0-9a-f]{8}$' -and
+        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        (Test-Path -LiteralPath (Join-Path $_.FullName 'revision.txt') -PathType Leaf)
+    } | Sort-Object -Property @{Expression={ $_.FullName -eq $KeepPath }; Descending=$true},
+        @{Expression={ $_.Name.Substring(0, 15) }; Descending=$true},
+        @{Expression={ $_.CreationTimeUtc }; Descending=$true})
+    foreach ($item in @($completed | Select-Object -Skip 3)) {
+        try {
+            $target = [IO.Path]::GetFullPath($item.FullName)
+            if ([IO.Path]::GetDirectoryName($target) -ne $backupRoot -or
+                (Resolve-Path -LiteralPath $target).ProviderPath -ne $target) { continue }
+            # Skip a snapshot containing any links, even inside runtime.
+            $links = @(Get-ChildItem -LiteralPath $target -Recurse -Force -ErrorAction Stop |
+                Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } |
+                Select-Object -First 1)
+            if ($links.Count) { continue }
+            Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop
+        } catch {
+            Write-Warning '[BACKUP] Khong don duoc mot ban cu; giu lai de thu lan sau.'
+        }
+    }
+}
+
 function Backup-LocalData {
     param([string]$Revision)
     $stamp = (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -296,6 +332,8 @@ function Backup-LocalData {
         }
     }
     [IO.File]::WriteAllText((Join-Path $backup 'revision.txt'), $Revision + [Environment]::NewLine)
+    try { Remove-OldUpdateBackups $backup }
+    catch { Write-Warning '[BACKUP] Chua don duoc ban cu; ban sao luu moi van da luu.' }
     Write-Host "[BACKUP] $backup"
 }
 
@@ -310,16 +348,46 @@ function Assert-UpdatePaths {
     }
 }
 
+function Switch-Repository {
+    param([string]$GitExe)
+    Assert-AppStopped
+    try { $current = Invoke-Native $GitExe @('rev-parse', '--verify', '--quiet', 'HEAD') }
+    catch { $current = 'ZIP-before-migration' }
+    Write-Host '[GIT] Chuyen sang repo Viking_project private. Git co the yeu cau dang nhap GitHub tren may nay.'
+    # Authenticate and validate the incoming source before changing origin or files.
+    # A failed fetch must never reuse the previous origin/main or FETCH_HEAD.
+    try {
+        Invoke-Native $GitExe @('fetch', '--no-tags', $RepositoryUrl, 'refs/heads/main')
+    } catch {
+        Write-Host '[GIT] Chua tai duoc repo moi. Kiem tra quyen GitHub / ket noi, roi chon 2 thu lai.'
+        throw
+    }
+    $target = Invoke-Native $GitExe @('rev-parse', '--verify', 'FETCH_HEAD^{commit}')
+    Assert-UpdatePaths $GitExe $target
+    Assert-AppStopped
+    Backup-LocalData $current
+    Assert-AppStopped
+    Invoke-Native $GitExe @('config', '--local', '--replace-all', 'remote.origin.url', $RepositoryUrl)
+    Invoke-Native $GitExe @('config', '--local', '--replace-all', 'remote.origin.pushurl', $RepositoryUrl)
+    Invoke-Native $GitExe @('config', '--local', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+    Invoke-Native $GitExe @('update-ref', 'refs/remotes/origin/main', $target)
+    Invoke-Native $GitExe @('symbolic-ref', 'HEAD', 'refs/heads/main')
+    Invoke-Native $GitExe @('reset', '--hard', $target)
+    Invoke-Native $GitExe @('branch', '--set-upstream-to=origin/main', 'main')
+    Install-Packages
+    Write-Host '[OK] Da chuyen sang Viking_project va cap nhat. Lan sau dung muc 2; muc 1 mo app.'
+}
+
 function Connect-ZipRepository {
     param([string]$GitExe)
     Assert-AppStopped
-    if (-not $RepositoryUrl) { throw 'Chua co URL repo Money Hunter. Can support\repository.json truoc khi noi ban ZIP.' }
+    if (-not $RepositoryUrl) { throw 'Chua co URL repo VIKING. Can support\repository.json truoc khi noi ban ZIP.' }
     $hasMetadata = Test-Path -LiteralPath (Join-Path $ProjectRoot '.git')
     if ($hasMetadata) {
         # Resume a first connection interrupted during fetch; never retarget another remote.
         $origin = Invoke-Native $GitExe @('remote', 'get-url', 'origin')
         if ([string]$origin -ne $RepositoryUrl) {
-            throw 'Repo chua co revision va origin khong dung Money Hunter. Khong tu thay remote.'
+            throw 'Repo chua co revision va origin khong dung VIKING. Khong tu thay remote.'
         }
     }
     Write-Host '[GIT] Ban ZIP / ket noi chua hoan tat. Backup va tu noi GitHub...'
@@ -352,12 +420,16 @@ function Update-Code {
     if ([string]$inside -ne 'true') { throw 'Thu muc nay khong phai Git worktree.' }
     $gitRoot = Invoke-Native $git @('rev-parse', '--show-toplevel')
     if ([IO.Path]::GetFullPath([string]$gitRoot).TrimEnd('\', '/') -ine $ProjectRoot.TrimEnd('\', '/')) {
-        throw 'Git root khong trung thu muc Money Hunter. Khong ghi de.'
+        throw 'Git root khong trung thu muc VIKING. Khong ghi de.'
     }
     if ($RepositoryUrl) {
         $origin = Invoke-Native $git @('remote', 'get-url', 'origin')
         if ([string]$origin -ne $RepositoryUrl) {
-            throw 'Origin khong trung repo Money Hunter da cau hinh. Khong tu thay remote; kiem tra repo truoc khi cap nhat.'
+            if ($PreviousRepositoryUrls -contains [string]$origin) {
+                Switch-Repository $git
+                return
+            }
+            throw 'Origin khong trung repo VIKING da cau hinh. Khong tu thay remote; kiem tra repo truoc khi cap nhat.'
         }
     }
     try { $current = Invoke-Native $git @('rev-parse', '--verify', '--quiet', 'HEAD') }
@@ -436,7 +508,7 @@ function Open-LogFolder {
     }
     Write-Host "[LOG] Tai khoan $($selected.Account): $($selected.Path)"
     Write-Host '[DOC] daemon.log = backend; ui.log = giao dien; daemon-process.log = stdout/stderr.'
-    Write-Host '[DOC] .jsonl = log co cau truc; duoi ngay YYYY-MM-DD = log ngay cu.'
+    Write-Host '[DOC] logs/YYYY-MM-DD/: toi da 3 file/ngay, ghi noi; tu don sau 30 ngay.'
     Write-Host '[GUI] Loi DNSE: gui daemon.log dung ngay/gio loi. Windows co the hien ten daemon neu an duoi .log.'
     Invoke-Item -LiteralPath $selected.Path
 }
@@ -444,8 +516,10 @@ function Open-LogFolder {
 function Start-App {
     if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) { throw 'Chua co venv. Chon muc 4 > 2 truoc.' }
     Assert-AppStopped
+    try { Remove-OldUpdateBackups '' }
+    catch { Write-Warning '[BACKUP] Chua don duoc ban cu; thu lai lan mo sau.' }
     Write-Host '[START] Giu console nay de xem log. Ctrl+C hoac dong cua so app de dung.'
-    Write-Host '[LOG] viking_v2\runtime\accounts\<account>\logs\ (ui.log, daemon.log).'
+    Write-Host '[LOG] viking_v2\runtime\accounts\<account>\logs\YYYY-MM-DD\ (toi da 3 file/ngay, giu 30 ngay).'
     do {
         $savedPreference = $ErrorActionPreference
         try {

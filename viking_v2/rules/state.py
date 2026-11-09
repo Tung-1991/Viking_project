@@ -15,6 +15,11 @@ from ..trading.validation import MAX_DECISION_AGE
 
 
 _LEGACY_SIGNAL_NAMES = {"M": "BUY", "B": "SELL"}
+ORDER_PROGRESS_KINDS = {"BUY_PROGRESS", "SELL_PROGRESS"}
+ORDER_PROGRESS_FINAL = {"FILLED", "CANCELLED", "REJECTED", "EXPIRED", "FAILED"}
+ORDER_PROGRESS_URGENT = ORDER_PROGRESS_FINAL | {"UNKNOWN", "WAITING_TOKEN", "PAUSED"}
+ORDER_PROGRESS_DELAY = 10.0
+_ORDER_PROGRESS_FORWARD = {"PENDING": 0, "SENDING": 1, "WORKING": 2, "PARTIAL": 3}
 
 
 def _renamed_signal_keys(raw: Any) -> dict[str, Any]:
@@ -44,19 +49,108 @@ class RuleStateStore:
                 "telegram_signals": {},
                 "telegram_buy_watches": {},
                 "telegram_notices": {},
+                "telegram_protect_episodes": {},
+                "telegram_protect_steps": {},
                 "indicator_streams": {},
                 "buy_confirmations": {},
                 "signal_observations": {},
                 "entry_pauses": {},
                 "session_crosses": {},
                 "session_cross_used": {},
+                "session_buy_attempts": {},
+                "whipsaw_resets": {},
             },
         )
         self._lock = self.store.transaction
+        self._indicator_streams_seen: set[str] = set()
 
     @staticmethod
     def _position_key(symbol: str, trade_id: str) -> str:
         return f"{str(symbol or '').upper()}|{str(trade_id or '')}"
+
+    def configure_telegram_delivery(self, enabled: bool, destination: str, *, replay_missed: bool = False) -> str:
+        """Apply replay preference at durable delivery boundaries."""
+        with self._lock:
+            raw = self._read()
+            previous = raw.get("telegram_delivery") or {}
+            connection = (bool(enabled), str(destination or "").strip(), bool(replay_missed))
+            if (previous.get("enabled"), previous.get("destination"), previous.get("replay_missed", False)) != connection:
+                raw["telegram_delivery"] = {
+                    "enabled": connection[0], "destination": connection[1],
+                    "epoch": uuid.uuid4().hex, "since": time.time(),
+                    "replay_missed": connection[2],
+                }
+                retained = {}
+                if replay_missed:
+                    for identity, notice in raw["telegram_notices"].items():
+                        if notice.get("destination") == connection[1]:
+                            notice["delivery_epoch"] = raw["telegram_delivery"]["epoch"]
+                            # A transport already in flight may still acknowledge
+                            # success. Preserve its lease so that ack consumes the
+                            # retained copy instead of announcing it a second time.
+                            if not notice.get("attempt_id") or notice.get("retry_at", 0) <= time.time():
+                                notice["retry_at"] = 0.0
+                                notice.pop("attempt_id", None)
+                            retained[identity] = notice
+                    for receipt in raw["telegram_order_messages"].values():
+                        if receipt.get("destination") == connection[1]:
+                            receipt["delivery_epoch"] = raw["telegram_delivery"]["epoch"]
+                raw["telegram_notices"] = retained
+                for row in raw["symbols"].values():
+                    if isinstance(row, dict) and (row.get("indicator_exit_state") or {}).get("active"):
+                        row.setdefault("indicator_exit_observed_at", 0.0)
+                for watch in raw["telegram_buy_watches"].values():
+                    watch.setdefault("observed_at", 0.0)
+                self.store.write(raw)
+            return raw["telegram_delivery"]["epoch"]
+
+    def telegram_delivery_current(self, epoch: str = "") -> bool:
+        with self._lock:
+            state = self._read().get("telegram_delivery") or {}
+            return not state or bool(state.get("enabled") and (not epoch or state.get("epoch") == epoch))
+
+    @staticmethod
+    def _telegram_event_time(value: Any) -> float:
+        try:
+            result = float(value)
+        except (TypeError, ValueError):
+            try:
+                result = datetime.fromisoformat(str(value)).timestamp()
+            except (TypeError, ValueError, OverflowError, OSError):
+                return 0.0
+        return result if math.isfinite(result) else 0.0
+
+    @classmethod
+    def _telegram_notice_allowed(cls, raw: dict, notice: dict) -> bool:
+        state = raw.get("telegram_delivery") or {}
+        if not state:  # Stores used without a configured delivery service.
+            return True
+        if not state.get("enabled") or notice.get("destination") != state.get("destination"):
+            return False
+        if notice.get("delivery_epoch") and notice["delivery_epoch"] != state.get("epoch"):
+            return False
+        if state.get("replay_missed"):
+            return True
+        payload = notice.get("payload") or {}
+        event_time = next((payload[key] for key in ("event_at", "started_at", "armed_at", "observed_at")
+                           if payload.get(key) is not None), notice.get("created_at", 0))
+        if notice.get("category") == "closed":
+            event_time = (payload.get("cycle") or {}).get("closed_at", 0)
+        return cls._telegram_event_time(event_time) >= state.get("since", 0)
+
+    def observe_telegram_event(self, key: str, occurrence: str) -> bool:
+        """Remember suppressed direct events separately from successful delivery."""
+        with self._lock:
+            raw = self._read()
+            seen = raw.setdefault("telegram_events", {})
+            previous = seen.get(key) or {}
+            if previous.get("occurrence") != occurrence:
+                previous = {"occurrence": occurrence, "observed_at": time.time()}
+                seen[key] = previous
+                self.store.write(raw)
+            state = raw.get("telegram_delivery") or {}
+            return not state or bool(state.get("enabled") and (
+                state.get("replay_missed") or previous["observed_at"] >= state["since"]))
 
     def _read(self) -> dict[str, Any]:
         raw = self.store.read()
@@ -68,17 +162,81 @@ class RuleStateStore:
         raw["telegram_signals"] = raw.get("telegram_signals") if isinstance(raw.get("telegram_signals"), dict) else {}
         raw["telegram_buy_watches"] = raw.get("telegram_buy_watches") if isinstance(raw.get("telegram_buy_watches"), dict) else {}
         raw["telegram_notices"] = raw.get("telegram_notices") if isinstance(raw.get("telegram_notices"), dict) else {}
+        raw["telegram_order_messages"] = raw.get("telegram_order_messages") if isinstance(raw.get("telegram_order_messages"), dict) else {}
+        raw["telegram_protect_episodes"] = raw.get("telegram_protect_episodes") if isinstance(raw.get("telegram_protect_episodes"), dict) else {}
+        raw["telegram_wait_receipts"] = raw.get("telegram_wait_receipts") if isinstance(raw.get("telegram_wait_receipts"), dict) else {}
+        raw["telegram_protect_steps"] = raw.get("telegram_protect_steps") if isinstance(raw.get("telegram_protect_steps"), dict) else {}
         raw["indicator_streams"] = raw.get("indicator_streams") if isinstance(raw.get("indicator_streams"), dict) else {}
         raw["buy_confirmations"] = raw.get("buy_confirmations") if isinstance(raw.get("buy_confirmations"), dict) else {}
         raw["signal_observations"] = raw.get("signal_observations") if isinstance(raw.get("signal_observations"), dict) else {}
         raw["entry_pauses"] = raw.get("entry_pauses") if isinstance(raw.get("entry_pauses"), dict) else {}
-        for name in ("session_crosses", "session_cross_used"):
+        for name in ("session_crosses", "session_cross_used", "session_buy_attempts", "whipsaw_resets"):
             raw[name] = raw.get(name) if isinstance(raw.get(name), dict) else {}
         return raw
 
+    def whipsaw_reset(self, symbol: str, mode: str) -> dict:
+        with self._lock:
+            return dict(self._read()["whipsaw_resets"].get(f"{mode.upper()}|{symbol.upper()}") or {})
+
+    def unlock_whipsaw(self, symbol: str, mode: str, rows: list[dict], *, fast: int, slow: int,
+                       window: int, limit: int, expected_reset_id: str, now: datetime) -> bool:
+        """Acknowledge daily crossings through this session, without touching EMA/loss state."""
+        from .business import closes, whipsaw_snapshot
+
+        symbol, mode = symbol.strip().upper(), mode.upper()
+        if not symbol or mode not in {"REAL", "PAPER"} or now.tzinfo is None:
+            return False
+        today = now.astimezone(VN_TZ).date()
+        values = closes(rows)
+        if min(fast, slow, window, limit) <= 0 or len(values) < window + max(fast, slow):
+            return False
+        if len(values) != len(rows) or not all(math.isfinite(value) for value in values):
+            return False
+        try:
+            days = [datetime.fromtimestamp(float(row["time"]), VN_TZ).date() for row in rows]
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            return False
+        if days != sorted(set(days)) or days[-1] > today:
+            return False
+        key = f"{mode}|{symbol}"
+        with self._lock:
+            raw = self._read()
+            previous = raw["whipsaw_resets"].get(key) or {}
+            if previous.get("id", "") != expected_reset_id:
+                return False  # A concurrent/stale click must not start another reset epoch.
+            evidence = whipsaw_snapshot(rows, fast, slow, window, reset=previous)
+            if evidence["whipsaw_crossovers"] < limit:
+                return False
+            raw["whipsaw_resets"][key] = {
+                "id": uuid.uuid4().hex, "pair": f"{fast}/{slow}",
+                "after_session": today.isoformat(), "reset_at": now.isoformat(),
+                "previous_count": evidence["whipsaw_crossovers"],
+                "raw_count": evidence["whipsaw_raw_crossovers"], "window": window, "limit": limit,
+            }
+            self.store.write(raw)
+            return True
+
     def session_cross(self, symbol: str, stream: str) -> dict:
         with self._lock:
-            return dict(self._read()["session_crosses"].get(f"{stream.upper()}|{symbol.upper()}") or {})
+            raw = self._read()
+            key = f"{stream.upper()}|{symbol.upper()}"
+            row = dict(raw["session_crosses"].get(key) or {})
+            used = raw["session_cross_used"].get(key) or {}
+            claim = used.get("last_claim") or {}
+            if claim.get("used_phase") == "FILLED" and claim.get("used_at"):
+                row["last_fill"] = {"at": claim["used_at"], "order_id": claim.get("used_order_id", ""),
+                                    "side": claim.get("used_side", "BUY")}
+                # Older profile changes discarded admission. A confirmed fill
+                # from the prior watch is a durable lower bound we can recover;
+                # do not guess an earlier admission from a chart's cross count.
+                if (row.get("tracking_version") == 2 and used.get("watch_id") != row.get("watch_id")
+                        and row.get("profile_reset_reason") != "OBSERVATION_MODE"
+                        and claim["used_at"] < str(row.get("started_at", ""))):
+                    row.update(started_at=claim["used_at"],
+                               started_at_epoch=datetime.fromisoformat(claim["used_at"]).timestamp(),
+                               profile_rebuild_pending=True, profile_rebuild_from=claim["used_at"],
+                               recovered_anchor="CONFIRMED_FILL")
+            return row
 
     def sync_ema_watchlist(self, symbols, stream, *, now):
         """Admission/removal is durable; re-adding starts a new observation epoch."""
@@ -112,10 +270,34 @@ class RuleStateStore:
             raw = self._read()
             row = dict(evidence)
             used = raw["session_cross_used"].get(key) or {}
+            stored = raw["session_crosses"].get(key) or {}
+            fill = used.get("last_claim") or {}
+            if (row.get("profile_rebuilt_at") and fill.get("used_phase") == "FILLED"
+                    and str(fill.get("used_at", "")) > str((row.get("last_fill") or {}).get("at", ""))):
+                row.update(last_fill={"at": fill["used_at"], "order_id": fill.get("used_order_id", ""),
+                                      "side": fill.get("used_side", "BUY")},
+                           profile_rebuild_pending=True, profile_rebuild_from=max(row["started_at"], fill["used_at"]),
+                           ready=False, valid=False, state="UNKNOWN")
+            if (stored.get("watch_id") == row.get("watch_id") and stored.get("profile") == row.get("profile")
+                    and not row.get("profile_rebuilt_at") and stored.get("va_count_reset")):
+                # A sample built before the fill must not erase the committed reset.
+                row["va_count_reset"] = stored["va_count_reset"]
+            if (row.get("va_count_reset") or {}).get("cross_id") in used.get("released_ids", []):
+                row.pop("va_count_reset", None)
+                row["counts_unknown"] = stored.get("counts_unknown", bool(used.get("ids")))
+            if row.get("cross_id") in used.get("released_ids", []) and row.get("cross_id") not in used.get("ids", []):
+                for name in ("used_at", "used_order_id", "used_phase", "used_side", "va_count_reset"):
+                    row.pop(name, None)
+                row["used"] = False
+                if row.get("valid"):
+                    row["state"] = "SESSION_ACTIVE"
             if row.get("cross_id") in used.get("ids", []):
                 if row.get("valid"):
                     row["state"] = "SESSION_USED"
                 row["used"] = True
+                claim = used.get("last_claim") or {}
+                if claim.get("cross_id") == row.get("cross_id") or claim.get("used_phase") == "FILLED":
+                    row.update({name: claim[name] for name in ("used_at", "used_order_id", "used_phase", "used_side", "va_count_reset") if name in claim})
             raw["session_crosses"][key] = row
             self.store.write(raw)
             return dict(row)
@@ -134,20 +316,148 @@ class RuleStateStore:
                          and (row.get("tracking_version") == 2 or row.get("day") == datetime.fromtimestamp(checked, VN_TZ).date().isoformat())
                         and (allow_used or cross_id not in used.get("ids", [])))
 
-    def claim_session_cross(self, symbol: str, stream: str, cross_id: str, *, now: float | None = None) -> bool:
+    def claim_session_cross(self, symbol: str, stream: str, cross_id: str, *, now: float | None = None,
+                            order_id: str = "") -> bool:
+        """Consume verified fill evidence; planning uses the pending queue instead."""
         with self._lock:
             if not self.session_cross_available(symbol, stream, cross_id, now=now):
                 return False
-            key = f"{stream.upper()}|{symbol.upper()}"
+            return self.record_session_cross_fill(symbol, stream, order_id=order_id, now=now)
+
+    def remember_session_buy_attempts(self, orders) -> None:
+        """Recover attempts from old queues without marking an unfilled EMA as used."""
+        with self._lock:
+            raw, changed = self._read(), False
+            for order in orders:
+                cross = order.details.get("session_ema_cross") or {}
+                if order.side != "BUY" or order.source != "BOT" or not cross.get("cross_id"):
+                    continue
+                key = f"{order.execution_mode.upper()}|{order.symbol.upper()}"
+                attempts = raw["session_buy_attempts"].setdefault(key, {})
+                if cross["cross_id"] not in attempts:
+                    attempts[cross["cross_id"]] = order.id
+                    changed = True
+                if cross.get("profile") and cross.get("cross_timestamp"):
+                    event = f"EVENT:{cross['profile']}:{float(cross['cross_timestamp'])}"
+                    if event not in attempts:
+                        attempts[event] = order.id
+                        changed = True
+            if changed:
+                self.store.write(raw)
+
+    def claim_session_buy_attempt(self, symbol: str, stream: str, cross_id: str, order_id: str) -> bool:
+        """One automatic request per cross, independently of actual fill consumption."""
+        with self._lock:
+            if not self.session_cross_available(symbol, stream, cross_id):
+                return False
             raw = self._read()
-            row = raw["session_crosses"][key]
-            used = raw["session_cross_used"].get(key) or {}
-            ids = list(used.get("ids", [])) if used.get("watch_id") == row.get("watch_id") else []
-            raw["session_cross_used"][key] = {"day": row["day"], "watch_id": row.get("watch_id"), "ids": [*ids, cross_id]}
-            row["state"] = "SESSION_USED"
-            row["used"] = True
+            key = f"{stream.upper()}|{symbol.upper()}"
+            attempts = raw["session_buy_attempts"].setdefault(key, {})
+            row = raw["session_crosses"].get(key) or {}
+            if cross_id in attempts:
+                return False
+            if row.get("cross_replayed") and row.get("cross_timestamp"):
+                stamp = float(row["cross_timestamp"])
+                indexed = {value for name, value in attempts.items() if name.startswith("EVENT:")}
+                for name, attempted_id in attempts.items():
+                    try:
+                        if name.startswith("EVENT:"):
+                            _, pair, at = name.split(":", 2)
+                            if pair != row.get("profile"):
+                                continue
+                        elif attempted_id not in indexed and row.get("watch_id") in name:
+                            at = name.rsplit(":", 1)[-1]  # Legacy marker after its queue row was pruned.
+                        else:
+                            continue
+                        if stamp - 60 <= float(at) <= stamp:
+                            return False  # Minute reconstruction cannot create another attempt for a tick event.
+                    except (ValueError, TypeError):
+                        continue
+            attempts[cross_id] = order_id
+            if row.get("profile") and row.get("cross_timestamp"):
+                attempts[f"EVENT:{row['profile']}:{float(row['cross_timestamp'])}"] = order_id
             self.store.write(raw)
             return True
+
+    def record_session_cross_fill(self, symbol: str, stream: str, *, order_id: str,
+                                  side: str = "BUY", now: float | None = None,
+                                  evidence: dict | None = None) -> bool:
+        """Account BUY's first fill or SELL's last shares in the fill transaction."""
+        with self._lock:
+            key = f"{stream.upper()}|{symbol.upper()}"
+            raw = self._read()
+            row = raw["session_crosses"].get(key) or {}
+            if not row.get("initialized") or row.get("watch_active") is False:
+                return False
+            if evidence and evidence.get("watch_id") != row.get("watch_id"):
+                return False
+            used = raw["session_cross_used"].get(key) or {}
+            fills = list(used.get("filled_order_ids", [])) if used.get("watch_id") == row.get("watch_id") else []
+            if order_id and order_id in fills:
+                return False
+            ids = list(used.get("ids", [])) if used.get("watch_id") == row.get("watch_id") else []
+            from .ema_memory import consume_cross
+            row = consume_cross(row, now=datetime.fromtimestamp(time.time() if now is None else now, VN_TZ),
+                                order_id=order_id, side=side)
+            raw["session_crosses"][key] = row
+            claim = {"cross_id": row.get("cross_id", ""), **{name: row[name] for name in
+                     ("used_at", "used_order_id", "used_phase", "used_side", "va_count_reset") if name in row}}
+            ids.extend(value for value in (row.get("cross_id"), (evidence or {}).get("cross_id")) if value)
+            raw["session_cross_used"][key] = {"day": row["day"], "watch_id": row.get("watch_id"),
+                "ids": list(dict.fromkeys(ids)), "last_claim": claim,
+                "filled_order_ids": [*fills, order_id] if order_id else fills}
+            self.store.write(raw)
+            return True
+
+    def release_unfilled_session_claims(self, orders) -> None:
+        """Repair old queue-time claims only with the exact durable zero-fill order."""
+        orders = {item.id: item for item in orders}
+        with self._lock:
+            raw, changed = self._read(), False
+            for key, used in raw["session_cross_used"].items():
+                claim = used.get("last_claim") or {}
+                if claim.get("used_phase") == "FILLED":
+                    continue
+                row = raw["session_crosses"].get(key) or {}
+                cross_id = claim.get("cross_id") or row.get("cross_id")
+                if cross_id not in used.get("ids", []):
+                    continue
+                order = orders.get(claim.get("used_order_id"))
+                if not claim.get("used_order_id"):
+                    # Pre-ID versions still stored the exact cross in the intent.
+                    matches = [item for item in orders.values() if key == f"{item.execution_mode}|{item.symbol}"
+                               and item.side == "BUY"
+                               and (item.details.get("session_ema_cross") or {}).get("cross_id") == cross_id]
+                    order = matches[0] if len(matches) == 1 else None
+                if (not order or order.side != "BUY" or order.filled_quantity != 0
+                        or key != f"{order.execution_mode}|{order.symbol}"
+                        or order.details.get("fill_accounting_reconcile_required")):
+                    continue
+                evidence = order.details.get("session_ema_cross") or {}
+                if not evidence.get("cross_id") or evidence.get("cross_id") != cross_id:
+                    continue
+                if used.get("watch_id") != row.get("watch_id") or evidence.get("watch_id") != row.get("watch_id"):
+                    continue
+                if any(item.filled_quantity > 0 for item in orders.values()
+                       if key == f"{item.execution_mode}|{item.symbol}" and item.side == "BUY"
+                       and (item.details.get("session_ema_cross") or {}).get("cross_id") == cross_id):
+                    continue
+                used["ids"] = [value for value in used.get("ids", []) if value != cross_id]
+                used["released_ids"] = list(dict.fromkeys([*used.get("released_ids", []), cross_id]))
+                used.pop("last_claim", None)
+                if (row.get("va_count_reset") or {}).get("cross_id") == cross_id:
+                    row.pop("va_count_reset", None)
+                    row["counts_unknown"] = bool(used["ids"])
+                if row.get("cross_id") == cross_id:
+                    for name in ("used_at", "used_order_id", "used_phase", "used_side", "va_count_reset"):
+                        row.pop(name, None)
+                    row["used"] = False
+                    # Older resets lack a before-snapshot. Do not invent that count.
+                    row["counts_unknown"] = bool(used["ids"])
+                    row["state"] = "SESSION_ACTIVE" if row.get("valid") else row.get("state", "UNKNOWN")
+                changed = True
+            if changed:
+                self.store.write(raw)
 
     def start_entry_pause(
         self,
@@ -343,7 +653,10 @@ class RuleStateStore:
             raw = self._read()
             existing = raw["indicator_streams"].get(key) or {}
             if existing.get("interval") in {"1M", "2M", "5M"}:
-                raw["indicator_streams"].pop(key)
+                # Reject the unfinished minute, but retain the last valid E
+                # observation to detect a down-cross when fresh quotes return.
+                existing["invalidated"] = True
+                raw["indicator_streams"][key] = existing
                 self.store.write(raw)
 
     def observe_indicator_bucket(
@@ -383,11 +696,29 @@ class RuleStateStore:
             now = time.time()
             raw = self._read()
             existing = raw["indicator_streams"].get(key)
+            resumed = key not in self._indicator_streams_seen
+
+            def recover_exit():
+                if not isinstance(existing, dict) or str(existing.get("interval", "")).upper() != interval:
+                    return {}
+                old_exit = existing.get("exit_observation") or {}
+                previous_exit = dict(old_exit.get("current") or existing.get("snapshot") or {})
+                if previous_exit.get("signal_ready") is not True or any(
+                    previous_exit.get(name) != baseline.get(name) for name in periods
+                ):
+                    return {}
+                fresh = dict(build_snapshot(close_price) or {}) if math.isfinite(close_price) and close_price > 0 else {}
+                if fresh:
+                    fresh.update(signal_ready=True, indicator_price=close_price,
+                                 indicator_observed_at=datetime.fromtimestamp(now, VN_TZ).isoformat())
+                return {"current": fresh, "previous": previous_exit, "recovered": True}
+
             compatible = (
                 isinstance(existing, dict)
                 and str(existing.get("session", "")) == session_key
                 and str(existing.get("interval", "")).upper() == interval
                 and "signal_ready" in (existing.get("snapshot") or {})
+                and not existing.get("invalidated")
             )
             if compatible:
                 pending_bucket = int(existing.get("pending_bucket", 0) or 0)
@@ -402,6 +733,7 @@ class RuleStateStore:
                 compatible = False
                 accepted = baseline
             if not compatible:
+                exit_observation = recover_exit()
                 raw["indicator_streams"][key] = {
                     "session": session_key,
                     "interval": interval,
@@ -410,28 +742,43 @@ class RuleStateStore:
                     "pending_bucket": bucket_key,
                     "pending_close": close_price,
                     "accepted_bucket": 0,
+                    "exit_observation": exit_observation,
                     "updated_at": now,
                 }
                 self.store.write(raw)
+                self._indicator_streams_seen.add(key)
                 return {
                     "current": accepted, "previous": accepted,
                     "advanced": False, "bucket": 0,
+                    "exit_observation": exit_observation,
                 }
 
             pending_bucket = int(existing.get("pending_bucket", 0) or 0)
+            resumed_exit = recover_exit() if resumed and bucket_key >= pending_bucket else {}
             if bucket_key <= pending_bucket:
                 # Out-of-order ticks must not roll the close backwards. The
                 # latest observation in the active bucket wins.
                 if bucket_key == pending_bucket and math.isfinite(close_price) and close_price > 0:
                     existing["pending_close"] = close_price
+                    exit_observation = resumed_exit or existing.get("exit_observation") or {}
+                    if exit_observation.get("recovered"):
+                        if not resumed_exit:
+                            fresh = dict(build_snapshot(close_price) or {})
+                            if fresh:
+                                fresh.update(signal_ready=True, indicator_price=close_price,
+                                             indicator_observed_at=datetime.fromtimestamp(now, VN_TZ).isoformat())
+                            exit_observation["current"] = fresh
+                        existing["exit_observation"] = exit_observation
                     existing["updated_at"] = now
                     raw["indicator_streams"][key] = existing
                     self.store.write(raw)
+                    self._indicator_streams_seen.add(key)
                 return {
                     "current": accepted,
                     "previous": dict(existing.get("previous_snapshot") or accepted),
                     "advanced": False,
                     "bucket": int(existing.get("accepted_bucket", 0) or 0),
+                    "exit_observation": dict(existing.get("exit_observation") or {}),
                 }
 
             completed_close = float(existing.get("pending_close", 0.0) or 0.0)
@@ -447,6 +794,13 @@ class RuleStateStore:
                     indicator_observed_at=datetime.fromtimestamp(
                         (pending_bucket + 1) * minutes * 60, VN_TZ).isoformat(),
                 )
+            exit_observation = existing.get("exit_observation") or {}
+            if exit_observation:
+                exit_observation = {"current": current,
+                                    "previous": dict(exit_observation.get("current") or {}),
+                                    "recovered": False}
+            if resumed_exit:
+                exit_observation = resumed_exit
             existing.update(
                 session=session_key,
                 interval=interval,
@@ -455,13 +809,16 @@ class RuleStateStore:
                 pending_bucket=bucket_key,
                 pending_close=close_price,
                 accepted_bucket=pending_bucket,
+                exit_observation=exit_observation,
                 updated_at=now,
             )
             raw["indicator_streams"][key] = existing
             self.store.write(raw)
+            self._indicator_streams_seen.add(key)
             return {
                 "current": current, "previous": previous,
                 "advanced": True, "bucket": pending_bucket,
+                "exit_observation": exit_observation,
             }
 
     def confirmed_market_state(self) -> str:
@@ -612,7 +969,7 @@ class RuleStateStore:
             for protection_prefix in ("normal", "dynamic"):
                 count = int(current.get(protection_prefix + "_protection_count", 0) or 0)
                 last_key = protection_prefix + "_last_trigger_price"
-                if count and not current.get(last_key):
+                if protection_prefix == "dynamic" and count and not current.get(last_key):
                     current[last_key] = float(current.get("market_price", market_price) or market_price)
                 floor = float(current.get(protection_prefix + "_trigger_price", 0) or 0)
                 if floor > 0 and float(market_price or 0) > floor + 1e-9:
@@ -678,6 +1035,17 @@ class RuleStateStore:
                         current[name + "_pct"] = float(current[name]) / basis * 100.0
             if float(market_price or 0.0) > 0:
                 current["market_price"] = float(market_price)
+            from .protection import observe_arm_repeat
+            # Preserve counts/whole-trade MFE, but never invent the high of a
+            # post-sale round from the old lifetime peak during migration.
+            if current.get("normal_repeat_cycle_version") != 1:
+                current["normal_repeat_cycle_version"] = 1
+                current["normal_repeat_peak_price"] = 0.0
+                current["normal_alert_repeat_peak_price"] = 0.0
+            basis = float(entry_avg_price or current.get("entry_avg_price", 0) or 0)
+            if basis <= 0 and market_price > 0 and 1 + profit_pct / 100 > 0:
+                basis = market_price / (1 + profit_pct / 100)
+            observe_arm_repeat(current, price=float(market_price or 0), entry=basis, arm_pct=normal_arm_pct)
             current["updated_at"] = time.time()
             raw["symbols"][key] = current
             raw["symbols"].pop(symbol, None)
@@ -719,17 +1087,22 @@ class RuleStateStore:
                 completed_ids = list(current.get(prefix + "_completed_order_ids", []))
                 if execution_id and execution_id in processed:
                     if completed and trigger_price > 0 and execution_id not in completed_ids:
-                        current[prefix + "_last_trigger_price"] = trigger_price
+                        previous_price = float(current.get(prefix + "_last_trigger_price", 0) or 0)
+                        current[prefix + "_last_trigger_price"] = min(previous_price, trigger_price) if previous_price > 0 else trigger_price
                         current[prefix + "_repeat_rearmed"] = False
                         current[prefix + "_completed_order_ids"] = [*completed_ids, execution_id]
+                        if prefix == "normal":
+                            current["normal_repeat_peak_price"] = 0.0
+                            current["normal_repeat_pending"] = False
+                            current["normal_trigger_price"] = 0.0
                         self.store.write(raw)
                     return
                 current[prefix + "_protection_done"] = True
                 current[prefix + "_protection_count"] = max(
                     0, int(current.get(prefix + "_protection_count", 0) or 0),
                 ) + 1
-                # Preserve the original peak for audit. Repeat eligibility
-                # uses observed price/re-touch and its completion anchor.
+                # Preserve the event peak; the next ARM step uses profit points
+                # and may be raised by a freshly observed post-sale peak.
                 requested_peak = max(0.0, float(trigger_peak_pct or 0.0))
                 peak = requested_peak if requested_peak > 0 else max(
                     0.0, float(current.get("peak_profit_pct", 0.0) or 0.0),
@@ -738,6 +1111,10 @@ class RuleStateStore:
                 current[prefix + "_last_trigger_price"] = float(trigger_price or current.get("market_price", 0) or 0)
                 current[prefix + "_last_trigger_level"] = float(trigger_level or current.get(prefix + "_trigger_price", 0) or 0)
                 current[prefix + "_repeat_rearmed"] = False
+                if prefix == "normal":
+                    current["normal_repeat_peak_price"] = 0.0
+                    current["normal_repeat_pending"] = not completed
+                    current["normal_trigger_price"] = 0.0
                 if float(rearm_mfe_pct or 0.0) > 0:
                     current[prefix + "_rearm_mfe_pct"] = float(rearm_mfe_pct)
                 current[prefix + "_last_fill_at"] = time.time()
@@ -786,6 +1163,9 @@ class RuleStateStore:
                     0.0, float(rearm_mfe_pct or 0.0),
                 )
                 current[prefix + "_last_alert_price"] = float(trigger_price or current.get("market_price", 0) or 0)
+                if prefix == "normal":
+                    current["normal_alert_repeat_peak_price"] = 0.0
+                    current["normal_trigger_price"] = 0.0
                 current[prefix + "_last_trigger_level"] = float(trigger_level or current.get(prefix + "_trigger_price", 0) or 0)
                 current[prefix + "_repeat_rearmed"] = False
                 current[prefix + "_last_alert_at"] = time.time()
@@ -817,6 +1197,20 @@ class RuleStateStore:
             self.store.write(raw)
             return dict(current)
 
+    def start_dynamic(self, symbol: str, trade_id: str, *, active: bool, snapshot: dict) -> dict[str, Any]:
+        """Retain the first observed DYNAMIC activation, independently of delivery and ARM."""
+        if not active or not symbol or not trade_id:
+            return {}
+        with self._lock:
+            raw = self._read()
+            current = raw["symbols"].get(self._position_key(symbol, trade_id))
+            if not isinstance(current, dict) or current.get("price_history_verified") is False:
+                return {}
+            if not current.get("protect_dynamic_start_notice"):
+                current["protect_dynamic_start_notice"] = {**snapshot, "started_at": time.time()}
+                self.store.write(raw)
+            return dict(current)
+
     def observe_exit_wait(self, symbol: str, trade_id: str, snapshot: dict | None, *, cleared: bool = True) -> list[dict]:
         """Retain one notice per condition episode, including a missed first GUI poll."""
         with self._lock:
@@ -832,6 +1226,11 @@ class RuleStateStore:
             old_notice = next((row for row in current.get("exit_wait_notices", []) if row["kind"] == kind), {})
             fresh_event = bool((snapshot or {}).get("event_occurrence") and
                                snapshot["event_occurrence"] != old_notice.get("event_occurrence"))
+            if snapshot and kind.startswith("PROTECT ") and old_notice and snapshot.get("repeat_enabled") is True:
+                step = float(snapshot.get("repeat_step_pct", 0) or 0)
+                anchor, price = float(old_notice.get("price", 0) or 0), float(snapshot.get("price", 0) or 0)
+                fresh_event |= (0 < step < 100 and math.isfinite(price) and anchor > 0
+                                and 0 < price <= anchor * (1 - step / 100) + 1e-9)
             if kind and (kind != prior or fresh_event):
                 sequence = int(current.get("exit_wait_sequence", 0)) + 1
                 current["exit_wait_sequence"] = sequence
@@ -886,8 +1285,9 @@ class RuleStateStore:
             # Untrusted price-derived ARM/floors cannot survive a price repair.
             # Actual executions, sold amounts and repeat counters remain intact.
             for name in ("normal_armed", "normal_armed_at", "normal_trigger_price", "dynamic_trigger_price",
-                         "normal_sellable_peak_profit_pct", "protect_arm_notice",
+                         "normal_sellable_peak_profit_pct", "protect_arm_notice", "protect_dynamic_start_notice",
                          "normal_repeat_rearmed", "dynamic_repeat_rearmed",
+                         "normal_repeat_peak_price", "normal_alert_repeat_peak_price", "normal_repeat_cycle_version",
                          "normal_last_trigger_peak_pct", "normal_last_alert_peak_pct",
                          "normal_rearm_mfe_pct", "normal_alert_rearm_mfe_pct",
                          "normal_last_trigger_level", "dynamic_last_trigger_level",
@@ -937,6 +1337,10 @@ class RuleStateStore:
             from .protection import dynamic_floor_previous
             previous_trigger = (dynamic_floor_previous(current, retention_pct) if stage == "DYN" and retention_pct is not None
                                 else float(current.get(prefix + "_trigger_price", 0.0) or 0.0))
+            if stage == "ARM" and (current.get("normal_protection_count") or current.get("normal_alert_count")):
+                # The new round may peak below the previous round. Its own
+                # observed high is monotonic; lifetime floors cannot leak in.
+                previous_trigger = 0.0
             current[prefix + "_trigger_price"] = max(
                 max(0.0, previous_trigger),
                 trigger,
@@ -968,6 +1372,31 @@ class RuleStateStore:
             raw["symbols"].pop(symbol, None)
             self.store.write(raw)
             return dict(current)
+
+    def save_indicator_exit_state(self, symbol: str, trade_id: str, state: dict, *, filled_episode: int = 0) -> float:
+        if not trade_id:
+            return 0.0
+        from .indicator_exit import record_exit_fill
+        with self._lock:
+            raw = self._read()
+            key = self._position_key(symbol, trade_id)
+            row = dict(raw["symbols"].get(key) or {"trade_id": trade_id})
+            previous = row.get("indicator_exit_state") or {}
+            # A daemon observation captured before a fill must not erase it.
+            next_state = dict(state or previous)
+            if int(next_state.get("episode", 0) or 0) < int(previous.get("episode", 0) or 0):
+                next_state = dict(previous)
+            next_state["filled_episode"] = max(int(previous.get("filled_episode", 0) or 0),
+                                                int(next_state.get("filled_episode", 0) or 0))
+            if filled_episode:
+                next_state = record_exit_fill(next_state, filled_episode)
+            row["indicator_exit_state"] = next_state
+            if next_state.get("active") and (next_state.get("episode") != previous.get("episode")
+                                              or "indicator_exit_observed_at" not in row):
+                row["indicator_exit_observed_at"] = time.time()
+            raw["symbols"][key] = row
+            self.store.write(raw)
+            return float(row.get("indicator_exit_observed_at", 0))
 
     def position_metrics(self, symbol: str, trade_id: str) -> dict[str, Any]:
         raw = self._read()["symbols"]
@@ -1062,16 +1491,260 @@ class RuleStateStore:
             self.store.write(raw)
             return True
 
+    @staticmethod
+    def _telegram_protect_step(alert_key: str, notice: dict) -> int:
+        """Accept only a numbered ALERT that carries the rule's full-step evidence."""
+        payload = notice.get("payload") or {}
+        step = payload.get("protect_step")
+        if step is None:
+            return 0  # Legacy messages retain the conservative breach latch.
+        try:
+            parts = alert_key.split("|")
+            if (len(parts) != 6 or parts[:2] != ["TELEGRAM", "EXIT"]
+                    or parts[2] not in {"ARM", "DYN"} or not parts[4]
+                    or payload.get("notice_kind") != "PROTECT_HIT" or payload.get("policy") != "ALERT"):
+                return -1
+            number = int(step["number"])
+            if number < 1 or number != step["number"]:
+                return -1
+            if str(notice.get("occurrence", "")).upper() != f"{parts[5]}|{parts[4]}|{parts[2]}|{number}":
+                return -1
+            from .protection import repeat_trigger_price, arm_repeat_peak_key
+            prefix = "dynamic" if parts[2] == "DYN" else "normal"
+            state = {prefix + "_alert_count": number - 1, prefix + "_last_alert_price": float(step["previous_price"])}
+            if parts[2] == "ARM" and number > 1:
+                peak = float(step["round_peak_price"])
+                entry, arm_pct = float(step["entry_price"]), float(step["arm_pct"])
+                if not (math.isfinite(peak) and entry > 0 and arm_pct >= 0):
+                    return -1
+                if peak > 0 and (peak <= float(step["previous_price"]) or peak + 1e-9 < entry * (1 + arm_pct / 100)):
+                    return -1
+                if not step.get("below_arm_enabled", False) and float(step["price"]) + 1e-9 < entry * (1 + arm_pct / 100):
+                    return -1
+                state[arm_repeat_peak_key("ALERT")] = peak
+                state["entry_avg_price"] = entry
+            threshold = repeat_trigger_price(
+                state,
+                stage=parts[2], policy="ALERT", repeat=step["repeat"] is True,
+                level=float(payload["protect_price"]), step_pct=float(step["step_pct"]),
+                entry_price=float(step.get("entry_price", 0) or 0),
+            )
+            price, level = float(step["price"]), float(step["level"])
+            if (not all(math.isfinite(value) and value > 0 for value in (price, level, threshold))
+                    or abs(level - threshold) > 1e-8 or price > threshold + 1e-9):
+                return -1
+            return number
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return -1
+
+    @staticmethod
+    def _telegram_protect_state(alert_key: str, notice: dict) -> str:
+        parts = alert_key.split("|")
+        if (len(parts) != 6 or parts[:2] != ["TELEGRAM", "EXIT"]
+                or parts[2] not in {"ARM", "DYN"} or not parts[4]):
+            return ""
+        payload = notice.get("payload") or {}
+        if payload.get("protect_step") is not None:
+            return ""  # Numbered rule steps are durable across price recoveries.
+        if payload.get("notice_kind") == "PROTECT_HIT" and not payload.get("order_id"):
+            return "ALERT" if payload.get("policy") != "AUTO" else "AUTO_NO_ORDER"
+        if payload.get("notice_kind") == "EXIT_WAIT" and str(payload.get("kind", "")).startswith("PROTECT "):
+            return ("WAITING_STOCK" if int(payload.get("sellable_quantity", 0) or 0) < 100 else "SELLABLE") + (
+                "_PAUSED" if payload.get("auto_sell_paused") else "")
+        return ""  # Actual SELL requests retain their order identity.
+
+    def _attach_telegram_protect_episode(self, raw: dict, alert_key: str, notice: dict) -> dict | None:
+        if (notice.get("payload") or {}).get("notice_kind") == "EXIT_WAIT":
+            return None  # A retained observation never acquires a new identity on recovery.
+        state = self._telegram_protect_state(alert_key, notice)
+        if not state:
+            return None
+        episodes = raw["telegram_protect_episodes"]
+        episode = episodes.get(alert_key)
+        if not episode or not episode.get("active"):
+            episode = episodes[alert_key] = {"id": uuid.uuid4().hex, "active": True, "delivered": []}
+        notice.update(protect_episode=episode["id"], protect_state=state)
+        return episode
+
+    @staticmethod
+    def _telegram_wait_delivered(raw: dict, alert_key: str, notice: dict) -> bool:
+        """Notification-only REPEAT; never consume the strategy's alert/sell counters."""
+        payload = notice.get("payload") or {}
+        if payload.get("notice_kind") != "EXIT_WAIT":
+            return False
+        receipts = raw.get("telegram_wait_receipts", {}).get(alert_key, {})
+        if notice.get("occurrence") in receipts.get("events", []):
+            return True
+        state = RuleStateStore._telegram_protect_state(alert_key, notice)
+        anchor = receipts.get("states", {}).get(state)
+        if not state or not anchor:
+            return False
+        try:
+            step = float(payload.get("repeat_step_pct", 0))
+            price = float(payload.get("price", 0))
+            return not (payload.get("repeat_enabled") is True and 0 < step < 100
+                        and math.isfinite(price) and 0 < price <= float(anchor) * (1 - step / 100) + 1e-9)
+        except (TypeError, ValueError, OverflowError):
+            return True
+
+    def observe_telegram_protect_price(self, alert_key: str, price: float, level: float) -> None:
+        """Only a valid price above the floor ends a notification episode; never alter trade REPEAT."""
+        if not all(math.isfinite(value) and value > 0 for value in (price, level)) or price <= level + 1e-9:
+            return
+        with self._lock:
+            raw = self._read()
+            episode = raw["telegram_protect_episodes"].get(alert_key)
+            changed = bool(episode and episode.get("active"))
+            if changed:
+                episode["active"] = False
+            for identity, notice in list(raw["telegram_notices"].items()):
+                if (notice.get("alert_key") == alert_key and self._telegram_protect_state(alert_key, notice)
+                        and not notice.get("attempt_id")):
+                    raw["telegram_notices"].pop(identity)
+                    changed = True
+            if changed:
+                self.store.write(raw)
+
+    def _queue_order_progress(self, raw: dict, alert_key: str, occurrence: str, notice: dict, now: float) -> str:
+        """Keep one latest unsent status per request; never replace an active lease."""
+        identity = hashlib.sha256(f"{alert_key}\0{occurrence}".encode()).hexdigest()
+        if identity in raw["telegram_notices"]:
+            return identity
+        previous = raw["processed_alerts"].get(alert_key)
+        if previous == occurrence or isinstance(previous, dict) and previous.get("occurrence") == occurrence:
+            return ""
+        pending = [item for item in raw["telegram_notices"].values()
+                   if item.get("alert_key") == alert_key]
+        intent = notice["payload"]["intent"]
+        receipt = raw["telegram_order_messages"].get(alert_key, {})
+        cycle = notice["payload"].get("closed_cycle")
+        if cycle:
+            closed_key = f"TELEGRAM|CLOSED|{cycle['execution_mode']}|{cycle['id']}|{cycle['symbol']}"
+            old = raw["processed_alerts"].get(closed_key)
+            if (isinstance(old, dict) and old.get("occurrence") == cycle["id"]
+                    or old == cycle["id"]
+                    or any(item.get("alert_key") == closed_key for item in raw["telegram_notices"].values())):
+                for item in pending:
+                    if not item.get("attempt_id"):
+                        raw["telegram_notices"].pop(item["id"])
+                self.store.write(raw)
+                return ""
+            notice["closed_alert_key"] = closed_key
+        if (receipt.get("closed_trade_id") and receipt["closed_trade_id"] == intent.get("trade_id")
+                or not notice["payload"].get("closed_cycle") and any(
+                    item.get("payload", {}).get("closed_cycle") for item in pending)):
+            return ""  # The position summary already includes its final SELL.
+        for old in [receipt, *[item.get("payload", {}).get("intent", {}) for item in pending]]:
+            if old.get("attempt", 0) > intent.get("attempt", 0):
+                return ""
+            if (old.get("attempt", 0) == intent.get("attempt", 0)
+                    and old.get("status") in _ORDER_PROGRESS_FORWARD
+                    and intent.get("status") in _ORDER_PROGRESS_FORWARD
+                    and _ORDER_PROGRESS_FORWARD[old["status"]] > _ORDER_PROGRESS_FORWARD[intent["status"]]
+                    and old.get("filled_quantity", 0) >= intent.get("filled_quantity", 0)):
+                return ""
+            if (old.get("filled_quantity", 0) > intent.get("filled_quantity", 0)
+                    and intent.get("status") != "UNKNOWN"):
+                return ""
+            if (old.get("status") in ORDER_PROGRESS_FINAL
+                    and intent.get("status") not in ORDER_PROGRESS_FINAL
+                    and old.get("filled_quantity", 0) >= intent.get("filled_quantity", 0)
+                    and old.get("attempt", 0) >= intent.get("attempt", 0)):
+                return ""  # Do not resurrect a completed request from an older render.
+        urgent = intent.get("status") in ORDER_PROGRESS_URGENT
+        due_at, retry_at, created_at = now if urgent else now + ORDER_PROGRESS_DELAY, 0.0, now
+        for old in pending:
+            if not urgent:
+                due_at = min(due_at, old.get("progress_due_at", old["created_at"]))
+                created_at = min(created_at, old["created_at"])
+                if not old.get("attempt_id"):
+                    retry_at = max(retry_at, old.get("retry_at", 0))
+            if not old.get("attempt_id") or now >= old.get("retry_at", 0):
+                raw["telegram_notices"].pop(old["id"])
+        revision = max([receipt.get("progress_revision", 0)] +
+                       [item.get("progress_revision", 0) for item in pending]) + 1
+        raw["telegram_notices"][identity] = {
+            **notice, "id": identity, "alert_key": alert_key, "occurrence": occurrence,
+            "created_at": created_at, "retry_at": retry_at, "cooldown_seconds": 0.0,
+            "progress_due_at": due_at, "progress_revision": revision,
+        }
+        self.store.write(raw)
+        return identity
+
+    def telegram_order_delivery(self, identity: str, attempt_id: str, transport_key: str) -> dict | None:
+        """Recheck a leased snapshot and retrieve only this bot/chat's editable message."""
+        with self._lock:
+            raw = self._read()
+            notice = raw["telegram_notices"].get(identity)
+            if (not notice or notice.get("attempt_id") != attempt_id
+                    or any(other.get("alert_key") == notice["alert_key"]
+                           and other.get("progress_revision", 0) > notice.get("progress_revision", 0)
+                           for other in raw["telegram_notices"].values())):
+                return None
+            saved = raw["telegram_order_messages"].get(notice["alert_key"], {})
+            if (saved.get("destination") == notice["destination"]
+                    and saved.get("delivery_epoch") == notice.get("delivery_epoch", "")
+                    and saved.get("transport_key") == transport_key):
+                return dict(saved)
+            return {}
+
+    def telegram_order_progress_exists(self, symbol: str, mode: str, order_id: str) -> bool:
+        """Legacy SELL alerts must not repeat a request already covered by progress."""
+        key = f"TELEGRAM|SELL_PROGRESS|{mode}|{order_id}|{symbol}".upper()
+        with self._lock:
+            raw = self._read()
+            return (key in raw["telegram_order_messages"] or key in raw["processed_alerts"]
+                    or any(item.get("alert_key") == key for item in raw["telegram_notices"].values()))
+
+    def telegram_closed_summary_exists(self, symbol: str, mode: str, trade_id: str) -> bool:
+        """Only an actual CLOSED callback can identify and summarize the last SELL."""
+        if not trade_id:
+            return False
+        key = f"TELEGRAM|CLOSED|{mode}|{trade_id}|{symbol}"
+        with self._lock:
+            raw = self._read()
+            return (key in raw["processed_alerts"] or any(
+                item.get("alert_key") == key or item.get("closed_alert_key") == key
+                for item in raw["telegram_notices"].values()))
+
     def queue_telegram_notice(self, alert_key: str, occurrence: str, notice: dict[str, Any],
                               cooldown_seconds: float = 0.0) -> str:
         """Persist original evidence before delivery; failures never consume dedup."""
-        identity = hashlib.sha256(f"{alert_key}\0{occurrence}".encode()).hexdigest()
         now = time.time()
         with self._lock:
             raw = self._read()
+            notice = dict(notice)
+            if not self._telegram_notice_allowed(raw, notice):
+                return ""
+            notice["delivery_epoch"] = (raw.get("telegram_delivery") or {}).get("epoch", "")
+            if notice.get("payload", {}).get("notice_kind") in ORDER_PROGRESS_KINDS:
+                return self._queue_order_progress(raw, alert_key, occurrence, notice, now)
+            if notice.get("payload", {}).get("notice_kind") == "EXIT_WAIT" and alert_key not in raw["telegram_wait_receipts"]:
+                state = self._telegram_protect_state(alert_key, notice)
+                prior_episode = raw["telegram_protect_episodes"].get(alert_key) or {}
+                if state and state in prior_episode.get("delivered", []):
+                    # Upgrade an already delivered legacy wait without re-announcing it.
+                    raw["telegram_wait_receipts"][alert_key] = {
+                        "events": [occurrence], "states": {state: notice["payload"].get("price", 0)}}
+                    self.store.write(raw)
+                    return ""
+            source = {**notice, "occurrence": occurrence}
+            if self._telegram_wait_delivered(raw, alert_key, source):
+                return ""
+            step = self._telegram_protect_step(alert_key, {**notice, "occurrence": occurrence})
+            if step < 0 or (step and step <= raw["telegram_protect_steps"].get(alert_key, 0)):
+                return ""
+            if step:
+                notice["protect_step_number"] = step
+            episode = self._attach_telegram_protect_episode(raw, alert_key, notice)
+            if episode is not None:
+                if notice["protect_state"] in episode["delivered"]:
+                    return ""
+                occurrence = f"{episode['id']}|{notice['protect_state']}"
+            identity = hashlib.sha256(f"{alert_key}\0{occurrence}".encode()).hexdigest()
             if identity in raw["telegram_notices"]:
                 saved = raw["telegram_notices"][identity]
-                if notice.get("batch_technical") and (
+                if (notice.get("batch_technical") or episode is not None) and (
                         not saved.get("attempt_id") or now >= saved.get("retry_at", 0.0)):
                     saved.pop("attempt_id", None)
                     saved.update(payload=notice["payload"], watch_id=notice.get("watch_id", ""))
@@ -1081,15 +1754,38 @@ class RuleStateStore:
             if isinstance(previous, dict):
                 if previous.get("occurrence") == occurrence:
                     return ""
-                if now < float(previous.get("claimed_at", 0)) + cooldown_seconds:
+                if (not step and episode is None and notice.get("payload", {}).get("notice_kind") != "EXIT_WAIT"
+                        and now < float(previous.get("claimed_at", 0)) + cooldown_seconds):
                     return ""
             elif previous == occurrence:
                 return ""
-            if any(item.get("alert_key") == alert_key
-                   and now < item["created_at"] + cooldown_seconds
-                   for item in raw["telegram_notices"].values()):
+            if (not step and episode is None and notice.get("payload", {}).get("notice_kind") != "EXIT_WAIT"
+                    and any(item.get("alert_key") == alert_key
+                            and now < item["created_at"] + cooldown_seconds
+                            for item in raw["telegram_notices"].values())):
                 return ""
             created_at, retry_at = now, 0.0
+            if notice.get("payload", {}).get("notice_kind") == "EXIT_WAIT":
+                for pending_id, pending in list(raw["telegram_notices"].items()):
+                    if (pending.get("alert_key") == alert_key
+                            and pending.get("payload", {}).get("notice_kind") == "EXIT_WAIT"
+                            and self._telegram_protect_state(alert_key, pending) == self._telegram_protect_state(alert_key, notice)
+                            and not pending.get("attempt_id")):
+                        if float(pending.get("payload", {}).get("observed_at", 0)) > float(notice["payload"].get("observed_at", 0)):
+                            return ""
+                        created_at = min(created_at, pending["created_at"])
+                        retry_at = max(retry_at, pending.get("retry_at", 0))
+                        raw["telegram_notices"].pop(pending_id)
+            if step:
+                for pending_id, pending in list(raw["telegram_notices"].items()):
+                    if pending.get("alert_key") != alert_key:
+                        continue
+                    pending_step = int(pending.get("protect_step_number", 0))
+                    if pending_step > step:
+                        return ""  # An older GUI snapshot cannot replace a newer qualified step.
+                    if (pending_step or self._telegram_protect_state(alert_key, pending) == "ALERT") and not pending.get("attempt_id"):
+                        retry_at = max(retry_at, pending.get("retry_at", 0.0))
+                        raw["telegram_notices"].pop(pending_id)
             if notice.get("batch_technical"):
                 # Coalesce only unsent technical notices. Never replace evidence
                 # already leased to a sender, or reset the original batch clock.
@@ -1105,6 +1801,7 @@ class RuleStateStore:
             raw["telegram_notices"][identity] = {
                 **notice, "id": identity, "alert_key": alert_key,
                 "occurrence": occurrence, "created_at": created_at, "retry_at": retry_at,
+                "cooldown_seconds": max(0.0, float(cooldown_seconds or 0.0)),
             }
             self.store.write(raw)
             return identity
@@ -1114,13 +1811,72 @@ class RuleStateStore:
             return sorted(self._read()["telegram_notices"].values(),
                           key=lambda item: item["created_at"])
 
-    def claim_telegram_notice(self, identity: str) -> dict[str, Any] | None:
-        """Lease a send for 60 seconds, so concurrent polls cannot duplicate it."""
+    def telegram_notice_delivered(self, alert_key: str, occurrence: str, *, destination: str = "") -> bool:
+        """Read a delivery receipt without consuming or claiming the event."""
+        with self._lock:
+            raw = self._read()
+            previous = raw["processed_alerts"].get(alert_key)
+            return (isinstance(previous, dict) and previous.get("occurrence") == occurrence
+                    and (not destination or (previous.get("destination") == destination
+                         and previous.get("delivery_epoch", "") == (raw.get("telegram_delivery") or {}).get("epoch", ""))))
+
+    def claim_telegram_notice(self, identity: str, *, cooldowns: dict[str, float] | None = None) -> dict[str, Any] | None:
+        """Lease one send per bucket, rechecking delivery dedup/cooldown including legacy pending notices."""
         with self._lock:
             raw = self._read()
             notice = raw["telegram_notices"].get(identity)
             now = time.time()
-            if not notice or now < notice.get("retry_at", 0.0):
+            if not notice or now < max(notice.get("retry_at", 0.0), notice.get("progress_due_at", 0.0)):
+                return None
+            alert_key = notice["alert_key"]
+            if notice.get("payload", {}).get("notice_kind") in ORDER_PROGRESS_KINDS:
+                if any(other.get("alert_key") == alert_key
+                       and other.get("progress_revision", 0) > notice.get("progress_revision", 0)
+                       for other in raw["telegram_notices"].values()):
+                    raw["telegram_notices"].pop(identity)
+                    self.store.write(raw)
+                    return None
+            if self._telegram_wait_delivered(raw, alert_key, notice):
+                raw["telegram_notices"].pop(identity)
+                self.store.write(raw)
+                return None
+            step = self._telegram_protect_step(alert_key, notice)
+            if step < 0 or (step and step <= raw["telegram_protect_steps"].get(alert_key, 0)):
+                raw["telegram_notices"].pop(identity)
+                self.store.write(raw)
+                return None
+            if step and any(other_id != identity and other.get("alert_key") == alert_key
+                            and int(other.get("protect_step_number", 0)) > step
+                            for other_id, other in raw["telegram_notices"].items()):
+                raw["telegram_notices"].pop(identity)
+                self.store.write(raw)
+                return None
+            if not step and not notice.get("protect_episode"):
+                self._attach_telegram_protect_episode(raw, alert_key, notice)
+            if notice.get("protect_episode"):
+                episode = raw["telegram_protect_episodes"].get(alert_key) or {}
+                if (not episode.get("active") or episode.get("id") != notice["protect_episode"]
+                        or notice["protect_state"] in episode.get("delivered", [])):
+                    raw["telegram_notices"].pop(identity)
+                    self.store.write(raw)
+                    return None
+            cooldown = max(0.0, float((cooldowns or {}).get(
+                notice["category"], notice.get("cooldown_seconds", 0.0)) or 0.0))
+            if notice.get("payload", {}).get("notice_kind") in ORDER_PROGRESS_KINDS:
+                cooldown = 0.0  # A result must not wait for a status-alert cooldown.
+            previous = raw["processed_alerts"].get(alert_key)
+            if isinstance(previous, dict) and (previous.get("occurrence") == notice["occurrence"]
+                    or now < float(previous.get("claimed_at", 0.0)) + cooldown):
+                if (previous.get("occurrence") == notice["occurrence"] or
+                        (not step and not self._telegram_protect_state(alert_key, notice)
+                         and notice.get("payload", {}).get("notice_kind") != "EXIT_WAIT")):
+                    raw["telegram_notices"].pop(identity)
+                    self.store.write(raw)
+                return None
+            if any(other_id != identity and other.get("alert_key") == alert_key
+                   and other.get("attempt_id") and now < other.get("retry_at", 0.0)
+                   for other_id, other in raw["telegram_notices"].items()):
+                self.store.write(raw)
                 return None
             notice.update(attempt_id=uuid.uuid4().hex, retry_at=now + 60.0)
             self.store.write(raw)
@@ -1174,7 +1930,23 @@ class RuleStateStore:
             if expired:
                 self.store.write(raw)
 
-    def finish_telegram_notice(self, identity: str, attempt_id: str, *, sent: bool) -> dict[str, Any] | None:
+    def freeze_telegram_sale_context(self, identity: str, attempt_id: str, context: dict) -> dict | None:
+        """Persist display evidence before transport so retries keep the same PnL."""
+        with self._lock:
+            raw = self._read()
+            notice = raw["telegram_notices"].get(identity)
+            if (not notice or notice.get("attempt_id") != attempt_id
+                    or any(other.get("alert_key") == notice["alert_key"]
+                           and other.get("progress_revision", 0) > notice.get("progress_revision", 0)
+                           for other in raw["telegram_notices"].values())):
+                return None
+            if "sale_financial" not in notice["payload"]:
+                notice["payload"]["sale_financial"] = dict(context)
+                self.store.write(raw)
+            return dict(notice["payload"]["sale_financial"])
+
+    def finish_telegram_notice(self, identity: str, attempt_id: str, *, sent: bool,
+                               message_id: int = 0, transport_key: str = "") -> dict[str, Any] | None:
         """Commit delivery and the BUY watch together; retain failures for retry."""
         with self._lock:
             raw = self._read()
@@ -1182,9 +1954,49 @@ class RuleStateStore:
             if not notice or notice.get("attempt_id") != attempt_id:
                 return None
             lost = None
+            progress = notice.get("payload", {}).get("notice_kind") in ORDER_PROGRESS_KINDS
+            if progress and sent:
+                intent = notice["payload"]["intent"]
+                raw["telegram_order_messages"][notice["alert_key"]] = {
+                    **{key: intent.get(key) for key in ("status", "filled_quantity", "attempt")},
+                    "destination": notice["destination"], "delivery_epoch": notice.get("delivery_epoch", ""),
+                    "transport_key": transport_key, "message_id": message_id,
+                    "progress_revision": notice.get("progress_revision", 0),
+                    "closed_trade_id": (notice["payload"].get("closed_cycle") or {}).get("id", ""),
+                }
+                if notice.get("closed_alert_key"):
+                    raw["processed_alerts"][notice["closed_alert_key"]] = {
+                        "occurrence": notice["payload"]["closed_cycle"]["id"], "claimed_at": time.time()}
+            if progress and not sent and any(other.get("alert_key") == notice["alert_key"]
+                    and other.get("progress_revision", 0) > notice.get("progress_revision", 0)
+                    for other in raw["telegram_notices"].values()):
+                raw["telegram_notices"].pop(identity)
+                self.store.write(raw)
+                return None
             if sent:
+                if notice.get("payload", {}).get("notice_kind") == "EXIT_WAIT":
+                    receipts = raw.setdefault("telegram_wait_receipts", {}).setdefault(
+                        notice["alert_key"], {"events": [], "states": {}})
+                    if notice["occurrence"] not in receipts["events"]:
+                        receipts["events"].append(notice["occurrence"])
+                    state = self._telegram_protect_state(notice["alert_key"], notice)
+                    if state:
+                        receipts["states"][state] = notice["payload"].get("price", 0)
+                step = int(notice.get("protect_step_number", 0))
+                if step:
+                    raw["telegram_protect_steps"][notice["alert_key"]] = max(
+                        step, raw["telegram_protect_steps"].get(notice["alert_key"], 0))
+                    for old_id, old in list(raw["telegram_notices"].items()):
+                        if (old_id != identity and old.get("alert_key") == notice["alert_key"]
+                                and 0 < int(old.get("protect_step_number", 0)) <= step):
+                            raw["telegram_notices"].pop(old_id)
+                episode = raw["telegram_protect_episodes"].get(notice["alert_key"]) or {}
+                if episode.get("id") == notice.get("protect_episode") and notice.get("protect_state"):
+                    episode["delivered"] = sorted(set(episode.get("delivered", [])) | {notice["protect_state"]})
                 raw["processed_alerts"][notice["alert_key"]] = {
                     "occurrence": notice["occurrence"], "claimed_at": time.time(),
+                    **({"destination": notice["destination"], "delivery_epoch": notice.get("delivery_epoch", "")}
+                       if notice.get("payload", {}).get("notice_kind") == "OHLC_HEALTH" else {}),
                 }
                 raw["telegram_notices"].pop(identity)
                 watch = raw["telegram_buy_watches"].get(
@@ -1228,6 +2040,7 @@ class RuleStateStore:
                     "id": uuid.uuid4().hex, "symbol": str(symbol).upper(),
                     "execution_mode": str(stream).upper(), "session_key": session_key,
                     "active": True, "announced": False, "queued": False,
+                    "observed_at": (snapshot or {}).get("event_at", (snapshot or {}).get("observed_at", time.time())),
                     "session": dict((snapshot or {}).get("session") or {}),
                 }
             changed_to_lost = valid is False and bool(watch.get("active"))

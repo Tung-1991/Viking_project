@@ -23,13 +23,31 @@ def settlement_exit_snapshot(decision: StrategyDecision, position: dict, *, mode
     paused = position.get("auto_sell_enabled") is False or position.get("bot_trade_enabled") is False
     if paused:
         policy = "ALERT"
+    level = float(details.get("normal_trigger_price", 0) or 0)
+    if kind == "STOP_LOSS":
+        level = float(details.get("sl_price", 0) or 0)
+    elif kind == "TAKE_PROFIT":
+        value = float(details.get("tp_value", 0) or 0)
+        level = value if details.get("tp_mode") == "PRICE" else float(position.get("avg_price", 0) or 0) * (1 + value / 100)
     return {"symbol": decision.symbol, "execution_mode": mode, "kind": kind,
             "policy": policy, "price": float(details.get("current_price", 0) or 0),
             "sellable_quantity": int(position.get("trade_quantity", 0) or 0),
             "held_quantity": int(position.get("quantity", 0) or 0),
             "auto_sell_paused": paused,
             "peak_price": float(details.get("normal_peak_price", 0) or 0),
-            "protect_price": float(details.get("normal_trigger_price", 0) or 0),
+            "protect_price": level,
+            "indicators": dict(details.get("indicators") or {}),
+            "ema_enabled": details.get("indicator_exit_use_ema", True),
+            "rsi_enabled": details.get("indicator_exit_use_rsi", True),
+            "entry_price": float(position.get("avg_price", 0) or 0),
+            "mfe_pct": float(details.get("normal_mfe_pct", 0) or 0),
+            "trail_pct": float(details.get("normal_effective_trail_pct", 0) or 0),
+            "retention_pct": details.get("normal_retention_pct"),
+            "retention_until_pct": details.get("normal_retention_until_pct"),
+            "retention_enabled": details.get("normal_retention_enabled"),
+            "retention_until_enabled": details.get("normal_retention_until_enabled"),
+            "repeat_enabled": details.get("normal_repeat_enabled") is True,
+            "repeat_step_pct": float(details.get("normal_giveback_pct", 0) or 0),
             "event_occurrence": str(details.get("protect_occurrence", "") or "")}
 
 

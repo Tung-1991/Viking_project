@@ -10,7 +10,7 @@ from typing import Any
 from ..models import OrderIntent, StrategyDecision
 from ..trading.orders import OrderQueue
 from ..trading.portfolio import size_buy_order, sell_quantity_for_fraction
-from .protection import sale_quantity
+from .protection import sale_quantity, exit_priority
 from ..trading.state import TradeStateStore
 from ..trading.market import VN_TZ, in_buy_window, parse_clock_minute
 from .state import RuleStateStore
@@ -121,21 +121,37 @@ class StrategyOrderPlanner:
             if quantity <= 0:
                 return PlanResult(None, sizing.reason)
             session_cross = decision.details.get("ema_cross") or {}
-            claimed = (self.rule_state.claim_session_cross(symbol, execution_mode, session_cross.get("cross_id", ""))
-                       if session_cross.get("session") else self.rule_state.claim_signal(
-                           symbol, "BUY", candle_key, stream=execution_mode))
-            if not claimed:
-                return PlanResult(None, "BUY_SIGNAL_ALREADY_PROCESSED")
             alerted_id = (
                 decision.details.get("telegram_signal_id", "")
                 if isinstance(decision.details, dict)
                 else ""
             )
-            trade_id = str(portfolio.get("trade_id", "") or alerted_id or uuid.uuid4().hex)
+            trade_id = str(alerted_id if alerted_id and not self.trades.get(alerted_id) else uuid.uuid4().hex)
         else:
             trade_id = str(portfolio.get("trade_id", "") or "")
             remaining = max(0, int(portfolio.get("position_quantity", 0) or 0))
             position = portfolio.get("position") or {}
+            cycle = self.trades.get(trade_id) if trade_id else None
+            if cycle:
+                if cycle.symbol != symbol or cycle.execution_mode != str(execution_mode).upper():
+                    return PlanResult(None, "SELL_POSITION_MISMATCH")
+                remaining = min(remaining, cycle.open_quantity)
+                position = {**position, "entry_quantity": cycle.entry_quantity}
+                if decision.event == "TAKE_PROFIT" and "TAKE_PROFIT" in cycle.exit_events:
+                    return PlanResult(None, "TP_ALREADY_FILLED")
+            if decision.event == "INDICATOR_EXIT" and trade_id:
+                episode = int(decision.details.get("indicator_exit_episode", 0) or 0)
+                e_state = self.rule_state.position_metrics(symbol, trade_id).get("indicator_exit_state") or {}
+                if episode and (episode < int(e_state.get("episode", 0) or 0)
+                                or (episode == e_state.get("episode") and not e_state.get("active"))):
+                    return PlanResult(None, "E_CONDITION_EXPIRED")
+                if episode and int(e_state.get("filled_episode", 0) or 0) >= episode:
+                    return PlanResult(None, "E_SIGNAL_ALREADY_FILLED")
+                if (decision.details.get("indicator_exit_repeat_enabled") is False
+                        and int(e_state.get("filled_episode", 0) or 0) > 0):
+                    return PlanResult(None, "E_REPEAT_DISABLED")
+                if decision.details.get("indicator_exit_state"):
+                    self.rule_state.save_indicator_exit_state(symbol, trade_id, decision.details["indicator_exit_state"])
             quantity = sale_quantity(
                 remaining, int(position.get("entry_quantity", remaining) or remaining),
                 float(decision.quantity_fraction or 1.0), decision.details.get("sell_basis", "REMAINING"),
@@ -145,29 +161,22 @@ class StrategyOrderPlanner:
             active_sell = [
                 item
                 for item in self.queue.find_active(symbol, side="SELL", execution_mode=execution_mode)
-                if not trade_id or item.trade_id == trade_id
+                if not trade_id or not item.trade_id or item.trade_id == trade_id
             ]
             if active_sell:
-                priority = {
-                    "NORMAL_PROTECTION": 1,
-                    "DYNAMIC_PROTECTION": 1,
-                    "PRICE_PROTECTION": 1,
-                    "INDICATOR_EXIT": 2,
-                    "TAKE_PROFIT": 3,
-                    "STOP_LOSS": 4,
-                }
                 requested_reason = str(decision.event or decision.reason or "").upper()
-                requested_priority = priority.get(requested_reason, 0)
+                requested_priority = exit_priority(requested_reason, float(decision.quantity_fraction or 1.0))
                 broker_reserved = 0
                 for existing in active_sell:
-                    existing_reasons = [
-                        value for value in str(existing.reason or "").upper().split("+") if value
-                    ]
-                    existing_priority = max(
-                        (priority.get(value, 0) for value in existing_reasons), default=0,
-                    )
+                    if trade_id and not existing.trade_id:
+                        return PlanResult(None, "SELL_ALREADY_PENDING")
+                    allocation = existing.details.get("exit_allocation") or {}
+                    existing_fraction = float(allocation.get("requested_pct", existing.details.get("sell_share_pct", 100))) / 100
+                    existing_priority = exit_priority(existing.reason, existing_fraction)
                     if (
-                        requested_priority > existing_priority
+                        (requested_priority > existing_priority or (
+                            existing.reason == "TAKE_PROFIT" and existing.sell_wait_policy == "RECHECK"
+                            and decision.details.get("take_profit_active") is False))
                         and existing.status.upper() in {"PENDING", "WAITING_TOKEN", "WAITING_SETTLEMENT"}
                     ):
                         replace_sell_ids.append(existing.id)
@@ -186,6 +195,9 @@ class StrategyOrderPlanner:
                     quantity = sell_quantity_for_fraction(max(0, target - broker_reserved), 1.0)
                 if quantity <= 0:
                     return PlanResult(None, "SELL_ALREADY_PENDING")
+            if (decision.event == "INDICATOR_EXIT" and decision.details.get("indicator_exit_episode")
+                    and float(decision.quantity_fraction or 1.0) < 1):
+                candle_key = f"{trade_id}|E|{decision.details['indicator_exit_episode']}"
             if (
                 decision.event == "INDICATOR_EXIT"
                 and not self.rule_state.claim_signal(
@@ -241,9 +253,15 @@ class StrategyOrderPlanner:
                         "normal_retention_until_enabled", "sell_share_pct",
                         "normal_mfe_pct", "normal_peak_price", "normal_effective_trail_pct",
                         "normal_trigger_price", "normal_protected_profit_pct",
+                        "normal_repeat_step_pct", "normal_next_trigger_price",
+                        "normal_repeat_round", "normal_repeat_below_arm_enabled", "normal_repeat_arm_pct", "normal_trail_basis",
                         "normal_trigger_peak_pct", "normal_rearm_after_pct",
                         "protection_stage", "sell_basis", "current_price",
                         "indicator_exit_policy",
+                        "indicator_exit_sell_pct", "indicator_exit_episode", "indicator_exit_state",
+                        "indicator_exit_sell_basis", "indicator_exit_repeat_enabled",
+                        "indicator_exit_recovered", "indicator_exit_observation",
+                        "take_profit_active", "take_profit_sell_pct", "tp_mode", "tp_value",
                     )
                     if key in decision.details
                 }
@@ -253,11 +271,41 @@ class StrategyOrderPlanner:
         active = self.trades.get(trade_id) if trade_id else None
         if active:
             intent.loan_package_id, intent.deal_id = active.loan_package_id, active.deal_id
+        if side == "SELL":
+            intent.details["exit_allocation"] = {
+                "requested_pct": float(decision.quantity_fraction or 1.0) * 100,
+                "basis": decision.details.get("sell_basis", "REMAINING"),
+                "held_quantity": remaining,
+                "entry_quantity": int(position.get("entry_quantity", remaining) or remaining),
+                "sold_quantity": active.sold_quantity if active else None,
+                "reserved_quantity": broker_reserved if active_sell else 0,
+                "entry_order_ids": list(active.entry_order_ids) if active else [],
+                "entry_price": active.avg_entry_price if active else position.get("avg_price"),
+            }
+        # Reporting evidence belongs to this accepted order, not a later UI tick
+        # or the operator's current indicator settings.
+        intent.details["signal_price"] = signal_price
+        marks = decision.details.get("indicators") or {}
+        prefix = "buy" if side == "BUY" else "sell"
+        checks = (decision.details.get("entry_checks") or {}) if side == "BUY" else decision.details
+        flag_prefix = "buy_signal_use_" if side == "BUY" else "indicator_exit_use_"
+        intent.details["order_signal"] = {
+            "ema_enabled": checks.get(flag_prefix + "ema"),
+            "rsi_enabled": checks.get(flag_prefix + "rsi"),
+            "indicators": {key: marks[key] for key in (
+                f"{prefix}_ema_fast_period", f"{prefix}_ema_slow_period",
+                f"{prefix}_ema_fast", f"{prefix}_ema_slow", "rsi_period", "rsi", "rsi_previous",
+            ) if key in marks},
+        }
         if side == "BUY":
-            # The signal has already been consumed. It is not a future BUY job.
+            # An unsent request is short lived; only an accounted fill consumes EMA.
+            if decision.details.get("ema_cross_override"):
+                intent.details["ema_cross_override"] = True
             intent.expires_at = min(intent.expires_at, time.time() + 30.0)
             intent.details["reservation_price"] = price
-            intent.details["signal_price"] = signal_price
+            for key in ("atr14_daily_value", "atr14_daily_pct", "atr14_daily_asof"):
+                if key in decision.details:
+                    intent.details[key] = decision.details[key]
             if session_cross.get("session"):
                 intent.details["session_ema_cross"] = dict(session_cross)
         if side == "BUY" and window:
@@ -274,5 +322,13 @@ class StrategyOrderPlanner:
         for existing_id in replace_sell_ids:
             if not self.queue.cancel_local(existing_id):
                 raise RuntimeError("Exit changed before its replacement could be persisted")
+        if side == "BUY":
+            if session_cross.get("session"):
+                self.rule_state.remember_session_buy_attempts(self.queue.list_all())
+            claimed = (self.rule_state.claim_session_buy_attempt(symbol, execution_mode, session_cross.get("cross_id", ""), intent.id)
+                       if session_cross.get("session") else self.rule_state.claim_signal(
+                           symbol, "BUY", candle_key, stream=execution_mode))
+            if not claimed:
+                return PlanResult(None, "BUY_SIGNAL_ALREADY_PROCESSED")
         self.queue.add(intent)
         return PlanResult(intent, "PLANNED")

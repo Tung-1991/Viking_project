@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from math import ceil, isfinite
+from time import monotonic
 import re
 from pathlib import Path
 import sqlite3
@@ -14,6 +15,7 @@ from typing import Any, Callable
 import customtkinter as ctk
 
 from ..branding import window_title
+from .. import config
 from ..services.indicator_comparison import DNSEIndicatorNormalizer, number_comparison, rsi_observation_display
 from ..services.signal_trace import SignalTraceStore, trace_workbook
 from ..services.signal_history import (
@@ -22,29 +24,32 @@ from ..services.signal_history import (
 from ..rules.observations import ema_cross_caption
 from ..rules.ema_memory import memory_from_fields, memory_hint
 from ..trading.market import VN_TZ
-from .ui_compat import install_dpi_resize_guard
+from .hint_box import HINT_FONT, HOVER_DELAY_MS, release_hint
+from .ui_compat import NativeFontMetrics, install_dpi_resize_guard, install_tk_finalizer_guard
+from .display import initial_geometry, manage_window_display, sync_window_display, fit_work_area, scale_native_tree
 
 install_dpi_resize_guard()
+install_tk_finalizer_guard()
 
 # One palette for every popup, so the app cannot drift into four colour schemes.
 PALETTE = {
-    "BG": "#111318",        # window background
-    "PANEL": "#15181D",     # tab body
-    "SURFACE": "#22262D",   # cards and table rows
-    "SURFACE_2": "#1B1F25", # inputs, headers, striped rows
-    "BORDER": "#343A43",    # every border and chip
-    "SLATE": "#3A3F47",     # neutral buttons
-    "SLATE_HOVER": "#4B515B",
-    "TEXT": "#E8EBEF",
-    "TITLE": "#BABEC5",     # neutral headings/keys; readable without white glare
-    "MUTED": "#C5CBD4",
-    "DIM": "#98A2B3",
-    "BLUE": "#2B6CB0",
-    "BLUE_HOVER": "#245C92",
-    "GREEN": "#22C55E",
+    "BG": "#F4F7FB",        # window background
+    "PANEL": "#FFFFFF",     # tab body
+    "SURFACE": "#F1F5F9",   # cards and table rows
+    "SURFACE_2": "#F1F5F9", # inputs, headers, striped rows
+    "BORDER": "#CBD5E1",    # every border and chip
+    "SLATE": "#DBEAFE",     # neutral buttons
+    "SLATE_HOVER": "#BFDBFE",
+    "TEXT": "#172B4D",
+    "TITLE": "#475569",     # neutral headings/keys; readable without white glare
+    "MUTED": "#475569",
+    "DIM": "#64748B",
+    "BLUE": "#1D4ED8",
+    "BLUE_HOVER": "#1E40AF",
+    "GREEN": "#15803D",
     "GREEN_HOVER": "#16A34A",
-    "RED": "#EF4444",
-    "WARN": "#F59E0B",
+    "RED": "#DC2626",
+    "WARN": "#B45309",
 }
 
 FONT_KEY = ("Segoe UI", 14, "bold", "italic")
@@ -54,7 +59,6 @@ FONT_TABLE_HEADING = ("Segoe UI", 16, "bold", "italic")
 FONT_TABLE_VALUE = ("Segoe UI", 14)
 FONT_HISTORY_VALUE = ("Segoe UI", 18)
 FONT_HISTORY_HEADING = ("Segoe UI", 16, "bold")
-HINT_FONT = ("Segoe UI", 20)
 
 
 class StatusLabel(ctk.CTkLabel):
@@ -67,6 +71,40 @@ class StatusLabel(ctk.CTkLabel):
                    if key not in self._stable_options or self.cget(key) != value}
         if changed or require_redraw:
             super().configure(require_redraw=require_redraw, **changed)
+
+    def set_status_icon(self, mark: str, color: str, *, size: int = 14) -> None:
+        """Draw status badges or bold crossing arrows at native DPI."""
+        key = (mark, color) if mark else None
+        if (getattr(self, "_viking_status_icon", None) == key
+                and getattr(self, "_viking_icon_size", size) == size):
+            return
+        self._viking_status_icon = key
+        self._viking_icon_size = size
+        if key is None:
+            self.configure(image=None)
+            return
+        from PIL import Image, ImageDraw
+        cache = getattr(self, "_viking_icon_images", {})
+        cache_key = (*key, size)
+        if cache_key not in cache:
+            bitmap = Image.new("RGBA", (64, 64))
+            draw = ImageDraw.Draw(bitmap)
+            if mark in {"↑", "↓"}:
+                points = ((24, 8), (40, 8), (40, 34), (56, 34), (32, 58), (8, 34), (24, 34))
+                draw.polygon(points if mark == "↓" else tuple((x, 64-y) for x, y in points), fill=color)
+            else:
+                draw.rounded_rectangle((2, 2, 61, 61), radius=14, fill=color)
+            if mark == "✓":
+                draw.line(((16, 33), (27, 44), (48, 21)), fill=PALETTE["BG"], width=6)
+            elif mark == "×":
+                draw.line(((20, 20), (44, 44)), fill=PALETTE["BG"], width=6)
+                draw.line(((44, 20), (20, 44)), fill=PALETTE["BG"], width=6)
+            elif mark not in {"↑", "↓"}:
+                draw.line(((18, 26), (46, 26)), fill=PALETTE["BG"], width=6)
+                draw.line(((18, 38), (46, 38)), fill=PALETTE["BG"], width=6)
+            cache[cache_key] = ctk.CTkImage(light_image=bitmap, dark_image=bitmap, size=(size, size))
+            self._viking_icon_images = cache
+        self.configure(image=cache[cache_key], compound="left", padx=3)
 
 
 def fit_entry_text(
@@ -92,16 +130,15 @@ def fit_entry_text(
         inner_width - 8 if inner_width > 1
         else int(entry.winfo_width()) - horizontal_padding,
     )
+    signature = (text, available, base_font, minimum_size, entry._get_widget_scaling())
+    if getattr(entry, "_viking_fit_entry_signature", None) == signature:
+        return entry._viking_fit_font_size
+    entry._viking_fit_entry_signature = signature
     selected = base_size
     if available > 0 and text:
-        top = entry.winfo_toplevel()
         for size in range(base_size, minimum_size - 1, -1):
-            options: dict[str, Any] = {"root": top, "family": family, "size": size}
-            if "bold" in styles:
-                options["weight"] = "bold"
-            if "italic" in styles:
-                options["slant"] = "italic"
-            if tkfont.Font(**options).measure(text) <= available:
+            font = NativeFontMetrics(entry, entry._apply_font_scaling((family, size, *styles)))
+            if font.measure(text) <= available:
                 selected = size
                 break
         else:
@@ -127,6 +164,9 @@ def fit_label_text(
     padding = max(4, 2 * min(float(label.cget("corner_radius")),
                             label.winfo_height() / label._get_widget_scaling() / 2))
     available = max(0, label.winfo_width() - padding * label._get_widget_scaling())
+    icon = label.cget("image")
+    if isinstance(icon, ctk.CTkImage):
+        available = max(0, available - (icon.cget("size")[0] + 6) * label._get_widget_scaling())
     signature = (text, available, base_font, minimum_size, label._get_widget_scaling())
     if getattr(label, "_viking_fit_label_signature", None) == signature:
         return
@@ -134,7 +174,7 @@ def fit_label_text(
     family, base_size, *styles = base_font
     selected = minimum_size
     for size in range(int(base_size), minimum_size - 1, -1):
-        font = tkfont.Font(root=label, font=label._apply_font_scaling((family, size, *styles)))
+        font = NativeFontMetrics(label, label._apply_font_scaling((family, size, *styles)))
         if font.measure(text) <= available:
             selected = size
             break
@@ -308,7 +348,7 @@ def signal_rows_by_day(rows: list[dict[str, Any]], *, compact: bool = False) -> 
                 else "Bản cũ chưa lưu" if legacy else "Chưa có dữ liệu"),
         }
         previous = seen.setdefault(day, {}).get(signature)
-        if previous is not None:
+        if previous is not None and raw.get("record_kind") != "PERIODIC":
             existing = days[day][previous]
             existing["first_recorded_at"] = min(existing["first_recorded_at"], timestamp)
             existing["timestamp"] = max(existing["timestamp"], timestamp)
@@ -447,6 +487,7 @@ class SymbolPicker(ctk.CTkFrame):
         ctk.CTkButton(
             add_row, text="+ THÊM", width=100, height=38, font=("Segoe UI", 11, "bold"),
             fg_color=self.BLUE, hover_color=PALETTE["BLUE_HOVER"], command=self.add_from_entry,
+            text_color="#FFFFFF",
         ).grid(row=0, column=1)
 
         self.chips = ctk.CTkFrame(self, fg_color=self.SURFACE_2, corner_radius=8)
@@ -497,10 +538,12 @@ class SymbolPicker(ctk.CTkFrame):
                     chip, text=f"{symbol} ×", width=70, height=30,
                     font=("Cascadia Mono", 11, "bold"),
                     command=lambda value=symbol: self.remove(value),
+                    text_color="#FFFFFF",
                 ).pack(side="left", fill="x", expand=True)
                 ctk.CTkButton(
                     chip, text="⚙", width=30, height=30,
                     command=lambda value=symbol: self.on_configure(value),
+                    text_color="#FFFFFF",
                 ).pack(side="left", padx=(2, 0))
                 continue
             ctk.CTkButton(
@@ -508,6 +551,7 @@ class SymbolPicker(ctk.CTkFrame):
                 fg_color=PALETTE["BORDER"], hover_color=PALETTE["SLATE_HOVER"],
                 font=("Cascadia Mono", 11, "bold"),
                 command=lambda value=symbol: self.remove(value),
+                text_color="#172B4D",
             ).grid(row=index // self.columns, column=index % self.columns,
                    sticky="ew", padx=4, pady=2 if self.compact else 5)
         self.status.configure(
@@ -521,6 +565,39 @@ class _StableToplevel(ctk.CTkToplevel):
     # That conflicts with the app's own hide/show popup behaviour.
     _deactivate_windows_window_header_manipulation = True
 
+    def __init__(self, *args, **kwargs):
+        self._viking_after_ids = set()
+        super().__init__(*args, **kwargs)
+        manage_window_display(self)
+
+    def deiconify(self):
+        sync_window_display(self, showing=True)
+        result = super().deiconify()
+        fit_work_area(self)
+        return result
+
+    def after(self, ms, func=None, *args):
+        if func is None:
+            return super().after(ms)
+        def run():
+            self._viking_after_ids.discard(identifier)
+            return func(*args)
+        identifier = super().after(ms, run)
+        self._viking_after_ids.add(identifier)
+        return identifier
+
+    def after_cancel(self, identifier):
+        self._viking_after_ids.discard(identifier)
+        return super().after_cancel(identifier)
+
+    def destroy(self):
+        # CTk schedules title-bar/icon work at construction. Tcl timers survive
+        # widget destruction unless cancelled, and can hit a recycled command
+        # name when another dialog opens quickly.
+        for identifier in tuple(self._viking_after_ids):
+            self.after_cancel(identifier)
+        super().destroy()
+
 
 class StableTabview(ctk.CTkTabview):
     def _grid_forget_all_tabs(self, exclude_name=None):
@@ -533,7 +610,8 @@ class StableTabview(ctk.CTkTabview):
 def _window(parent: ctk.CTk, title: str, geometry: str = "560x420") -> ctk.CTkToplevel:
     top = _StableToplevel(parent)
     top.title(title)
-    top.geometry(geometry)
+    width, height, _x, _y = top._parse_geometry_string(geometry)
+    top.geometry(initial_geometry(top, width or 560, height or 420, parent=parent))
     top.grid_columnconfigure(0, weight=1)
     return top
 
@@ -556,38 +634,84 @@ def minimize_popup(popup: Any) -> bool:
 
 class _HoverHint:
     def __init__(self, widget: Any, text: str | Callable[[], str], placement: str = "side", *,
-                 font: tuple | None = None, max_width: int = 780, padding: tuple[int, int] = (16, 14),
+                 font: tuple | None = None, max_width: int = 440, padding: tuple[int, int] = (10, 6),
                  fixed_size: bool = False):
         self.widget, self.text, self.popup = widget, text, None
         self.placement = placement
         self.font, self.max_width, self.padding = font or HINT_FONT, max_width, padding
-        self.fixed_size, self.leave_timer = fixed_size, None
-        widget.bind("<Enter>", self._show, add="+")
-        widget.bind("<Leave>", self._leave if fixed_size else self._hide, add="+")
+        self.fixed_size, self.leave_timer, self.dpi_timer = fixed_size, None, None
+        self.show_timer = None
+        self._hover_deadline, self._pointer = 0.0, None
+        widget.bind("<Enter>", self._enter, add="+")
+        widget.bind("<Motion>", self._motion, add="+")
+        widget.bind("<Leave>", self._leave, add="+")
         widget.bind("<Destroy>", self._hide, add="+")
+        for sequence in ("<Button-1>", "<Button-3>", "<MouseWheel>"):
+            widget.bind(sequence, self._hide, add="+")
+
+    def _enter(self, _event: Any = None) -> None:
+        if self.leave_timer is not None:
+            self.widget.after_cancel(self.leave_timer)
+            self.leave_timer = None
+        self._pointer = self._pointer_position(_event)
+        if self.popup is None:
+            self._queue_hover()
+
+    @staticmethod
+    def _pointer_position(event):
+        if event is None:
+            return None
+        return (getattr(event, "x_root", getattr(event, "x", 0)),
+                getattr(event, "y_root", getattr(event, "y", 0)))
+
+    def _motion(self, event: Any) -> None:
+        if getattr(event, "state", 0) & 0x0100:
+            self._hide()
+            return
+        point = self._pointer_position(event)
+        if point != self._pointer:
+            self._pointer = point
+            if self.popup is None:
+                self._queue_hover()
+
+    def _queue_hover(self) -> None:
+        self._hover_deadline = monotonic() + HOVER_DELAY_MS / 1000
+        if self.show_timer is None:
+            self.show_timer = self.widget.after(HOVER_DELAY_MS, self._show_when_idle)
+
+    def _show_when_idle(self) -> None:
+        remaining = ceil((self._hover_deadline - monotonic()) * 1000)
+        if remaining > 0:
+            self.show_timer = self.widget.after(remaining, self._show_when_idle)
+        else:
+            self._show()
+
+    def _cancel_show(self) -> None:
+        if self.show_timer is not None:
+            self.widget.after_cancel(self.show_timer)
+            self.show_timer = None
+        self._hover_deadline = 0.0
 
     def _show(self, _event: Any = None) -> None:
+        scheduled = self.show_timer is not None
+        self._cancel_show()
+        if self.popup or not self.widget.winfo_exists() or (scheduled and not self.widget.winfo_ismapped()):
+            return
         text = self.text() if callable(self.text) else self.text
-        if self.popup or not text:
+        if not text:
             return
         # Keep the hint inside the same Tk window. On Windows with DPI scaling,
         # mixing winfo_root* coordinates with a new Toplevel can place the hint
         # hundreds of pixels away from its icon.
         host = self.widget.winfo_toplevel()
-        if self.fixed_size:
-            from .hint_box import fixed_hint
-            self.popup = fixed_hint(host, text)
-            for child in (self.popup, *self.popup.winfo_children()):
-                child.bind("<Leave>", self._leave, add="+")
-        else:
-            self.popup = tk.Label(
-                host, text=text, justify="left", wraplength=min(self.max_width, max(240, host.winfo_width() - 56)),
-                bg="#252A31", fg="#F5F7FA", padx=self.padding[0], pady=self.padding[1],
-                font=self.font, relief="solid", borderwidth=1,
-            )
-        self.popup.update_idletasks()
+        from .hint_box import bind_hint_leave, fixed_hint
+        self.popup = fixed_hint(host, text, compact=not self.fixed_size,
+                                font=self.font, max_width=self.max_width, padding=self.padding)
+        bind_hint_leave(self.popup, self._leave)
+        # fixed_hint sets its requested dimensions synchronously. Let Tk
+        # handle its child layout normally; draining idle here also runs every
+        # pending table/popup layout inside this hover callback.
         width, height = self.popup.winfo_reqwidth(), self.popup.winfo_reqheight()
-        host.update_idletasks()
         host_width = max(1, host.winfo_width())
         host_height = max(1, host.winfo_height())
         widget_x = self.widget.winfo_rootx() - host.winfo_rootx()
@@ -614,8 +738,19 @@ class _HoverHint:
         y = min(max(8, y), max(8, host_height - height - 12))
         self.popup.place(x=x, y=y)
         self.popup.lift()
+        ctk.ScalingTracker.add_widget(self._dpi_changed, self.widget)
+
+    def _dpi_changed(self, *_scaling: Any) -> None:
+        # Do not remove a callback while CTk is iterating its callback list.
+        # Recreate on next hover using the new font, bounds and position.
+        if self.popup and self.dpi_timer is None:
+            self.dpi_timer = self.widget.after_idle(self._hide)
 
     def _leave(self, _event: Any = None) -> None:
+        self._cancel_show()
+        self._pointer = None
+        if self.popup is None:
+            return
         if self.leave_timer is not None:
             self.widget.after_cancel(self.leave_timer)
         def check():
@@ -626,11 +761,17 @@ class _HoverHint:
         self.leave_timer = self.widget.after(120, check)
 
     def _hide(self, _event: Any = None) -> None:
+        self._cancel_show()
+        self._pointer = None
+        if self.dpi_timer is not None:
+            self.widget.after_cancel(self.dpi_timer)
+            self.dpi_timer = None
         if self.leave_timer is not None:
             self.widget.after_cancel(self.leave_timer)
             self.leave_timer = None
         if self.popup:
-            self.popup.destroy()
+            ctk.ScalingTracker.remove_widget(self._dpi_changed, self.widget)
+            release_hint(self.popup)
             self.popup = None
 
 class DataTablePopup:
@@ -690,6 +831,7 @@ class DataTablePopup:
             header, text="↻  LÀM MỚI", width=126, height=36,
             font=("Segoe UI", 12, "bold"), fg_color=PALETTE["BLUE"],
             hover_color=PALETTE["BLUE_HOVER"], command=self.refresh,
+            text_color="#FFFFFF",
         ).grid(row=0, column=1, sticky="e")
 
         self.summary = ctk.CTkFrame(
@@ -746,20 +888,20 @@ class DataTablePopup:
         )
         style.map(
             "V2Popup.Treeview",
-            background=[("selected", "#2B6CB0")], foreground=[("selected", "#FFFFFF")],
+            background=[("selected", "#1D4ED8")], foreground=[("selected", "#FFFFFF")],
         )
         for orientation in ("Vertical", "Horizontal"):
             style.configure(
                 f"V2Popup.{orientation}.TScrollbar",
-                background="#30353D", troughcolor="#181B20",
-                bordercolor="#181B20", arrowcolor="#98A2B3",
-                lightcolor="#30353D", darkcolor="#30353D",
+                background="#CBD5E1", troughcolor="#FFFFFF",
+                bordercolor="#FFFFFF", arrowcolor="#64748B",
+                lightcolor="#CBD5E1", darkcolor="#CBD5E1",
             )
 
         self.trees: dict[str, ttk.Treeview] = {}
         self.empty_labels: dict[str, ctk.CTkLabel] = {}
         keys = tuple(item[0] for item in columns)
-        for mode in ("REAL", "PAPER"):
+        for mode in (("PAPER",) if config.VIKING_MODE else ("REAL", "PAPER")):
             frame = self.tabs.add(f"CKCS {mode}")
             frame.grid_columnconfigure(0, weight=1)
             frame.grid_rowconfigure(0, weight=1)
@@ -773,9 +915,9 @@ class DataTablePopup:
                     key, width=width_px, minwidth=min(width_px, 72),
                     anchor=anchor, stretch=True,
                 )
-            tree.tag_configure("profit", background="#193524", foreground="#EAFBF0")
-            tree.tag_configure("loss", background="#3A2024", foreground="#FFF1F2")
-            tree.tag_configure("pending", background="#42351B", foreground="#FEF3C7")
+            tree.tag_configure("profit", background="#DCFCE7", foreground="#EAFBF0")
+            tree.tag_configure("loss", background="#FEE2E2", foreground="#FFF1F2")
+            tree.tag_configure("pending", background="#FEF3C7", foreground="#FEF3C7")
             tree.grid(row=0, column=0, sticky="nsew", padx=(4, 0), pady=(4, 0))
             yscroll = ttk.Scrollbar(
                 frame, orient="vertical", command=tree.yview,
@@ -791,10 +933,11 @@ class DataTablePopup:
             self.trees[mode] = tree
             empty = ctk.CTkLabel(
                 frame, text="CHƯA CÓ DỮ LIỆU", font=("Segoe UI", 12, "bold"),
-                text_color="#667085", fg_color="#22262D",
+                text_color="#667085", fg_color="#F1F5F9",
             )
             self.empty_labels[mode] = empty
-        self.tabs.set("CKCS REAL" if str(initial_mode).upper() == "REAL" else "CKCS PAPER")
+            scale_native_tree(tree, font=FONT_TABLE_VALUE, heading_font=FONT_TABLE_HEADING, rowheight=48)
+        self.tabs.set("CKCS REAL" if not config.VIKING_MODE and str(initial_mode).upper() == "REAL" else "CKCS PAPER")
         self.refresh()
         self.show()
 
@@ -881,10 +1024,25 @@ def short_signal_reason(code: str, row: dict[str, Any]) -> str:
     if row.get("acted") == "BUY" and not row.get("blocked_by"):
         return "Đã xếp yêu cầu"
     if code == "NO_NEW_BUY_SIGNAL":
+        if str(row.get("ema_cross_required")).lower() == "true" and row.get("ema_cross_state") == "SESSION_USED":
+            return "EMA đã khớp" if row.get("ema_memory_used_phase") == "FILLED" else "EMA cũ: chờ đối soát"
         return "Chờ cắt EMA" if row.get("ema_cross_required") is True and row.get("entry") else "Chưa có ENTRY"
     if code == "INDICATOR_BUCKET_WAIT":
         return "Chờ mẫu chỉ báo phút"
     return reasons.get(code, code.replace("_", " ")[:65] or "Chỉ ghi nhận")
+
+
+def signal_reason_detail(row: dict[str, Any]) -> str:
+    code = str(row.get("blocked_by") or row.get("_reason_detail") or "")
+    if (code == "NO_NEW_BUY_SIGNAL" and row.get("ema_cross_state") == "SESSION_USED"
+            and str(row.get("ema_cross_required")).lower() == "true"):
+        at = str(row.get("ema_cross_at") or "chưa lưu giờ cắt")
+        if row.get("ema_memory_used_phase") == "FILLED":
+            return (f"Lần cắt {at} đã dùng khi {row.get('ema_memory_used_side', 'BUY')} có khớp. "
+                    "LO hủy khớp 0 không tiêu thụ EMA. EMA/RSI hiện tại hiển thị riêng.")
+        return (f"Bản cũ ghi lần cắt {at} đã xếp yêu cầu BUY; không xác nhận đã gửi hoặc khớp. "
+                "Chờ đối soát lệnh gốc; chỉ khớp thực tế mới tiêu thụ EMA. EMA/RSI hiện tại hiển thị riêng.")
+    return _SIGNAL_REASONS.get(code, row.get("reason") or "—")
 
 
 class SignalRecordingPopup:
@@ -919,7 +1077,7 @@ class SignalRecordingPopup:
 
         def add_hint(key, row, widget):
             button = ctk.CTkButton(body, text="?", width=28, height=28,
-                                  font=("Segoe UI", 13, "bold"), fg_color=PALETTE["BLUE"])
+                                  font=("Segoe UI", 13, "bold"), fg_color=PALETTE["BLUE"], text_color="#FFFFFF")
             button.grid(row=row, column=2, padx=(10, 0), sticky="e")
             hint = _HoverHint(button, hints[key], placement="below")
             button.configure(command=hint._show)
@@ -948,7 +1106,7 @@ class SignalRecordingPopup:
             row=4, column=0, columnspan=3, sticky="w", pady=12)
         self.save_button = ctk.CTkButton(body, text="LƯU", command=self.save,
                                        fg_color=PALETTE["GREEN"], hover_color=PALETTE["GREEN_HOVER"],
-                                       state="normal" if on_save else "disabled")
+                                       state="normal" if on_save else "disabled", text_color="#FFFFFF")
         self.save_button.grid(row=5, column=1, columnspan=2, sticky="e")
         self.top.update_idletasks()
         scale = self.top._get_window_scaling()
@@ -981,13 +1139,16 @@ class HistoryPopup:
     """
 
     COLUMNS = (
-        ("time", "GIỜ (VN)", 265, "center"),
-        ("order", "ORDER ID", 165, "center"),
-        ("price_qty", "GIÁ / KHỐI LƯỢNG", 330, "center"),
-        ("cost", "PHÍ / THUẾ", 170, "center"),
-        ("pnl", "PNL", 140, "center"),
-        ("status", "TRẠNG THÁI", 260, "center"),
-        ("note", "GHI CHÚ", 420, "w"),
+        ("time", "GIỜ (VN)", 80, "center"),
+        ("order", "ORDER ID", 95, "center"),
+        ("price", "GIÁ KHỚP / ĐẶT", 100, "e"),
+        ("quantity", "KL ĐẶT", 65, "e"),
+        ("filled", "ĐÃ KHỚP", 70, "e"),
+        ("remaining", "CHƯA KHỚP", 90, "e"),
+        ("cost", "PHÍ + THUẾ (Đ)", 145, "e"),
+        ("pnl", "PNL CHỐT (Đ)", 125, "center"),
+        ("status", "TRẠNG THÁI", 210, "w"),
+        ("reason", "LÝ DO", 260, "w"),
     )
 
     def __init__(
@@ -1003,19 +1164,26 @@ class HistoryPopup:
         trace_settings_provider: Callable[[], Any] | None = None,
         on_trace_settings: Callable[[dict[str, Any]], None] | None = None,
         history_trash: SignalHistoryTrash | None = None,
+        on_refresh: Callable[[], None] | None = None,
+        on_import_fees: Callable[[], None] | None = None,
     ):
         self.parent = parent
         self.rows_provider = rows_provider
         self.signals_provider = signals_provider
+        self.on_refresh = on_refresh
+        self.on_import_fees = on_import_fees
         if indicator_normalizer is None:
             from .. import config
+            from ..services.account_layout import account_file
             root = trace_store.path.parent if trace_store else config.RUNTIME_ROOT
-            indicator_normalizer = DNSEIndicatorNormalizer(root / "market_bars.json")
+            indicator_normalizer = DNSEIndicatorNormalizer(account_file(root, "market_bars.json"))
         self.indicator_normalizer = indicator_normalizer
-        self.trace_store = trace_store or SignalTraceStore(indicator_normalizer.cache_path.parent / "signal_trace.sqlite3")
+        from ..services.account_layout import account_directory, account_file
+        root = account_directory(indicator_normalizer.cache_path)
+        self.trace_store = trace_store or SignalTraceStore(root / "signal_trace.sqlite3")
         self.trace_settings_provider = trace_settings_provider
         self.on_trace_settings = on_trace_settings
-        self.history_trash = history_trash or SignalHistoryTrash(self.trace_store.path.parent / "signal_history_trash.json")
+        self.history_trash = history_trash or SignalHistoryTrash(account_file(self.trace_store.path.parent, "signal_history_trash.json"))
         self.normalization_enabled = False
         self._normalization_rows: dict[str, dict[str, Any]] = {}
         self._normalization_request_key = None
@@ -1052,15 +1220,24 @@ class HistoryPopup:
             text_color=PALETTE["TITLE"], anchor="w",
         ).grid(row=0, column=0, sticky="w")
         self.subtitle = ctk.CTkLabel(
-            header, text="Mỗi ngày → mỗi giao dịch → các lần đặt/hủy/khớp",
+            header, text="Ngày → mã / giao dịch → lệnh · Chọn dòng để xem chi tiết",
             font=("Segoe UI", 12), text_color=PALETTE["MUTED"], anchor="w",
         )
         self.subtitle.grid(row=1, column=0, sticky="w", pady=(2, 0))
         ctk.CTkButton(
             header, text="↻  LÀM MỚI", width=126, height=36,
             font=("Segoe UI", 12, "bold"), fg_color=PALETTE["BLUE"],
-            hover_color=PALETTE["BLUE_HOVER"], command=self.refresh,
-        ).grid(row=0, column=1, rowspan=2, sticky="e")
+            hover_color=PALETTE["BLUE_HOVER"], command=self._request_history_refresh,
+            text_color="#FFFFFF",
+        ).grid(row=0, column=2, rowspan=2, sticky="e")
+        self.import_fee_button = ctk.CTkButton(
+            header, text='NẠP PHÍ SAO KÊ', width=144, height=36,
+            font=('Segoe UI', 12, 'bold'), command=on_import_fees,
+            fg_color=PALETTE['SLATE'], hover_color=PALETTE['SLATE_HOVER'],
+            text_color="#172B4D",
+        )
+        if on_import_fees:
+            self.import_fee_button.grid(row=0, column=1, rowspan=2, padx=(8, 8), sticky='e')
 
         self.tabs = StableTabview(
             self.top, fg_color=PALETTE["PANEL"], border_width=1,
@@ -1092,13 +1269,17 @@ class HistoryPopup:
         )
         style.map(
             "History.Treeview",
-            background=[("selected", "#2B6CB0")], foreground=[("selected", "#FFFFFF")],
+            background=[("selected", "#1D4ED8")], foreground=[("selected", "#FFFFFF")],
         )
 
         self.trees: dict[str, ttk.Treeview] = {}
         self.empty_labels: dict[str, ctk.CTkLabel] = {}
+        self.trade_details: dict[str, ctk.CTkTextbox] = {}
+        self.trade_totals: dict[str, dict[str, ctk.CTkLabel]] = {}
+        self.trade_total_hints: dict[str, _HoverHint] = {}
+        self._trade_rows: dict[str, dict[str, dict[str, Any]]] = {}
         keys = tuple(item[0] for item in self.COLUMNS)
-        for mode in ("REAL", "PAPER"):
+        for mode in (("PAPER",) if config.VIKING_MODE else ("REAL", "PAPER")):
             frame = self.tabs.add(f"CKCS {mode}")
             frame.grid_columnconfigure(0, weight=1)
             frame.grid_rowconfigure(0, weight=1)
@@ -1106,19 +1287,20 @@ class HistoryPopup:
                 frame, columns=keys, show="tree headings", selectmode="browse",
                 style="History.Treeview",
             )
-            tree.heading("#0", text="NGÀY / GIAO DỊCH / LỆNH", anchor="w")
-            tree.column("#0", width=340, minwidth=300, anchor="w", stretch=False)
+            tree.heading("#0", text="NGÀY / MÃ / LỆNH", anchor="w")
+            tree.column("#0", width=235, minwidth=210, anchor="w", stretch=False)
             for key, title, width_px, anchor in self.COLUMNS:
                 tree.heading(key, text=title, anchor=anchor)
-                tree.column(key, width=width_px, minwidth=width_px, anchor=anchor, stretch=key == "note")
-            tree.tag_configure("day", background="#171B20", foreground="#FFFFFF", font=("Segoe UI", 16, "bold"))
-            tree.tag_configure("trade_win", background="#173322", foreground="#EAFBF0", font=FONT_HISTORY_VALUE)
-            tree.tag_configure("trade_loss", background="#382126", foreground="#FFF1F2", font=FONT_HISTORY_VALUE)
-            tree.tag_configure("trade_open", background="#3C321B", foreground="#FEF3C7", font=FONT_HISTORY_VALUE)
-            tree.tag_configure("buy", foreground="#65D991")
-            tree.tag_configure("sell", foreground="#FF8A8A")
-            tree.tag_configure("cancelled", foreground="#F6C35B")
-            tree.tag_configure("pending", foreground="#F6C35B")
+                tree.column(key, width=width_px, minwidth=width_px, anchor=anchor, stretch=key == "status")
+            tree.tag_configure("day", background="#FFFFFF", foreground="#FFFFFF", font=("Segoe UI", 16, "bold"))
+            tree.tag_configure("trade_win", background="#DCFCE7", foreground="#EAFBF0", font=FONT_HISTORY_VALUE)
+            tree.tag_configure("trade_loss", background="#FEE2E2", foreground="#FFF1F2", font=FONT_HISTORY_VALUE)
+            tree.tag_configure("trade_open", background=PALETTE["SURFACE_2"], foreground=PALETTE["TEXT"])
+            tree.tag_configure("buy", foreground="#15803D")
+            tree.tag_configure("sell", foreground="#DC2626")
+            tree.tag_configure("cancelled", foreground="#92400E")
+            tree.tag_configure("pending", foreground="#92400E")
+            tree.tag_configure("audit", foreground=PALETTE["DIM"])
             tree.grid(row=0, column=0, sticky="nsew", padx=(5, 0), pady=(5, 0))
             yscroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
             xscroll = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
@@ -1126,12 +1308,36 @@ class HistoryPopup:
             xscroll.grid(row=1, column=0, sticky="ew", padx=(5, 0))
             tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
             self.trees[mode] = tree
+            tree.bind("<<TreeviewSelect>>", lambda _event, book=mode: self._trade_selection_changed(book), add="+")
+            tree.bind("<Control-c>", lambda _event, book=mode: self._copy_trade_row(book), add="+")
+            tree.bind("<Button-3>", lambda event, book=mode: self._trade_context_menu(event, book), add="+")
+            totals = ctk.CTkFrame(frame, fg_color=PALETTE["SURFACE_2"])
+            totals.grid(row=2, column=0, columnspan=2, sticky="ew", padx=5, pady=(6, 0))
+            self.trade_totals[mode] = {}
+            for index, (key, title) in enumerate([("pnl", "TỔNG PNL ĐÃ CHỐT"), ("cost", "TỔNG PHÍ + THUẾ"),
+                                                ("filled", "KHỚP MUA / BÁN"), ("period", "PHẠM VI ĐANG XEM")]):
+                totals.grid_columnconfigure(index, weight=1, uniform="history-totals")
+                label = ctk.CTkLabel(totals, text=title + "\n—", anchor="w", justify="left",
+                    font=("Segoe UI", 14, "bold"), text_color=PALETTE["TEXT"])
+                label.grid(row=0, column=index, sticky="ew", padx=10, pady=6)
+                self.trade_totals[mode][key] = label
+            self.trade_total_hints[mode] = _HoverHint(self.trade_totals[mode]["pnl"], "")
+            detail = self.trade_details[mode] = ctk.CTkTextbox(
+                frame, height=108, font=("Segoe UI", 12), wrap="word",
+                fg_color=PALETTE["SURFACE_2"], text_color=PALETTE["TEXT"], border_width=0)
+            detail.grid(row=3, column=0, columnspan=2, sticky="ew", padx=5, pady=(8, 4))
+            self._set_trade_detail(mode, "Chọn một dòng để xem thời gian đầy đủ, số cổ đang giữ và nguồn dữ liệu.\n"
+                                   "Giá: dùng giá khớp khi đã khớp; giá đặt khi chưa khớp. KL tính bằng CP.\n"
+                                   "CHƯA KHỚP là phần chưa thực hiện của lệnh, không phải cổ còn giữ. Ctrl+C: sao chép chi tiết.")
             self.empty_labels[mode] = ctk.CTkLabel(
                 frame, text="CHƯA CÓ GIAO DỊCH", font=("Segoe UI", 12, "bold"),
                 text_color=PALETTE["DIM"], fg_color=PALETTE["SURFACE"],
             )
         self._build_signal_tab()
-        self.tabs.set("CKCS REAL" if str(initial_mode).upper() == "REAL" else "CKCS PAPER")
+        self._style_trade_history()
+        self.top.bind("<Configure>", self._trade_history_configured, add="+")
+        self.tabs.set("CKCS REAL" if not config.VIKING_MODE and str(initial_mode).upper() == "REAL" else "CKCS PAPER")
+        self.import_fee_button.configure(state='normal' if self.tabs.get() == 'CKCS REAL' else 'disabled')
         self.refresh()
         self.show()
 
@@ -1164,13 +1370,13 @@ class HistoryPopup:
         self.signal_status.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 5))
         self.recording_button = ctk.CTkButton(
             toolbar, text="⚙ GHI TÍN HIỆU", width=145, command=self._open_recording_settings,
-            font=("Segoe UI", 12, "bold"), fg_color=PALETTE["BLUE"], hover_color=PALETTE["BLUE_HOVER"])
+            font=("Segoe UI", 12, "bold"), fg_color=PALETTE["BLUE"], hover_color=PALETTE["BLUE_HOVER"], text_color="#FFFFFF")
         self.recording_button.grid(row=1, column=0, sticky="w")
         _HoverHint(self.recording_button, "Bật/tắt ghi định kỳ, giờ bắt đầu/kết thúc và nhịp ghi.\n"
                    "Không đổi rule mua, BOT hoặc Telegram. Sự kiện vẫn ghi ngay khi trạng thái đổi.")
         self.normalization_button = ctk.CTkButton(
             toolbar, text="CHUẨN HOÁ · OFF", width=165, command=self._toggle_normalization,
-            font=("Segoe UI", 12, "bold"), fg_color=PALETTE["SLATE"], hover_color=PALETTE["SLATE_HOVER"])
+            font=("Segoe UI", 12, "bold"), fg_color=PALETTE["SLATE"], hover_color=PALETTE["SLATE_HOVER"], text_color="#172B4D")
         self.normalization_button.grid(row=1, column=1, padx=8)
         self.normalization_hint = _HoverHint(self.normalization_button,
             "Bảng luôn giữ số và sự kiện bot đã ghi. ON: mở khung đối chiếu riêng dưới bảng.\n"
@@ -1183,7 +1389,7 @@ class HistoryPopup:
                    "Lịch sử lấy từ cache DNSE daemon tự tải; LÀM MỚI đọc lại khi cache cập nhật.\n"
                    "Chi tiết giữ số gốc, thời điểm cache và phạm vi lịch sử dùng tính lại.")
         self.signal_export_button = ctk.CTkButton(toolbar, text="XUẤT EXCEL", width=110, command=self._export_signals,
-                                                 font=("Segoe UI", 11, "bold"), fg_color=PALETTE["BLUE"])
+                                                 font=("Segoe UI", 11, "bold"), fg_color=PALETTE["BLUE"], text_color="#FFFFFF")
         self.signal_export_button.grid(row=1, column=2)
         _HoverHint(self.signal_export_button, "Xuất sự kiện và mẫu định kỳ trong danh sách, kể cả nhóm chưa xổ.\n"
                    "Không xuất dòng đã xóa/ẩn. Muốn xuất riêng: chọn dòng/mã/ngày → chuột phải.\n"
@@ -1197,17 +1403,18 @@ class HistoryPopup:
                         fieldbackground=PALETTE["SURFACE"], rowheight=50, font=FONT_HISTORY_VALUE, borderwidth=0)
         style.configure("Signal.Treeview.Heading", background=PALETTE["SURFACE_2"],
                         foreground=PALETTE["TITLE"], font=FONT_HISTORY_HEADING, relief="flat", padding=(10, 9))
-        style.map("Signal.Treeview", background=[("selected", "#2B6CB0")], foreground=[("selected", "#FFFFFF")])
+        style.map("Signal.Treeview", background=[("selected", "#1D4ED8")], foreground=[("selected", "#FFFFFF")])
         tree.heading("#0", text="NGÀY / MÃ / GIỜ (VN)", anchor="w")
         tree.column("#0", width=260, minwidth=250, anchor="w", stretch=False)
         for key, title, width_px, anchor in self.SIGNAL_COLUMNS:
             tree.heading(key, text=title, anchor=anchor)
             tree.column(key, width=width_px, minwidth=width_px, anchor=anchor, stretch=key == "reason")
-        for tag, color in (("buy", "#65D991"), ("sell", "#FF8A8A"),
-                           ("blocked", "#F6C35B"), ("periodic", PALETTE["MUTED"])):
+        for tag, color in (("buy", "#15803D"), ("sell", "#DC2626"),
+                           ("blocked", "#92400E"), ("periodic", PALETTE["MUTED"])):
             tree.tag_configure(tag, foreground=color)
         tree.tag_configure("signal_day", background=PALETTE["SURFACE_2"], foreground=PALETTE["TITLE"],
                            font=("Segoe UI", 16, "bold"))
+        scale_native_tree(tree, font=FONT_HISTORY_VALUE, heading_font=FONT_HISTORY_HEADING, rowheight=50)
         tree.grid(row=1, column=0, sticky="nsew", padx=(5, 0), pady=(5, 0))
         ys = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         xs = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
@@ -1268,16 +1475,103 @@ class HistoryPopup:
             messagebox.showerror("Ghi tín hiệu", str(exc), parent=self.top)
 
     def _history_tab_changed(self) -> None:
+        if self.on_import_fees:
+            self.import_fee_button.configure(state='normal' if self.tabs.get() == 'CKCS REAL' else 'disabled')
         self.subtitle.configure(text=("Mỗi ngày → mã → giờ · Sự kiện và mẫu định kỳ"
                                       if self.tabs.get() == "TÍN HIỆU"
-                                      else "Mỗi ngày → mỗi giao dịch → các lần đặt/hủy/khớp"))
+                                      else "Ngày → mã / giao dịch → lệnh · Chọn dòng để xem chi tiết"))
+        self._request_history_refresh()
+
+    def _request_history_refresh(self) -> None:
+        self.refresh(active_only=True)
+        if self.on_refresh and self.tabs.get() == "CKCS REAL":
+            self.on_refresh()
+
+    def _style_trade_history(self) -> None:
+        """Scale native history columns and pixel fonts together after DPI changes."""
+        scale = ctk.ScalingTracker.get_widget_scaling(self.top)
+        if getattr(self, "_trade_history_scale", None) == scale:
+            return
+        self._trade_history_scale = scale
+        font = ("Segoe UI", -round(12 * scale))
+        heading = ("Segoe UI", -round(11 * scale), "bold")
+        metrics = NativeFontMetrics(self.top, font)
+        heading_metrics = NativeFontMetrics(self.top, heading)
+        style = ttk.Style(self.top)
+        style.configure("History.Treeview", font=font, rowheight=max(round(32 * scale), metrics.metrics("linespace") + round(12 * scale)))
+        style.configure("History.Treeview.Heading", font=heading, padding=(round(8 * scale), round(8 * scale)))
+        for tree in self.trees.values():
+            tree.column("#0", width=round(235 * scale), minwidth=round(210 * scale))
+            for key, title, width, _anchor in self.COLUMNS:
+                pixels = max(round(width * scale), heading_metrics.measure(title) + round(20 * scale))
+                tree.column(key, width=pixels, minwidth=pixels)
+            for tag in ("day", "trade_win", "trade_loss", "trade_open"):
+                tree.tag_configure(tag, font=("Segoe UI", -round(12 * scale), "bold") if tag == "day" else font)
+
+    def _trade_history_configured(self, event: Any) -> None:
+        if event.widget == self.top:
+            self._style_trade_history()
+
+    def _set_trade_detail(self, mode: str, text: str) -> None:
+        widget = self.trade_details[mode]
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
+
+    def _trade_row_text(self, mode: str) -> str:
+        tree = self.trees[mode]
+        selected = tree.selection()
+        row = self._trade_rows.get(mode, {}).get(selected[0]) if selected else None
+        if not row:
+            return "Chọn một dòng để xem chi tiết."
+        cells = " · ".join(f"{title}: {value}" for (_key, title, _width, _anchor), value
+                           in zip(self.COLUMNS, row.get("values", ())) if value not in ("", "—"))
+        return f"{row.get('label', '')}\n{cells}\n{row.get('detail', '')}".strip()
+
+    def _trade_selection_changed(self, mode: str) -> None:
+        self._set_trade_detail(mode, self._trade_row_text(mode))
+
+    def _copy_trade_row(self, mode: str) -> str:
+        self.top.clipboard_clear()
+        self.top.clipboard_append(self._trade_row_text(mode))
+        return "break"
+
+    def _trade_context_menu(self, event: Any, mode: str) -> None:
+        tree = self.trees[mode]
+        row = tree.identify_row(event.y)
+        if not row:
+            return
+        tree.selection_set(row)
+        self._trade_selection_changed(mode)
+        menu = tk.Menu(self.top, tearoff=False)
+        menu.add_command(label="Sao chép chi tiết", command=lambda: self._copy_trade_row(mode))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+            menu.destroy()
 
     def _history_sources(self) -> list[dict[str, Any]]:
         events = [dict(row) for row in (self.signals_provider() if self.signals_provider else [])]
+        signature = getattr(self.trace_store, "signature", None)
+        hidden = self.history_trash.hidden_ids()
+        key = (repr(events), signature() if callable(signature) else None, tuple(sorted(hidden)))
+        if callable(signature) and key == getattr(self, "_history_source_key", None):
+            return self._history_source_cache
         for row in events:
             row["_history_ids"] = [observation_id(row)]
-        samples = [periodic_history_row(row) for row in self.trace_store.read(limit=100000)]
-        return self.history_trash.visible([*events, *samples])
+        options = {"limit": 100000}
+        list_days = getattr(self.trace_store, "days", None)
+        if callable(list_days) and not hidden:
+            # Filter in SQLite before decoding full settings-rich TRACE payloads.
+            options["days"] = sorted({str(row.get("timestamp", ""))[:10] for row in events}
+                                     | set(list_days()), reverse=True)[:7]
+        samples = [periodic_history_row(row) for row in self.trace_store.read(**options)]
+        sources = [row for row in [*events, *samples] if observation_id(row) not in hidden]
+        self._history_source_key = key if callable(signature) else None
+        self._history_source_cache = sources
+        return sources
 
     def _normalization_for(self, row: dict[str, Any]) -> dict[str, Any]:
         """Look up a projection by original IDs, never by recalculated numbers."""
@@ -1291,14 +1585,14 @@ class HistoryPopup:
         """The main grid, clipboard and journal sheet always show saved evidence."""
         events = [row for row in rows if row.get("record_kind") != "PERIODIC"]
         views = [row for day in signal_rows_by_day(events, compact=True) for row in day["rows"]]
-        for sample in (row for row in rows if row.get("record_kind") == "PERIODIC"):
-            groups = signal_rows_by_day([sample])
-            if groups:
-                row = groups[0]["rows"][0]
+        samples = [{**row, "_recorded_reason": row.get("reason", "")}
+                   for row in rows if row.get("record_kind") == "PERIODIC"]
+        for group in signal_rows_by_day(samples):
+            for row in group["rows"]:
                 row["display_signal"] = "ĐỊNH KỲ"
-                row["suggestion"] = ("EMA/RSI đạt" if sample.get("entry") is True else
-                                     "Chưa đạt" if sample.get("entry") is False else "Thiếu dữ liệu")
-                row["reason"] = sample.get("reason", "")
+                row["suggestion"] = ("EMA/RSI đạt" if row.get("entry") is True else
+                                     "Chưa đạt" if row.get("entry") is False else "Thiếu dữ liệu")
+                row["reason"] = row.pop("_recorded_reason", "")
                 views.append(row)
         for row in views:
             row["_reason_detail"] = row["reason"]
@@ -1323,13 +1617,16 @@ class HistoryPopup:
         opened = {iid: tree.item(iid, "open") for day in tree.get_children()
                   for iid in (day, *tree.get_children(day))}
         selected = tree.selection()
+        focused, yview, xview = tree.focus(), tree.yview(), tree.xview()
         try:
             sources = self._history_sources()
             days = sorted({str(row.get("timestamp", ""))[:10] for row in sources}, reverse=True)[:7]
             sources = [row for row in sources if str(row.get("timestamp", ""))[:10] in days]
             if self.normalization_enabled:
                 self._request_normalization(sources)
-            views = self._history_views(sources)
+            render_key = self._history_source_key or repr(sources)
+            unchanged = render_key == getattr(self, "_signal_render_key", None)
+            views = self._signal_views if unchanged else self._history_views(sources)
             self._visible_history_sources = sources
             status = "DNSE · Số đã ghi · 7 ngày gần nhất"
             if self.normalization_enabled:
@@ -1341,6 +1638,9 @@ class HistoryPopup:
             self.signal_status.configure(text=status)
         except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
             self.signal_status.configure(text=f"Không đọc được tín hiệu: {type(exc).__name__}")
+            return
+        if unchanged:
+            self._refresh_normalization_preview()
             return
         tree.delete(*tree.get_children())
         self._history_node_rows = {}
@@ -1375,11 +1675,22 @@ class HistoryPopup:
                     clock = str(row.get("time", ""))
                     if row.get("legacy_repeat_count", 1) > 1:
                         clock += f" (×{row['legacy_repeat_count']} cũ)"
-                    leaf = tree.insert(iid, "end", iid="row:" + row["_history_ids"][0],
+                    base = "row:" + row["_history_ids"][0]
+                    leaf_id, duplicate = base, 1
+                    while tree.exists(leaf_id):
+                        leaf_id, duplicate = f"{base}:{duplicate}", duplicate + 1
+                    leaf = tree.insert(iid, "end", iid=leaf_id,
                                        text=clock, tags=(tag,),
                                        values=tuple(row.get(key, "") for key, *_ in self.SIGNAL_COLUMNS))
                     self._history_node_rows[leaf] = [row]
         tree.selection_set([iid for iid in selected if tree.exists(iid)])
+        if focused and tree.exists(focused):
+            tree.focus(focused)
+        if yview:
+            tree.yview_moveto(yview[0])
+        if xview:
+            tree.xview_moveto(xview[0])
+        self._signal_render_key, self._signal_views = render_key, views
         self._refresh_normalization_preview()
         if tree.get_children():
             self.signal_empty.place_forget()
@@ -1452,7 +1763,7 @@ class HistoryPopup:
             self.signal_selection_detail.configure(text=(
                 f"{row.get('symbol')} · {row.get('execution_mode')} · {row.get('time')} · "
                 f"RSI so với phiên {row.get('rsi_previous_date') or '—'} · Thị trường {row.get('market_state') or '—'}\n"
-                f"{_SIGNAL_REASONS.get(str(row.get('_reason_detail') or ''), row.get('reason') or '—')}"))
+                f"{signal_reason_detail(row)}"))
         else:
             self.signal_selection_detail.configure(text="Chọn một dòng giờ để xem phiên RSI trước, thị trường và lý do đầy đủ.")
         self._refresh_normalization_preview()
@@ -1477,6 +1788,7 @@ class HistoryPopup:
             f"RSI {row.get('rsi_comparison')} · Phiên trước {row.get('rsi_previous_date') or '—'}",
             f"Cắt EMA: {row.get('ema_cross_display')}",
             f"Lý do: {row.get('_reason_detail')}"])
+        text += "\n" + signal_reason_detail(row)
         if str(row.get("ema_memory_tracking_version", "")) == "2":
             text += "\n" + memory_hint(memory_from_fields(row))
         previous_ema = number_comparison(row.get("ema_previous_fast"), row.get("ema_previous_slow"), 4)
@@ -1681,6 +1993,17 @@ class HistoryPopup:
             if book is not None:
                 book.close()
     def show(self) -> None:
+        for mode, tree in self.trees.items():
+            def collapse(parent=""):
+                for iid in tree.get_children(parent):
+                    tree.item(iid, open=False)
+                    collapse(iid)
+            collapse()
+            tree.selection_remove(*tree.selection())
+            tree.focus("")
+            tree.yview_moveto(0)
+            tree.xview_moveto(0)
+            self._trade_selection_changed(mode)
         self.top.deiconify()
         self.top.lift()
         self.top.focus_force()
@@ -1704,31 +2027,63 @@ class HistoryPopup:
         if self.top.winfo_exists():
             self.top.destroy()
 
-    def refresh(self) -> None:
-        self._refresh_signals()
+    def refresh(self, *, active_only: bool = False) -> None:
+        if not self.top.winfo_exists():
+            return
+        active = self.tabs.get()
+        if not active_only or active == "TÍN HIỆU":
+            self._refresh_signals()
         for mode, tree in self.trees.items():
+            if active_only and active != "CKCS " + mode:
+                continue
+            groups = self.rows_provider(mode)
+            key = repr(groups)
+            signatures = getattr(self, "_trade_render_keys", {})
+            if key == signatures.get(mode):
+                continue
+            from .trade_history import history_totals
+            total = history_totals(groups)
+            pnl = ("CHƯA ĐỦ DỮ LIỆU" if total["pnl_missing"] else "CHƯA CHỐT") if total["pnl"] is None else f"{total['pnl']:+,.0f}đ" + (" *" if total["pnl_pending"] else "")
+            color = PALETTE["TEXT"] if total["pnl"] is None else PALETTE["GREEN"] if total["pnl"] >= 0 else PALETTE["RED"]
+            labels = self.trade_totals[mode]
+            labels["pnl"].configure(text="TỔNG PNL ĐÃ CHỐT\n" + pnl, text_color=color)
+            costs = f"{total['costs']:,.0f}đ" + (" + CHỜ" if total["pending_fee"] else "")
+            labels["cost"].configure(text="TỔNG PHÍ + THUẾ\n" + costs,
+                text_color=PALETTE["WARN"] if total["pending_fee"] else PALETTE["TEXT"])
+            labels["filled"].configure(text=f"KHỚP MUA / BÁN\n{total['bought']:,} / {total['sold']:,} CP" + (" *" if total["unknown_fills"] else ""))
+            period = (datetime.fromisoformat(total["start"]).strftime("%d/%m") + "–" + datetime.fromisoformat(total["end"]).strftime("%d/%m/%Y")) if total["start"] else "CHƯA CÓ NGÀY"
+            labels["period"].configure(text=f"{total['day_count']} NGÀY · {total['order_count']} LỆNH\n{period}")
+            self.trade_total_hints[mode].text = (
+                "Chỉ tổng các ngày đang hiển thị trong sổ " + mode + "; không phải toàn bộ lịch sử tài khoản.\n"
+                "PNL cộng các phần SELL đã khớp một lần; không cộng lại dòng ngày/nhóm/lượt đóng.\n"
+                f"Phần PnL đã xác định: {total['known_pnl']:+,.0f}đ. "
+                + ("Tổng chưa đủ vì thiếu giá vốn/khớp.\n" if total["pnl_missing"] else "\n")
+                + ("* Còn thiếu phí/thuế; PnL tạm tính theo phần phí đã có.\n" if total["pnl_pending"] else "")
+                + f"Phí/thuế đã có {total['costs']:,.0f}đ; {total['cost_api_errors']} lệnh đang có lỗi API phí.")
             opened = {}
             def remember(parent=""):
                 for iid in tree.get_children(parent):
                     opened[iid] = tree.item(iid, "open")
                     remember(iid)
             remember()
-            selected, yview = tree.selection(), tree.yview()
+            selected, focused, yview, xview = tree.selection(), tree.focus(), tree.yview(), tree.xview()
             tree.delete(*tree.get_children())
-            groups = self.rows_provider(mode)
+            row_map = self._trade_rows[mode] = {}
             for day in groups:
                 day_id = tree.insert(
                     "", "end", text=str(day.get("label", "")),
                     **({"iid": day["id"]} if day.get("id") else {}),
-                    values=tuple(day.get("values", ())), tags=("day",), open=True,
+                    values=tuple(day.get("values", ())), tags=("day",), open=False,
                 )
+                row_map[day_id] = day
                 for trade in day.get("trades", []):
                     trade_id = tree.insert(
                         day_id, "end", text=str(trade.get("label", "")),
                         **({"iid": trade["id"]} if trade.get("id") else {}),
                         values=tuple(trade.get("values", ())),
-                        tags=(str(trade.get("tag", "trade_open")),), open=True,
+                        tags=(str(trade.get("tag", "trade_open")),), open=False,
                     )
+                    row_map[trade_id] = trade
                     for event in trade.get("events", []):
                         order_id = tree.insert(
                             trade_id, "end", text=str(event.get("label", "")),
@@ -1736,18 +2091,28 @@ class HistoryPopup:
                             values=tuple(event.get("values", ())),
                             tags=(str(event.get("tag", "pending")),),
                         )
+                        row_map[order_id] = event
                         for detail in event.get("details", []):
-                            tree.insert(order_id, "end", text=str(detail.get("label", "")),
+                            detail_id = tree.insert(order_id, "end", text=str(detail.get("label", "")),
+                                        **({"iid": detail["id"]} if detail.get("id") else {}),
                                         values=tuple(detail.get("values", ())),
                                         tags=(str(detail.get("tag", "pending")),))
+                            row_map[detail_id] = detail
             for iid, is_open in opened.items():
                 if tree.exists(iid):
                     tree.item(iid, open=is_open)
             tree.selection_set([iid for iid in selected if tree.exists(iid)])
+            if focused and tree.exists(focused):
+                tree.focus(focused)
             if yview:
                 tree.yview_moveto(yview[0])
+            if xview:
+                tree.xview_moveto(xview[0])
+            self._trade_selection_changed(mode)
             empty = self.empty_labels[mode]
             if groups:
                 empty.place_forget()
             else:
                 empty.place(relx=0.5, rely=0.5, anchor="center")
+            signatures[mode] = key
+            self._trade_render_keys = signatures

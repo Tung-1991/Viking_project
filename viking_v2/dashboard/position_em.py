@@ -88,6 +88,14 @@ def em_status(*, entry, price, params, details, metrics, ready, normal_enabled,
         else:
             dyn = f"DYN {dyn_policy}: {state}"
         focus = "Đã hoàn tất lượt bảo vệ đã cấu hình" if normal_state == "DONE" else "Chờ điều kiện lặp lại sau lần báo/bán trước"
+        next_trigger = _number(details.get("normal_next_trigger_price"))
+        if normal_state == "REARM" and next_trigger > 0:
+            step = _number(details.get("normal_repeat_step_pct"))
+            if details.get("protection_stage") == "ARM":
+                limit = "giá trên vốn" if rule.normal_repeat_below_arm_enabled else f"lãi ≥{rule.normal_arm_pct:g}%"
+                focus = f"Lặp ARM: lùi {step:g} điểm % lãi · {limit} · Mốc kế {_display_price(next_trigger)}"
+            else:
+                focus = f"Chờ giảm thêm đủ {step:g}% từ lần báo/bán trước · Mốc kế {_display_price(next_trigger)}"
     elif dyn_on and not armed and not configured_floor:
         dyn = f"DYN {dyn_policy}: CHƯA CHỌN MỨC"
         focus, blocked = "DYNAMIC chưa chọn giữ lãi hoặc ATR trail", True
@@ -116,7 +124,9 @@ def em_status(*, entry, price, params, details, metrics, ready, normal_enabled,
                              + (" · ".join(components) or "chưa chọn mức/thiếu ATR"))
                 notes.append("Mốc chạm lấy sàn cao hơn đang hiệu lực và mốc cũ được giữ; GIỮ LÃI chỉ dùng trước ngưỡng kết thúc đã cấu hình.")
             else:
-                components.append(f"LÙI ĐỈNH {rule.normal_giveback_pct:g}%")
+                components.append(f"LÙI LÃI {rule.normal_giveback_pct:g} ĐIỂM %")
+                if details.get("normal_repeat_round"):
+                    notes.append(f"Mốc gốc vòng lặp {_display_price(_number(details.get('normal_trail_peak_price')))}; MFE cả lượt vẫn giữ riêng.")
                 notes.append("Đỉnh đã đạt ARM: SAU ARM tiếp quản; DYNAMIC trước ARM không chạy song song.")
             notes.append(f"Đỉnh theo dõi {_display_price(peak)} · MFE {mfe:+.2f}% · ARM {_display_price(arm_price)} (+{rule.normal_arm_pct:g}%)")
             if not armed and start > 0:

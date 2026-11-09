@@ -152,14 +152,15 @@ class QuoteHealthMonitor:
 def tick_with_price_bound(tick: dict, secdef: dict | None) -> dict:
     """Use the adapter's bounded-age reference, never an old tick's daily bound."""
     updated = dict(tick)
-    try:
-        ceiling = float((secdef or {}).get("ceilingPrice", 0.0) or 0.0)
-    except (TypeError, ValueError):
-        ceiling = 0.0
-    if math.isfinite(ceiling) and ceiling > 0:
-        updated["ceiling_price"] = ceiling
-    else:
-        updated.pop("ceiling_price", None)
+    for source, target in (("ceilingPrice", "ceiling_price"), ("floorPrice", "floor_price")):
+        try:
+            bound = float((secdef or {}).get(source, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            bound = 0.0
+        if math.isfinite(bound) and bound > 0:
+            updated[target] = bound
+        else:
+            updated.pop(target, None)
     return updated
 
 
@@ -198,7 +199,8 @@ def active_runtime_symbols(
     intents: Iterable[Any],
     execution_mode: str,
 ) -> list[str]:
-    """Keep removed-but-active trades managed without allowing new re-entry."""
+    """Keep active trades and passive reference quotes without allowing new entry."""
+    from ..trading.buy_watch import watch_visible
     mode = str(execution_mode or "PAPER").strip().upper()
     values: list[str] = []
 
@@ -221,7 +223,8 @@ def active_runtime_symbols(
     for intent in intents:
         if (
             str(getattr(intent, "execution_mode", "") or "").upper() == mode
-            and str(getattr(intent, "status", "") or "").upper() not in FINAL_STATUSES
+            and (str(getattr(intent, "status", "") or "").upper() not in FINAL_STATUSES
+                 or watch_visible(intent, time.time()))
         ):
             add(getattr(intent, "symbol", ""))
     return values
@@ -233,13 +236,14 @@ def run(account_id: str | None = None) -> int:
     logger = setup_logging(bridge.log_dir, "daemon")
     # Every daemon process begins disarmed, even if a stale file said ON.
     runtime = bridge.disarm()
-    client = DNSEClient(account_no=None if account_id in {None, "PAPER"} else account_id)
+    client = DNSEClient(account_no=None if account_id in {None, "PAPER"} else account_id, log=logger)
     ws = DNSEMarketWS(client.api_key, client.api_secret)
     market = MarketDataService(client, ws)
     settings = load_settings(account_id)
     rule = StaticRule(StaticRuleParameters.from_dict(settings.rule_parameters))
     rule_state = RuleStateStore(bridge.rule_state_path)
-    session_prices = SessionPriceCache(bridge.root / "session_prices.json", client)
+    from .account_layout import account_file
+    session_prices = SessionPriceCache(account_file(bridge.root, "session_prices.json"), client)
     session_crosses = SessionCrossService(session_prices, rule_state)
     rule_state.discard_buy_candidates(recheck_current_conditions=not (
         rule.params.buy_signal_use_ema and rule.params.buy_signal_require_ema_cross
@@ -288,6 +292,8 @@ def run(account_id: str | None = None) -> int:
                     continue
                 latest_status.heartbeat_at = time.time()
                 try:
+                    # Retry waits must not freeze API observations on the UI bridge.
+                    latest_status.api_health = {**latest_status.api_health, **market.health()}
                     bridge.write_status(latest_status)
                 except Exception:
                     logger.exception("Could not persist daemon heartbeat")
@@ -366,7 +372,7 @@ def run(account_id: str | None = None) -> int:
     exit_code = 0
     try:
         while running:
-            started = time.time()
+            loop_started_at = time.time()
             cycle_error = ""
             cycle_error_context: dict[str, str] = {}
             runtime = bridge.read_config()
@@ -464,7 +470,12 @@ def run(account_id: str | None = None) -> int:
                         heartbeat_at=time.time(), daemon_status="RUNNING",
                         market_status=phase, bot_enabled=bool(runtime.bot_enabled),
                         active_symbols=symbols, ticks=ticks, last_valid_ticks=last_valid_ticks,
-                        api_health=market.health(),
+                        api_health={**market.health(), "ohlc_data_missing": [
+                            symbol for symbol in symbols
+                            if symbol_phases.get(symbol) in {"ATO", "OPEN", "ATC"}
+                            and (not bars_by_symbol.get(symbol) or not quote_is_fresh(ticks.get(symbol), symbol))
+                        ] + (["VNINDEX"] if any(value in {"ATO", "OPEN", "ATC"} for value in symbol_phases.values())
+                               and not vnindex_bars and not settings.market_phase_override_enabled else [])},
                         working_dates=working_dates,
                         symbol_exchanges={symbol: resolved_exchanges.get(symbol, "") for symbol in symbols},
                         symbol_phases=symbol_phases,
@@ -556,6 +567,8 @@ def run(account_id: str | None = None) -> int:
                 decisions_by_mode = {"PAPER": {}, "REAL": {}}
                 management_modes = {cycle.execution_mode for cycle in trades.list_cycles() if cycle.status == "OPEN"}
                 for decision_mode in (active_mode, "REAL" if active_mode == "PAPER" else "PAPER"):
+                    if config.VIKING_MODE and decision_mode != "PAPER":
+                        continue
                     if decision_mode != active_mode and decision_mode not in management_modes:
                         continue
                     decisions = decisions_by_mode[decision_mode]
@@ -645,6 +658,7 @@ def run(account_id: str | None = None) -> int:
                                     portfolio_tick["daily_close"] = float(bars[-1].get("close", 0.0) or 0.0)
                                     portfolio_tick["daily_bar_closed"] = bool(bars[-1].get("closed", False))
                                 context = dict(tick)
+                                context["ema_cross_override"] = runtime.ema_cross_bypassed(symbol, decision_mode)
                                 context["market_phase"] = symbol_phase
                                 context["observation_time"] = cycle_decision_time.isoformat()
                                 context["max_observation_gap_seconds"] = MAX_DECISION_AGE
@@ -705,6 +719,7 @@ def run(account_id: str | None = None) -> int:
                                         context["previous_indicators"] = dict(
                                             observation.get("previous") or current_indicators
                                         )
+                                        context["indicator_exit_observation"] = dict(observation.get("exit_observation") or {})
                                         accepted_bucket = int(observation.get("bucket", 0) or 0)
                                         candle_key = f"{candle_key}|{interval}|{accepted_bucket or 'INIT'}"
                                     context["indicator_snapshot"] = current_indicators
@@ -736,7 +751,16 @@ def run(account_id: str | None = None) -> int:
                                         "valid": False, "ready": False,
                                     }
                                 cycle_stage = "PORTFOLIO"
-                                portfolio = portfolio_builder.build(
+                                fee_rate = config.PAPER_BUY_FEE_RATE if decision_mode == "PAPER" else None
+                                fee_reader = getattr(client, "get_stock_fee_rate", None)
+                                if decision_mode == "REAL" and callable(fee_reader):
+                                    try:
+                                        fee_rate = fee_reader(symbol, side="BUY")
+                                    except Exception as exc:
+                                        # Keep the existing estimate until fees recover;
+                                        # execution still validates the actual cash package.
+                                        logger.debug("BUY fee unavailable for %s: %s", symbol, type(exc).__name__)
+                                portfolios = portfolio_builder.build_all(
                                     symbol,
                                     execution_mode=decision_mode,
                                     balance=balance,
@@ -745,6 +769,7 @@ def run(account_id: str | None = None) -> int:
                                     exposure=exposure,
                                     max_positions=rule.params.max_positions,
                                     priority_symbols=settings.priority_symbols,
+                                    priority_alert_symbols=settings.priority_alert_symbols,
                                     priority_capital_enabled=settings.priority_capital_enabled,
                                     priority_total_capital=settings.priority_total_capital,
                                     priority_allocations=settings.priority_allocations,
@@ -758,167 +783,215 @@ def run(account_id: str | None = None) -> int:
                                     normal_arm_pct=rule.params.normal_arm_pct,
                                     normal_dynamic_enabled=rule.params.normal_dynamic_enabled,
                                     normal_dynamic_policy=rule.params.dynamic_policy,
+                                    fee_rate=fee_rate,
                                 )
-                                cycle_stage = "RULE_EVALUATION"
-                                if not symbol_exchange:
-                                    decision = StrategyDecision(
-                                        "WAIT", symbol, "UNKNOWN_EXCHANGE",
-                                        market_state=effective_market_state,
-                                        details={"indicators": current_indicators if settings.signal_mode == "REALTIME" and bars else {}},
-                                    )
-                                else:
-                                    decision = rule.evaluate(context, portfolio)
-                                completed_daily = [
-                                    row for row in bars
-                                    if isinstance(row, dict) and bool(row.get("closed", True))
-                                ]
-                                atr14_daily_value, atr14_daily_pct = average_true_range_snapshot(completed_daily)
-                                decision.details["atr14_daily_value"] = atr14_daily_value
-                                decision.details["atr14_daily_pct"] = atr14_daily_pct
-                                decision.details["atr14_daily_asof"] = (
-                                    (completed_daily[-1] if completed_daily else {}).get("time", "")
-                                )
-                                decision.details["dynamic_start_pct"] = (
-                                    atr14_daily_pct * rule.params.normal_atr_activation_multiplier
-                                    if rule.params.normal_atr_activation_enabled else 0.0
-                                )
-                                decision.details["dynamic_trail_pct"] = (
-                                    atr14_daily_pct * rule.params.normal_atr_multiplier
-                                    if rule.params.normal_atr_trail_enabled else 0.0
-                                )
-                                decision.details["updated_at"] = cycle_decision_time.isoformat()
-                                decision.details["execution_mode"] = decision_mode
-                                cycle_stage = "RULE_STATE"
-                                trade_id = str(portfolio.get("trade_id", "") or "")
-                                if trade_id:
-                                    decision.details["exit_wait_notices"] = rule_state.observe_exit_wait(
-                                        symbol, trade_id, settlement_exit_snapshot(
-                                            decision, portfolio.get("position") or {}, mode=decision_mode),
-                                        cleared=exit_condition_cleared(decision, portfolio.get("position") or {}))
-                                protect_state = str(
-                                    decision.details.get("normal_state", "") or ""
-                                ).upper()
-                                if trade_id and protect_state in {"DYN", "ARM", "ALERT", "REARM", "WAITING_SETTLEMENT"}:
-                                    protect_state_row = rule_state.update_protect_metrics(
-                                        symbol,
-                                        trade_id,
-                                        stage=str(decision.details.get("protection_stage", "ARM")),
-                                        trigger_price=float(
-                                            decision.details.get("normal_trigger_price", 0.0) or 0.0
-                                        ),
-                                        atr_pct=float(
-                                            decision.details.get("normal_atr_pct", 0.0) or 0.0
-                                        ),
-                                        atr_multiplier=float(
-                                            decision.details.get("normal_atr_multiplier", 0.0) or 0.0
-                                        ),
-                                        atr_activation_multiplier=float(
-                                            decision.details.get(
-                                                "normal_atr_activation_multiplier", 0.0,
-                                            ) or 0.0
-                                        ),
-                                        retention_pct=float(
-                                            decision.details.get("normal_retention_pct", 0.0) or 0.0
-                                        ),
-                                        retention_until_pct=float(
-                                            decision.details.get(
-                                                "normal_retention_until_pct", 0.0,
-                                            ) or 0.0
-                                        ),
-                                    )
-                                    if protect_state_row:
-                                        decision.details["normal_trigger_price"] = float(
-                                            protect_state_row.get("dynamic_trigger_price" if decision.details.get("protection_stage") == "DYN" else "normal_trigger_price", 0.0) or 0.0
+                                position_decisions = []
+                                for portfolio in portfolios:
+                                    cycle_stage = "RULE_EVALUATION"
+                                    if not symbol_exchange:
+                                        decision = StrategyDecision(
+                                            "WAIT", symbol, "UNKNOWN_EXCHANGE",
+                                            market_state=effective_market_state,
+                                            details={"indicators": current_indicators if settings.signal_mode == "REALTIME" and bars else {}},
                                         )
-                                if trade_id and (
-                                    decision.reason == "NORMAL_ARMED"
-                                    or bool(decision.details.get("normal_should_arm"))
-                                ):
-                                    armed = rule_state.arm_normal(symbol, trade_id, snapshot={
-                                        "symbol": symbol, "execution_mode": decision_mode,
-                                        "price": float(decision.details.get("current_price", 0) or 0),
-                                        "mfe_pct": float(decision.details.get("normal_mfe_pct", 0) or 0),
-                                        "peak_price": float(decision.details.get("normal_peak_price", 0) or 0),
-                                        "protect_price": float(decision.details.get("normal_trigger_price", 0) or 0),
-                                        "arm_pct": rule.params.normal_arm_pct,
-                                        "policy": (decision.details.get("arm_policy", rule.params.normal_policy) if
-                                                   (portfolio.get("position") or {}).get("auto_sell_enabled", True) and
-                                                   (portfolio.get("position") or {}).get("bot_trade_enabled", True) else "ALERT"),
-                                        "sellable_quantity": int((portfolio.get("position") or {}).get("trade_quantity", 0) or 0),
-                                    })
-                                    decision.details["protect_arm_notice"] = armed.get("protect_arm_notice")
-                                if trade_id and decision.reason == "PROTECT_ALERT":
-                                    alert_state = rule_state.mark_protection_alert(
-                                        symbol,
-                                        trade_id,
-                                        stage=str(decision.details.get("protection_stage", "ARM")),
-                                        trigger_price=float(decision.details.get("current_price", 0) or 0),
-                                        trigger_level=float(decision.details.get("normal_trigger_price", 0) or 0),
-                                        occurrence=str(decision.details.get("protect_occurrence", "") or ""),
-                                        trigger_peak_pct=float(
-                                            decision.details.get("normal_trigger_peak_pct", 0.0) or 0.0
-                                        ),
-                                        rearm_mfe_pct=float(
-                                            decision.details.get("normal_rearm_after_pct", 0.0) or 0.0
-                                        ),
+                                    else:
+                                        decision = rule.evaluate(context, portfolio)
+                                    completed_daily = [
+                                        row for row in bars
+                                        if isinstance(row, dict) and bool(row.get("closed", True))
+                                    ]
+                                    atr14_daily_value, atr14_daily_pct = average_true_range_snapshot(completed_daily)
+                                    decision.details["atr14_daily_value"] = atr14_daily_value
+                                    decision.details["atr14_daily_pct"] = atr14_daily_pct
+                                    decision.details["atr14_daily_asof"] = (
+                                        (completed_daily[-1] if completed_daily else {}).get("time", "")
                                     )
-                                    decision.details["normal_event_count"] = int(
-                                        alert_state.get("dynamic_alert_count" if decision.details.get("protection_stage") == "DYN" else "normal_alert_count", 0) or 0
+                                    decision.details["dynamic_start_pct"] = (
+                                        atr14_daily_pct * rule.params.normal_atr_activation_multiplier
+                                        if rule.params.normal_atr_activation_enabled else 0.0
                                     )
-                                    logger.info(
-                                        "PROTECT ALERT symbol=%s trade=%s price=%.4f mfe=%.4f peak=%.4f "
-                                        "effective_trail=%.4f atr=%.4f start_multiplier=%.4f "
-                                        "trail_multiplier=%.4f "
-                                        "protect=%.4f sell=%.2f hypothetical_qty=%d "
-                                        "occurrence=%s",
-                                        symbol,
-                                        trade_id,
-                                        float(decision.details.get("current_price", 0.0) or 0.0),
-                                        float(decision.details.get("normal_mfe_pct", 0.0) or 0.0),
-                                        float(decision.details.get("normal_peak_price", 0.0) or 0.0),
-                                        float(decision.details.get("normal_effective_trail_pct", 0.0) or 0.0),
-                                        float(decision.details.get("normal_atr_pct", 0.0) or 0.0),
-                                        float(
-                                            decision.details.get(
-                                                "normal_atr_activation_multiplier", 0.0,
-                                            ) or 0.0
-                                        ),
-                                        float(decision.details.get("normal_atr_multiplier", 0.0) or 0.0),
-                                        float(decision.details.get("normal_trigger_price", 0.0) or 0.0),
-                                        float(decision.details.get("sell_share_pct", 0.0) or 0.0),
-                                        sell_quantity_for_fraction(
-                                            int(portfolio.get("position_quantity", 0) or 0),
-                                            float(decision.details.get("sell_share_pct", 0.0) or 0.0) / 100.0,
-                                        ),
-                                        str(decision.details.get("protect_occurrence", "") or ""),
+                                    decision.details["dynamic_trail_pct"] = (
+                                        atr14_daily_pct * rule.params.normal_atr_multiplier
+                                        if rule.params.normal_atr_trail_enabled else 0.0
                                     )
-                                stream = decision_mode
-                                next_filters, decision = apply_buy_filters(
-                                    rule, decision, context, portfolio,
-                                    rule_state.buy_confirmation(symbol, stream),
-                                    observed_at=cycle_decision_time, exchange=symbol_exchange,
-                                    working_dates=working_dates, holidays=settings.trading_holidays,
-                                )
-                                rule_state.save_buy_confirmation(symbol, stream, next_filters)
-                                first_seen = rule_state.observe_signal_time(
-                                    symbol, stream, decision.signal, candle_key,
-                                    cycle_decision_time.isoformat(),
-                                )
-                                if first_seen:
-                                    decision.details.setdefault("signal_time", first_seen)
-                                    decision.details["signal_cycle"] = (
-                                        f"{candle_key}|{first_seen}"
+                                    decision.details["updated_at"] = cycle_decision_time.isoformat()
+                                    decision.details["execution_mode"] = decision_mode
+                                    if settings.signal_mode == "REALTIME" and settings.realtime_indicator_interval == "TICK" and current_indicators:
+                                        # Persist the price/time of this exact EMA/RSI
+                                        # sample, separately from a later screen quote.
+                                        decision.details["indicators"] = {
+                                            **decision.details.get("indicators", {}),
+                                            "indicator_price": float(bars[-1].get("close", 0) or 0),
+                                            "indicator_observed_at": cycle_decision_time.isoformat(),
+                                        }
+                                    cycle_stage = "RULE_STATE"
+                                    trade_id = str(portfolio.get("trade_id", "") or "")
+                                    if trade_id and "indicator_exit_state" in decision.details:
+                                        decision.details["indicator_exit_observed_at"] = rule_state.save_indicator_exit_state(
+                                            symbol, trade_id, decision.details["indicator_exit_state"])
+                                    if trade_id:
+                                        decision.details["exit_wait_notices"] = rule_state.observe_exit_wait(
+                                            symbol, trade_id, settlement_exit_snapshot(
+                                                decision, portfolio.get("position") or {}, mode=decision_mode),
+                                            cleared=exit_condition_cleared(decision, portfolio.get("position") or {}))
+                                    protect_state = str(
+                                        decision.details.get("normal_state", "") or ""
+                                    ).upper()
+                                    if trade_id and protect_state in {"DYN", "ARM", "ALERT", "REARM", "WAITING_SETTLEMENT"}:
+                                        protect_state_row = rule_state.update_protect_metrics(
+                                            symbol,
+                                            trade_id,
+                                            stage=str(decision.details.get("protection_stage", "ARM")),
+                                            trigger_price=float(
+                                                decision.details.get("normal_trigger_price", 0.0) or 0.0
+                                            ),
+                                            atr_pct=float(
+                                                decision.details.get("normal_atr_pct", 0.0) or 0.0
+                                            ),
+                                            atr_multiplier=float(
+                                                decision.details.get("normal_atr_multiplier", 0.0) or 0.0
+                                            ),
+                                            atr_activation_multiplier=float(
+                                                decision.details.get(
+                                                    "normal_atr_activation_multiplier", 0.0,
+                                                ) or 0.0
+                                            ),
+                                            retention_pct=float(
+                                                decision.details.get("normal_retention_pct", 0.0) or 0.0
+                                            ),
+                                            retention_until_pct=float(
+                                                decision.details.get(
+                                                    "normal_retention_until_pct", 0.0,
+                                                ) or 0.0
+                                            ),
+                                        )
+                                        if protect_state_row:
+                                            decision.details["normal_trigger_price"] = float(
+                                                protect_state_row.get("dynamic_trigger_price" if decision.details.get("protection_stage") == "DYN" else "normal_trigger_price", 0.0) or 0.0
+                                            )
+                                    if trade_id and (
+                                        decision.reason == "NORMAL_ARMED"
+                                        or bool(decision.details.get("normal_should_arm"))
+                                    ):
+                                        armed = rule_state.arm_normal(symbol, trade_id, snapshot={
+                                            "symbol": symbol, "execution_mode": decision_mode,
+                                            "entry_price": float((portfolio.get("position") or {}).get("avg_price", 0) or 0),
+                                            "price": float(decision.details.get("current_price", 0) or 0),
+                                            "mfe_pct": float(decision.details.get("normal_mfe_pct", 0) or 0),
+                                            "peak_price": float(decision.details.get("normal_peak_price", 0) or 0),
+                                            "protect_price": float(decision.details.get("normal_trigger_price", 0) or 0),
+                                            "arm_pct": rule.params.normal_arm_pct,
+                                            "policy": (decision.details.get("arm_policy", rule.params.normal_policy) if
+                                                       (portfolio.get("position") or {}).get("auto_sell_enabled", True) and
+                                                       (portfolio.get("position") or {}).get("bot_trade_enabled", True) else "ALERT"),
+                                            "sellable_quantity": int((portfolio.get("position") or {}).get("trade_quantity", 0) or 0),
+                                        })
+                                        decision.details["protect_arm_notice"] = armed.get("protect_arm_notice")
+                                    if trade_id and decision.details.get("dynamic_start_active"):
+                                        dynamic_state = rule_state.start_dynamic(symbol, trade_id, active=True, snapshot={
+                                            "symbol": symbol, "execution_mode": decision_mode,
+                                            "entry_price": float((portfolio.get("position") or {}).get("avg_price", 0) or 0),
+                                            "price": float(decision.details.get("current_price", 0) or 0),
+                                            "mfe_pct": float(decision.details.get("normal_mfe_pct", 0) or 0),
+                                            "peak_price": float(decision.details.get("normal_peak_price", 0) or 0),
+                                            "protect_price": float(decision.details.get("normal_trigger_price", 0) or 0),
+                                            "start_pct": float(decision.details.get("normal_activation_mfe_pct", 0) or 0),
+                                            "trail_pct": float(decision.details.get("normal_effective_trail_pct", 0) or 0),
+                                            "start_enabled": bool(decision.details.get("normal_atr_activation_enabled")),
+                                            "trail_enabled": bool(decision.details.get("normal_atr_trail_enabled")),
+                                            "retention_pct": decision.details.get("normal_retention_pct"),
+                                            "retention_until_pct": decision.details.get("normal_retention_until_pct"),
+                                            "retention_enabled": decision.details.get("normal_retention_enabled"),
+                                            "retention_until_enabled": decision.details.get("normal_retention_until_enabled"),
+                                            "policy": (decision.details.get("normal_policy", "ALERT") if
+                                                       (portfolio.get("position") or {}).get("auto_sell_enabled", True) and
+                                                       (portfolio.get("position") or {}).get("bot_trade_enabled", True) else "ALERT"),
+                                        })
+                                        decision.details["protect_dynamic_start_notice"] = dynamic_state.get("protect_dynamic_start_notice")
+                                    if trade_id and decision.reason == "PROTECT_ALERT":
+                                        alert_state = rule_state.mark_protection_alert(
+                                            symbol,
+                                            trade_id,
+                                            stage=str(decision.details.get("protection_stage", "ARM")),
+                                            trigger_price=float(decision.details.get("current_price", 0) or 0),
+                                            trigger_level=float(decision.details.get("normal_trigger_price", 0) or 0),
+                                            occurrence=str(decision.details.get("protect_occurrence", "") or ""),
+                                            trigger_peak_pct=float(
+                                                decision.details.get("normal_trigger_peak_pct", 0.0) or 0.0
+                                            ),
+                                            rearm_mfe_pct=float(
+                                                decision.details.get("normal_rearm_after_pct", 0.0) or 0.0
+                                            ),
+                                        )
+                                        decision.details["normal_event_count"] = int(
+                                            alert_state.get("dynamic_alert_count" if decision.details.get("protection_stage") == "DYN" else "normal_alert_count", 0) or 0
+                                        )
+                                        logger.info(
+                                            "PROTECT ALERT symbol=%s trade=%s price=%.4f mfe=%.4f peak=%.4f "
+                                            "effective_trail=%.4f atr=%.4f start_multiplier=%.4f "
+                                            "trail_multiplier=%.4f "
+                                            "protect=%.4f sell=%.2f hypothetical_qty=%d "
+                                            "occurrence=%s",
+                                            symbol,
+                                            trade_id,
+                                            float(decision.details.get("current_price", 0.0) or 0.0),
+                                            float(decision.details.get("normal_mfe_pct", 0.0) or 0.0),
+                                            float(decision.details.get("normal_peak_price", 0.0) or 0.0),
+                                            float(decision.details.get("normal_effective_trail_pct", 0.0) or 0.0),
+                                            float(decision.details.get("normal_atr_pct", 0.0) or 0.0),
+                                            float(
+                                                decision.details.get(
+                                                    "normal_atr_activation_multiplier", 0.0,
+                                                ) or 0.0
+                                            ),
+                                            float(decision.details.get("normal_atr_multiplier", 0.0) or 0.0),
+                                            float(decision.details.get("normal_trigger_price", 0.0) or 0.0),
+                                            float(decision.details.get("sell_share_pct", 0.0) or 0.0),
+                                            sell_quantity_for_fraction(
+                                                int(portfolio.get("position_quantity", 0) or 0),
+                                                float(decision.details.get("sell_share_pct", 0.0) or 0.0) / 100.0,
+                                            ),
+                                            str(decision.details.get("protect_occurrence", "") or ""),
+                                        )
+                                    stream = f"{decision_mode}:{trade_id}" if trade_id else decision_mode
+                                    if not trade_id:
+                                        saved_filters = rule_state.buy_confirmation(symbol, stream)
+                                        if bool(saved_filters.get("ema_cross_override")) != context["ema_cross_override"]:
+                                            saved_filters = {}
+                                        next_filters, decision = apply_buy_filters(
+                                            rule, decision, context, portfolio,
+                                            saved_filters,
+                                            observed_at=cycle_decision_time, exchange=symbol_exchange,
+                                            working_dates=working_dates, holidays=settings.trading_holidays,
+                                        )
+                                        if next_filters:
+                                            next_filters["ema_cross_override"] = context["ema_cross_override"]
+                                        rule_state.save_buy_confirmation(symbol, stream, next_filters)
+                                    first_seen = rule_state.observe_signal_time(
+                                        symbol, stream, decision.signal, candle_key,
+                                        cycle_decision_time.isoformat(),
                                     )
-                                decision.details["candle_key"] = candle_key
-                                cross = decision.details.get("ema_cross") or {}
-                                if cross.get("session") and cross.get("cross_id") and decision.signal != "SELL":
-                                    decision.details["signal_cycle"] = cross["cross_id"]
-                                    decision.details["signal_time"] = cross.get("cross_at", "")
-                                    decision.details["candle_key"] = cross["cross_id"]
-                                decision.details["order_budget"] = portfolio.get("order_budget", 0.0)
-                                decision.details["trade_id"] = portfolio.get("trade_id", "")
-                                decision.details["position_quantity"] = portfolio.get("position_quantity", 0)
-                                decisions[symbol] = decision.to_dict()
+                                    if first_seen:
+                                        decision.details.setdefault("signal_time", first_seen)
+                                        decision.details["signal_cycle"] = (
+                                            f"{candle_key}|{first_seen}"
+                                        )
+                                    decision.details["candle_key"] = candle_key
+                                    cross = decision.details.get("ema_cross") or {}
+                                    if cross.get("session") and cross.get("cross_id") and decision.signal != "SELL":
+                                        decision.details["signal_cycle"] = cross["cross_id"]
+                                        decision.details["signal_time"] = cross.get("cross_at", "")
+                                        decision.details["candle_key"] = cross["cross_id"]
+                                    decision.details["order_budget"] = portfolio.get("order_budget", 0.0)
+                                    decision.details["trade_id"] = portfolio.get("trade_id", "")
+                                    decision.details["position_quantity"] = portfolio.get("position_quantity", 0)
+                                    position_decisions.append(decision.to_dict())
+                                # Keep the legacy per-symbol summary while publishing every
+                                # independently evaluated position for execution and UI.
+                                chosen = next((row for row in position_decisions if row["action"] == "SELL"), None)
+                                chosen = chosen or next((row for row in position_decisions if row["action"] == "BUY"), position_decisions[0])
+                                children = {row["details"]["trade_id"]: row for row in position_decisions if row["details"].get("trade_id")}
+                                decisions[symbol] = {**chosen, "details": {**chosen["details"], "position_decisions": children}}
                         except Exception as exc:
                             decisions.pop(symbol, None)
                             cycle_error = str(exc)
@@ -942,7 +1015,12 @@ def run(account_id: str | None = None) -> int:
                     last_valid_ticks=last_valid_ticks,
                     decisions=decisions,
                     decisions_by_mode=decisions_by_mode,
-                    api_health=market.health(),
+                    api_health={**market.health(), "ohlc_data_missing": [
+                        symbol for symbol in symbols
+                        if symbol_phases.get(symbol) in {"ATO", "OPEN", "ATC"}
+                        and (not bars_by_symbol.get(symbol) or not quote_is_fresh(ticks.get(symbol), symbol))
+                    ] + (["VNINDEX"] if any(value in {"ATO", "OPEN", "ATC"} for value in symbol_phases.values())
+                           and not vnindex_bars and not settings.market_phase_override_enabled else [])},
                     error=cycle_error,
                     cycle_error_context=cycle_error_context,
                     working_dates=working_dates,
@@ -950,7 +1028,7 @@ def run(account_id: str | None = None) -> int:
                     symbol_phases=symbol_phases,
                 )
             )
-            elapsed = time.time() - started
+            elapsed = time.time() - loop_started_at
             time.sleep(max(0.05, config.DAEMON_LOOP_SECONDS - elapsed))
     except Exception as exc:
         exit_code = 1

@@ -1,17 +1,17 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
-title Money Hunter
+title VIKING
 color 0B
 
 :menu
 cls
 echo ========================================
-echo              Money Hunter
+echo              VIKING
 echo ========================================
-echo   1. Mo Money Hunter
-echo   2. Cap nhat
-echo   3. Nap preset VA
+echo   1. Mo VIKING
+echo   2. Cap nhat Viking_project (private)
+echo   3. Nap preset mo phong VIKING
 echo   4. Cai dat / sua moi truong
 echo   5. Chan doan
 echo   0. Thoat

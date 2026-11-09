@@ -123,7 +123,8 @@ PHASE_GROUPS = (
         "PHASE 3 · VỐN VÀ THOÁT VỊ THẾ",
         "Vốn mỗi lệnh bằng tài sản nhân tỷ trọng chia cho số mã tối đa.",
         (
-            ("CHỐT LỜI %", "take_profit_pct", "Lãi chạm mức này thì bán sạch vị thế. Chỉ chạy khi bật ô TP."),
+            ("CHỐT LỜI %", "take_profit_pct", "Ngưỡng lãi TP trên giá vốn. Chỉ chạy khi bật ô TP."),
+            ("TP · BÁN % GỐC", "take_profit_sell_pct", "% tổng CP mua đã khớp, một lượt TP mỗi trade; 100% bán hết. RECHECK bỏ TP chưa gửi khi mất điều kiện."),
             ("CẮT LỖ LỆNH ĐẦU %", "initial_sl_pct", "Cắt lỗ cho lệnh đầu mỗi chu kỳ. Nhập số âm."),
             ("CẮT LỖ VÀO LẠI %", "reentry_sl_pct", "Cắt lỗ cho lệnh vào lại sau khi vừa lỗ. Nhập số âm."),
             ("PROTECT · ARM %", "normal_arm_pct", "MFE đạt mức này thì PROTECT dùng đầy đủ TRAIL."),
@@ -158,6 +159,7 @@ PHASE_GROUPS = (
             ),
             ("ARM · BÁN %", "normal_sell_pct", "Bán theo GỐC hoặc CÒN LẠI; 100% không lặp."),
             ("DYNAMIC · BÁN %", "dynamic_sell_pct", "Lượng bán trước ARM; độc lập ARM."),
+            ("E · BÁN %", "indicator_exit_sell_pct", "% GỐC hoặc CÒN LẠI, mặc định 100%. LẶP ON chỉ bán tiếp ở đợt E mới."),
             ("WHIPSAW · SỐ LẦN CẮT", "whipsaw_n", "EMA cắt qua lại bao nhiêu lần thì khóa mua mã đó."),
             ("WHIPSAW · SỐ PHIÊN ĐẾM", "whipsaw_x", "Đếm số lần cắt trong bấy nhiêu phiên gần nhất."),
             ("LOSS · SỐ LỆNH KHÓA", "loss_lock_count", "Số lệnh lỗ liên tiếp làm khóa BUY mới."),
@@ -171,6 +173,7 @@ PHASE_PARAMETER_KEYS = frozenset(
 BACKTEST_RULE_KEYS = PHASE_PARAMETER_KEYS | {
     "exposure", "whipsaw_enabled", "loss_lock_hours", "loss_lock_mode", "max_positions",
     "indicator_exit_policy",
+    "indicator_exit_sell_basis", "indicator_exit_repeat_enabled",
     "normal_policy", "dynamic_policy", "normal_dynamic_enabled", "normal_repeat_enabled",
     "normal_atr_activation_enabled", "normal_atr_trail_enabled",
     "normal_retention_enabled", "normal_retention_until_enabled",
@@ -182,7 +185,7 @@ BACKTEST_RULE_KEYS = PHASE_PARAMETER_KEYS | {
     "buy_signal_session_cross_enabled", "buy_ema_cross_mode", "buy_ema_cross_sessions",
     "buy_ema_va_lookback_enabled",
     "normal_sell_basis", "dynamic_sell_basis", "dynamic_repeat_enabled", "protect_config_version",
-    "sell_signal_use_ema", "sell_signal_use_rsi",
+    "sell_signal_use_ema", "sell_signal_use_rsi", "sell_signal_require_ema_cross",
     "buy_confirmation_enabled", "buy_confirmation_minutes",
     "buy_confirmation_require_ema", "buy_confirmation_require_rsi",
     "buy_window_enabled", "buy_window_start",
@@ -204,6 +207,7 @@ class BacktestPopup:
         client: Any,
         *,
         on_visibility_changed: Callable[[bool], None] | None = None,
+        defer_build: bool = False,
     ):
         self.parent = parent
         self.settings = settings
@@ -270,11 +274,19 @@ class BacktestPopup:
             self.tabs.add(MODE_1), self.tabs.add(MODE_2), self.tabs.add(MODE_SETTING),
         )
         # Shared fields are built first so the mode tabs can read them.
-        self._setting_tab(tab_set)
-        self._mode1_tab(tab_one)
-        self._mode2_tab(tab_two)
-        self._footer()
-        self._refresh_capital_hint()
+        self._building = defer_build
+        steps = [lambda: self._setting_tab(tab_set), lambda: self._mode1_tab(tab_one),
+                 lambda: self._mode2_tab(tab_two), self._footer]
+        def ready():
+            self._building = False
+            self._refresh_capital_hint()
+        if defer_build:
+            from ..dashboard.window_tasks import build_popup_pages
+            build_popup_pages(self.top, self.tabs, steps, ready)
+        else:
+            for step in steps:
+                step()
+            ready()
         self.show()
 
     # ------------------------------------------------------------------ setup
@@ -343,6 +355,7 @@ class BacktestPopup:
         button = ctk.CTkButton(
             parent, text=mark, width=24, height=24, corner_radius=12,
             font=(FONT, 11, "bold"), fg_color=color, hover_color=COL_BLUE,
+            text_color="#172B4D",
         )
         # Keep the hover object reachable so callers can rewrite a live note.
         button.hover = _HoverHint(button, text, placement="below")
@@ -371,6 +384,7 @@ class BacktestPopup:
             picker_card, text="LẤY TOÀN BỘ WATCHLIST", width=225, height=36,
             font=(FONT, 12, "bold"), fg_color=COL_SLATE, hover_color=COL_BLUE,
             command=lambda: self.symbol_picker.set(list(self.settings.watchlist)),
+            text_color="#172B4D",
         ).grid(row=3, column=0, sticky="e", padx=16, pady=(0, 14))
 
         period = self._card(body, "KHOẢNG THỜI GIAN")
@@ -546,8 +560,10 @@ class BacktestPopup:
             # always fills the frame instead of leaving a dead strip on the right.
             self.scenario_tree.heading(key, text=heading, anchor=anchor)
             self.scenario_tree.column(key, width=width, minwidth=width, anchor=anchor, stretch=True)
-        self.scenario_tree.tag_configure("even", background="#22262D", foreground=COL_TEXT)
+        self.scenario_tree.tag_configure("even", background="#F1F5F9", foreground=COL_TEXT)
         self.scenario_tree.tag_configure("odd", background="#1D2127", foreground=COL_TEXT)
+        from ..dashboard.display import scale_native_tree
+        scale_native_tree(self.scenario_tree, font=FONT_TABLE_VALUE, heading_font=FONT_TABLE_HEADING, rowheight=48)
         self.scenario_tree.grid(row=0, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(holder, orient="vertical", command=self.scenario_tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
@@ -658,15 +674,18 @@ class BacktestPopup:
         ctk.CTkButton(
             actions, text="LƯU DÒNG", width=140, height=36, font=(FONT, 12, "bold"),
             fg_color=COL_SLATE, hover_color=COL_BLUE, command=self._save_scenario,
+            text_color="#172B4D",
         ).grid(row=0, column=1, padx=5)
         ctk.CTkButton(
             actions, text="XÓA DÒNG", width=140, height=36, font=(FONT, 12, "bold"),
             fg_color=COL_SLATE, hover_color=COL_RED, command=self._delete_scenario,
+            text_color="#172B4D",
         ).grid(row=0, column=2, padx=5)
         self.compare_exit_button = ctk.CTkButton(
             actions, text="SO SÁNH 4 MODE PROTECT", width=290, height=36,
             font=(FONT, 12, "bold"), fg_color=COL_BLUE,
             hover_color=COL_BLUE_HOVER, command=self.run_exit_comparison,
+            text_color="#FFFFFF",
         )
         self.compare_exit_button.grid(row=0, column=3, padx=5)
 
@@ -705,12 +724,14 @@ class BacktestPopup:
             data_actions, text="IMPORT REPLAY", width=140, height=32,
             font=(FONT, 12, "bold"), fg_color=COL_GREEN,
             hover_color=COL_GREEN_HOVER, command=self.import_replay_file,
+            text_color="#FFFFFF",
         )
         self.replay_import_button.pack(side="left", padx=(0, 6))
         self.replay_delete_button = ctk.CTkButton(
             data_actions, text="XÓA DATA", width=95, height=32,
             font=(FONT, 12, "bold"), fg_color=COL_SLATE,
             hover_color=COL_RED, command=self.delete_replay_data,
+            text_color="#172B4D",
         )
         self.replay_delete_button.pack(side="left", padx=(0, 18))
         self.replay_exchange = ctk.StringVar(value="HOSE")
@@ -724,6 +745,7 @@ class BacktestPopup:
             data_actions, text="LƯU SÀN", width=90, height=32,
             font=(FONT, 12, "bold"), fg_color=COL_SLATE,
             hover_color=COL_BLUE, command=self._set_replay_exchange,
+            text_color="#172B4D",
         ).pack(side="left")
 
         columns = (
@@ -747,6 +769,8 @@ class BacktestPopup:
                 key, width=width, minwidth=width,
                 anchor="w" if key == "source" else "center", stretch=key == "source",
             )
+        from ..dashboard.display import scale_native_tree
+        scale_native_tree(self.replay_tree, font=FONT_TABLE_VALUE, heading_font=FONT_TABLE_HEADING, rowheight=48)
         self.replay_tree.grid(row=0, column=0, sticky="ew")
         self.replay_tree.bind("<<TreeviewSelect>>", self._replay_dataset_selected, add="+")
         replay_scroll = ttk.Scrollbar(holder, orient="vertical", command=self.replay_tree.yview)
@@ -793,9 +817,7 @@ class BacktestPopup:
             self.replay_exchange.set(str(values[1]))
 
     def _replay_import_options(self, path: str) -> dict[str, Any] | None:
-        dialog = ctk.CTkToplevel(self.top)
-        dialog.title("IMPORT DỮ LIỆU REPLAY")
-        dialog.geometry("650x440")
+        dialog = _window(self.top, "IMPORT DỮ LIỆU REPLAY", "650x440")
         dialog.resizable(False, False)
         dialog.transient(self.top)
         dialog.grab_set()
@@ -874,14 +896,17 @@ class BacktestPopup:
         ctk.CTkButton(
             buttons, text="KIỂM TRA", width=125, height=36,
             fg_color=COL_SLATE, hover_color=COL_BLUE, command=inspect,
+            text_color="#172B4D",
         ).grid(row=0, column=0, padx=5)
         ctk.CTkButton(
             buttons, text="IMPORT", width=125, height=36,
             fg_color=COL_GREEN, hover_color=COL_GREEN_HOVER, command=accept,
+            text_color="#FFFFFF",
         ).grid(row=0, column=1, padx=5)
         ctk.CTkButton(
             buttons, text="HỦY", width=90, height=36,
             fg_color=COL_SLATE, hover_color=COL_RED, command=dialog.destroy,
+            text_color="#172B4D",
         ).grid(row=0, column=2, padx=5)
         dialog.after(50, inspect)
         self.top.wait_window(dialog)
@@ -1139,6 +1164,7 @@ class BacktestPopup:
         ctk.CTkButton(
             header, text="ĐỒNG BỘ TỪ BOT", width=185, height=36, font=(FONT, 12, "bold"),
             fg_color=COL_BLUE, hover_color=COL_BLUE_HOVER, command=self._sync_from_bot,
+            text_color="#FFFFFF",
         ).grid(row=0, column=1, padx=4)
 
         money = self._card(
@@ -1157,9 +1183,13 @@ class BacktestPopup:
         exit_params = StaticRuleParameters.from_dict(self.config.rule_parameters)
         self.sell_signal_ema = ctk.BooleanVar(value=exit_params.sell_signal_use_ema)
         self.sell_signal_rsi = ctk.BooleanVar(value=exit_params.sell_signal_use_rsi)
+        self.sell_signal_require_ema_cross = ctk.BooleanVar(value=exit_params.sell_signal_require_ema_cross)
         self.indicator_exit_policy = ctk.StringVar(
             value=exit_params.indicator_exit_policy
         )
+        self.indicator_exit_sell_basis = ctk.StringVar(
+            value="GỐC" if exit_params.indicator_exit_sell_basis == "ORIGINAL" else "CÒN LẠI")
+        self.indicator_exit_repeat = ctk.BooleanVar(value=exit_params.indicator_exit_repeat_enabled)
         self.dynamic_subrules: dict[str, ctk.BooleanVar] = {}
         row_index = 3
         for title, subtitle, fields in PHASE_GROUPS:
@@ -1203,9 +1233,28 @@ class BacktestPopup:
                 ).grid(row=0, column=3, padx=(0, 5))
                 self._hint(
                     controls,
-                    "ALERT ghi tín hiệu E nhưng không bán; AUTO bán 100%. "
+                    "ALERT ghi tín hiệu E nhưng không bán; AUTO bán theo tỷ lệ E. "
                     "OFF bằng công tắc E trong phần E/M.",
                 ).grid(row=0, column=4)
+                ctk.CTkSwitch(
+                    controls, text="E CŨ", variable=self.sell_signal_require_ema_cross,
+                    font=(FONT, 12), progress_color=COL_GREEN, text_color=COL_TEXT,
+                ).grid(row=1, column=0, sticky="w", pady=(8, 0))
+                ctk.CTkSegmentedButton(
+                    controls, values=["GỐC", "CÒN LẠI"], variable=self.indicator_exit_sell_basis,
+                    width=140, height=28, font=(FONT, 11), dynamic_resizing=False,
+                ).grid(row=1, column=1, columnspan=2, sticky="w", pady=(8, 0))
+                ctk.CTkSwitch(
+                    controls, text="LẶP", variable=self.indicator_exit_repeat, width=70,
+                    font=(FONT, 11), progress_color=COL_GREEN, text_color=COL_TEXT,
+                ).grid(row=1, column=3, sticky="w", pady=(8, 0))
+                self._hint(
+                    controls,
+                    "OFF (mặc định, E mới): EMA SELL nhanh dưới chậm là còn điều kiện; cổ về vẫn dưới thì bán.\n"
+                    "ON (E cũ): chỉ nhận lần cắt từ trên/ngang xuống dưới. Với RECHECK, yêu cầu chưa gửi "
+                    "có thể bị hủy khi không còn giao cắt mới; cổ về vẫn dưới phải đợi cắt xuống lại.\n"
+                    "Không đổi BUY, RSI SELL, AUTO/ALERT hoặc KEEP/RECHECK; bỏ qua nếu EMA của E tắt.",
+                ).grid(row=1, column=4, pady=(8, 0))
             padding_row = 2 + (len(fields) + 1) // 2
             if title == "E · EXIT SELL":
                 padding_row += 1
@@ -1307,6 +1356,7 @@ class BacktestPopup:
         ctk.CTkButton(
             card, text="LẤY PHÍ TỪ DNSE", width=185, height=36, font=(FONT, 12, "bold"),
             fg_color=COL_SLATE, hover_color=COL_BLUE, command=self._fetch_fee_rates,
+            text_color="#172B4D",
         ).grid(row=2, column=3, sticky="e", padx=16, pady=(0, 6))
         self.cost_hint = self._label(card, "", 14, color=COL_MUTED)
         self.cost_hint.grid(row=3, column=0, columnspan=4, sticky="w", padx=16, pady=(0, 14))
@@ -1400,7 +1450,7 @@ class BacktestPopup:
         self._hint(
             signal_toggle_row,
             "∞ VA: chỉ ghi nhận từ khi thêm mã, giữ tới khi dùng.\n"
-            "X phiên: quét X phiên trước và phiên hiện tại; giữ X phiên tính cả phiên cắt, bỏ ngày nghỉ. Lần cắt cũ giữ đúng tuổi.\n"
+            "X phiên: dùng cắt lên trong đúng X phiên gần nhất, gồm phiên hiện tại khi đã mở; giữ X phiên tính cả phiên cắt, bỏ ngày nghỉ.\n"
             "EMA xuống vẫn giữ ghi nhận; BUY vẫn cần EMA hiện tại ở trên.\n"
             "REPLAY quan sát nến trong phiên; DAILY chỉ xác minh tại các nến ngày, không tái tạo giao cắt trong phiên.",
         ).grid(row=1, column=3, padx=10, pady=(8, 0))
@@ -1435,7 +1485,8 @@ class BacktestPopup:
             ),
             (
                 "KHÔNG COMPOUND", self.no_compound,
-                "Lãi không làm tăng vốn tối đa cho lượt sau; lỗ vẫn làm giảm phần vốn còn dùng được.",
+                "Vốn riêng ON: giữ cap đã đặt, không tăng theo lãi hoặc giảm theo số tiền mua lượt cũ; "
+                "lãi/lỗ thay đổi tiền khả dụng. Không có cap riêng: giữ vốn gốc, trừ lỗ như cũ.",
             ),
             (
                 "AUTO 100 CP", self.force_min_lot,
@@ -1597,6 +1648,7 @@ class BacktestPopup:
         params = StaticRuleParameters.from_dict(self.settings.rule_parameters).to_dict()
         self.loss_block.set(params.get("loss_lock_mode") == "BLOCK")
         self.config.priority_symbols = list(self.settings.priority_symbols)
+        self.config.priority_alert_symbols = list(self.settings.priority_alert_symbols)
         self.config.priority_capital_enabled = self.settings.priority_capital_enabled
         self.config.priority_total_capital = self.settings.priority_total_capital
         self.config.priority_allocations = {symbol: dict(row) for symbol, row in self.settings.priority_allocations.items()}
@@ -1623,6 +1675,9 @@ class BacktestPopup:
         self.buy_ema_cross_sessions.configure(state="normal" if self.buy_ema_cross_mode.get() == "⏳ X PHIÊN" or self.buy_ema_va_lookback_enabled.get() else "disabled")
         self.sell_signal_ema.set(bool(params.get("sell_signal_use_ema", True)))
         self.sell_signal_rsi.set(bool(params.get("sell_signal_use_rsi", True)))
+        self.sell_signal_require_ema_cross.set(bool(params.get("sell_signal_require_ema_cross", False)))
+        self.indicator_exit_sell_basis.set("GỐC" if params.get("indicator_exit_sell_basis", "REMAINING") == "ORIGINAL" else "CÒN LẠI")
+        self.indicator_exit_repeat.set(bool(params.get("indicator_exit_repeat_enabled", True)))
         indicator_exit_policy = str(
             params.get("indicator_exit_policy", "ALERT") or "ALERT"
         ).upper()
@@ -1724,31 +1779,37 @@ class BacktestPopup:
         self.open_button = ctk.CTkButton(
             bar, text="MỞ THƯ MỤC", width=125, height=34, font=(FONT, 12, "bold"),
             fg_color=COL_SLATE, hover_color=COL_BLUE, command=self._open_output,
+            text_color="#172B4D",
         )
         self.open_button.grid(row=0, column=2, padx=5)
         self.clear_cache_button = ctk.CTkButton(
             bar, text="XÓA CACHE", width=105, height=34, font=(FONT, 12, "bold"),
             fg_color=COL_SLATE, hover_color=COL_RED, command=self.clear_downloaded_data,
+            text_color="#172B4D",
         )
         self.clear_cache_button.grid(row=0, column=3, padx=5)
         self.cancel_button = ctk.CTkButton(
             bar, text="DỪNG", width=75, height=34, font=(FONT, 12, "bold"),
             fg_color=COL_SLATE, hover_color=COL_RED, state="disabled", command=self.cancel,
+            text_color="#172B4D",
         )
         self.cancel_button.grid(row=0, column=4, padx=5)
         self.download_button = ctk.CTkButton(
             bar, text="TẢI DNSE", width=110, height=34, font=(FONT, 12, "bold"),
             fg_color=COL_BLUE, hover_color=COL_BLUE_HOVER, command=self.download_data,
+            text_color="#FFFFFF",
         )
         self.download_button.grid(row=0, column=5, padx=5)
         self.run_mode1 = ctk.CTkButton(
             bar, text="CHẠY MODE 1", width=140, height=34, font=(FONT, 12, "bold"),
             fg_color=COL_GREEN, hover_color=COL_GREEN_HOVER, command=self.run_mode_1,
+            text_color="#FFFFFF",
         )
         self.run_mode1.grid(row=0, column=6, padx=5)
         self.run_mode2 = ctk.CTkButton(
             bar, text="CHẠY MODE 2", width=140, height=34, font=(FONT, 12, "bold"),
             fg_color=COL_BLUE, hover_color=COL_BLUE_HOVER, command=self.run_mode_2,
+            text_color="#FFFFFF",
         )
         self.run_mode2.grid(row=0, column=7, padx=5)
         self._sync_replay_mode()
@@ -1794,7 +1855,10 @@ class BacktestPopup:
         params["buy_ema_va_lookback_enabled"] = bool(self.buy_ema_va_lookback_enabled.get())
         params["sell_signal_use_ema"] = bool(self.sell_signal_ema.get())
         params["sell_signal_use_rsi"] = bool(self.sell_signal_rsi.get())
+        params["sell_signal_require_ema_cross"] = bool(self.sell_signal_require_ema_cross.get())
         params["indicator_exit_policy"] = self.indicator_exit_policy.get()
+        params["indicator_exit_sell_basis"] = "ORIGINAL" if self.indicator_exit_sell_basis.get() == "GỐC" else "REMAINING"
+        params["indicator_exit_repeat_enabled"] = bool(self.indicator_exit_repeat.get())
         try:
             confirmation_minutes = int(float(self.buy_confirmation_minutes.get().strip() or 5))
         except ValueError as exc:
@@ -1854,6 +1918,7 @@ class BacktestPopup:
             loss_lock_enabled=bool(self.loss_lock.get()),
             loss_lock_hours=loss_lock_hours,
             priority_symbols=list(self.config.priority_symbols),
+            priority_alert_symbols=list(self.config.priority_alert_symbols),
             priority_capital_enabled=self.config.priority_capital_enabled,
             priority_total_capital=self.config.priority_total_capital,
             priority_allocations=self.config.priority_allocations,
@@ -1893,6 +1958,7 @@ class BacktestPopup:
                 fixed_exposure_pct=values.fixed_exposure_pct,
                 loss_lock_enabled=values.loss_lock_enabled, loss_lock_hours=values.loss_lock_hours,
                 priority_symbols=values.priority_symbols,
+                priority_alert_symbols=list(values.priority_alert_symbols),
                 priority_capital_enabled=values.priority_capital_enabled,
                 priority_total_capital=values.priority_total_capital,
                 priority_allocations=values.priority_allocations,
@@ -1961,6 +2027,7 @@ class BacktestPopup:
                     loss_lock_enabled=values.loss_lock_enabled,
                     loss_lock_hours=values.loss_lock_hours,
                     priority_symbols=values.priority_symbols,
+                    priority_alert_symbols=list(values.priority_alert_symbols),
                     priority_capital_enabled=values.priority_capital_enabled,
                     priority_total_capital=values.priority_total_capital,
                     priority_allocations=values.priority_allocations,
@@ -2019,6 +2086,7 @@ class BacktestPopup:
                         loss_lock_enabled=values.loss_lock_enabled,
                         loss_lock_hours=values.loss_lock_hours,
                         priority_symbols=values.priority_symbols,
+                        priority_alert_symbols=list(values.priority_alert_symbols),
                         priority_capital_enabled=values.priority_capital_enabled,
                         priority_total_capital=values.priority_total_capital,
                         priority_allocations=values.priority_allocations,

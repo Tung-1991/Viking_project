@@ -40,6 +40,7 @@ class BacktestConfig:
     loss_lock_enabled: bool = False
     loss_lock_hours: int = 24
     priority_symbols: list[str] = field(default_factory=list)
+    priority_alert_symbols: list[str] = field(default_factory=list)
     priority_capital_enabled: bool = False
     priority_total_capital: float = 0.0
     priority_allocations: dict[str, dict[str, float]] = field(default_factory=dict)
@@ -82,7 +83,9 @@ class BacktestConfig:
         self.loss_lock_hours = max(0, int(self.loss_lock_hours or 0))
         self.priority_symbols = list(dict.fromkeys(str(x).strip().upper() for x in self.priority_symbols if str(x).strip()))
         from ..rules.business import StaticRuleParameters
-        if len(self.priority_symbols) > StaticRuleParameters.from_dict(self.rule_parameters).max_positions:
+        self.priority_alert_symbols = list(dict.fromkeys(str(x).strip().upper() for x in self.priority_alert_symbols
+                                                        if str(x).strip().upper() in self.priority_symbols))
+        if len(config.trading_priority_symbols(self)) > StaticRuleParameters.from_dict(self.rule_parameters).max_positions:
             raise ValueError("Số mã Priority vượt số vị thế BOT tối đa.")
         self.priority_allocations = config.normalize_priority_allocations(self.priority_allocations, self.priority_symbols)
         self.priority_total_capital = config.finite_nonnegative(self.priority_total_capital)
@@ -148,6 +151,7 @@ class BacktestSettings:
     loss_lock_enabled: bool = True
     loss_lock_hours: int = 24
     priority_symbols: list[str] = field(default_factory=list)
+    priority_alert_symbols: list[str] = field(default_factory=list)
     priority_capital_enabled: bool = False
     priority_total_capital: float = 0.0
     priority_allocations: dict[str, dict[str, float]] = field(default_factory=dict)

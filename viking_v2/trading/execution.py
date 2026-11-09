@@ -13,6 +13,7 @@ from typing import Callable
 from typing import Any
 
 from ..connections.dnse.client import DNSEClient, BrokerSnapshotError
+from .. import config
 from ..connections.dnse.paper import PaperBroker
 from .market import VN_TZ, market_phase
 from ..models import BrokerOrderResult, OrderIntent, TradeCycle
@@ -28,7 +29,7 @@ from .portfolio import (
 from ..storage import CSVOrderJournal, JSONLineJournal
 from .state import TradeStateStore
 from .orders import FINAL_STATUSES
-from ..rules.protection import PROTECTION_EVENTS, sale_quantity, protection_stages
+from ..rules.protection import PROTECTION_EVENTS, sale_quantity, protection_stages, exit_priority
 from .validation import quote_is_fresh
 from .portfolio import cash_from_balance
 from ..rules.state import RuleStateStore
@@ -55,6 +56,9 @@ class ExecutionService:
         bot_trade_allowed_provider: Callable[[str], bool] | None = None,
         protection_history_allowed_provider: Callable[[OrderIntent], bool] | None = None,
         working_dates_provider: Callable[[], list[str]] | None = None,
+        bot_orders_allowed_provider: Callable[[str], bool] | None = None,
+        ema_cross_override_provider: Callable[[str, str], bool | str] | None = None,
+        ema_cross_override_reset: Callable[[OrderIntent], None] | None = None,
     ):
         self.real = real
         self.paper = paper
@@ -63,6 +67,9 @@ class ExecutionService:
         self.csv_journal = CSVOrderJournal(journal.path.with_name("order_history.csv"))
         self.quote_provider = quote_provider
         self.trade_state = trade_state
+        # Queue housekeeping needs the same durable parent to retain completed
+        # SELL child rows across days; final orders still cannot be claimed.
+        self.queue.trade_state = trade_state
         self.rule_state = rule_state
         self.sell_decision_provider = sell_decision_provider
         self.trade_event_callback = trade_event_callback
@@ -74,6 +81,9 @@ class ExecutionService:
         self.bot_trade_allowed_provider = bot_trade_allowed_provider
         self.protection_history_allowed_provider = protection_history_allowed_provider
         self.working_dates_provider = working_dates_provider
+        self.bot_orders_allowed_provider = bot_orders_allowed_provider
+        self.ema_cross_override_provider = ema_cross_override_provider
+        self.ema_cross_override_reset = ema_cross_override_reset
         self.database = queue.store.database
         self._blocked_rechecks: set[str] = set()
         self._deferred_events: list[tuple[str, TradeCycle, OrderIntent]] | None = None
@@ -83,6 +93,10 @@ class ExecutionService:
     def recover_results(self) -> None:
         for key, payload in self.database.pending_results():
             self._apply_submission(key, payload)
+        if self.rule_state:
+            orders = self.queue.list_all()
+            self.rule_state.remember_session_buy_attempts(orders)
+            self.rule_state.release_unfilled_session_claims(orders)
         self.flush_events()
 
     @staticmethod
@@ -154,6 +168,14 @@ class ExecutionService:
             with self.database:
                 if self.database.result_applied(key):
                     return self.queue.get(intent.id)
+                if (payload.get("post_attempted") and intent.side == "BUY" and intent.source == "BOT"
+                        and intent.details.get("ema_cross_override")):
+                    cross = intent.details.get("ema_cross_override_cross")
+                    if cross and self.rule_state:
+                        self.rule_state.remember_session_buy_attempts([
+                            replace(intent, details={**intent.details, "session_ema_cross": cross})])
+                    if self.ema_cross_override_reset:
+                        self.ema_cross_override_reset(intent)
                 self._deferred_events = notifications
                 self.database.bind_order(result.order_id, intent.id)
                 raw = result.raw if isinstance(result.raw, dict) else {}
@@ -204,15 +226,22 @@ class ExecutionService:
         *,
         process_immediately: bool = True,
     ) -> OrderIntent:
+        if config.VIKING_MODE and str(intent.execution_mode).upper() != "PAPER":
+            intent.status, intent.result = "REJECTED", config.REAL_DISABLED
+            self.queue.add(intent)
+            return intent
         valid, reason, _quantity = validate_quantity(intent.quantity)
         if not valid:
             intent.status = "REJECTED"
             intent.result = reason
+        elif intent.source in {"BOT", "EM"} and not self._bot_orders_allowed(intent.execution_mode):
+            intent.status = "CANCELLED"
+            intent.result = "BOT OFF: dừng mua/bán tự động"
         phase = phase or market_phase()[0]
         if not self.queue._phase_is_due(intent, phase):
             intent.defer_expiry_until_eligible = True
         self.queue.add(intent)
-        if not valid:
+        if not valid or intent.status == "CANCELLED":
             return intent
         # UI callers enqueue only.  The serialized execution worker sends the
         # order so a slow broker request can never block Tk's event loop.
@@ -328,6 +357,39 @@ class ExecutionService:
             self._append_local_event(event)
         return cancelled, broker_managed
 
+    def _bot_orders_allowed(self, mode: str, enabled: bool = True) -> bool:
+        if not enabled:
+            return False
+        try:
+            return self.bot_orders_allowed_provider is None or bool(self.bot_orders_allowed_provider(mode))
+        except Exception:
+            return False  # An unreadable switch never authorizes an automatic order.
+
+    def cancel_unsubmitted_bot_orders(
+        self, execution_mode: str,
+    ) -> tuple[list[OrderIntent], list[OrderIntent]]:
+        """Stop local automation; preserve orders already handed to the broker."""
+        cancelled: list[OrderIntent] = []
+        broker_managed: list[OrderIntent] = []
+        for intent in self.queue.list_all():
+            if (intent.execution_mode != str(execution_mode).upper()
+                    or intent.source not in {"BOT", "EM"} or intent.status in FINAL_STATUSES):
+                continue
+            updated = self._cancel_unsent_order(intent, "BOT OFF: dừng mua/bán tự động")
+            if updated:
+                cancelled.append(updated)
+            else:
+                current = self.queue.get(intent.id)
+                if current and current.status not in FINAL_STATUSES:
+                    broker_managed.append(current)
+        return cancelled, broker_managed
+
+    def _cancel_bot_off_order(self, intent: OrderIntent, enabled: bool) -> bool:
+        if intent.source not in {"BOT", "EM"} or self._bot_orders_allowed(intent.execution_mode, enabled):
+            return False
+        self._cancel_unsent_order(intent, "BOT OFF: dừng mua/bán tự động")
+        return True
+
     def _cancel_alert_order(self, intent: OrderIntent) -> OrderIntent | None:
         if (intent.source not in {"BOT", "EM"}
                 or intent.status.upper() in FINAL_STATUSES
@@ -362,9 +424,7 @@ class ExecutionService:
             if current.status == "SENDING":
                 # A completed partial SELL may have a local T+2 remainder;
                 # cancel only that unsent remainder, preserving recorded fills.
-                cancelled = (self.queue.release(current.id, "CANCELLED", message)
-                             if current.filled_quantity and not current.details.get("buy_remainder")
-                             else self.queue.cancel_claimed_local(current.id, message))
+                cancelled = self.queue.cancel_claimed_local(current.id, message)
             else:
                 cancelled = self.queue.cancel_local(current.id)
                 if cancelled:
@@ -381,7 +441,7 @@ class ExecutionService:
             return False
         cycle = (self.trade_state.get(intent.trade_id) if intent.trade_id else
                  self.trade_state.active_for(intent.symbol, intent.execution_mode, intent.loan_package_id))
-        if not cycle or cycle.status != "OPEN":
+        if (not cycle or cycle.status != "OPEN") and not intent.details.get("independent_entry"):
             cycle = self.trade_state.active_for(intent.symbol, intent.execution_mode, intent.loan_package_id)
         from .position_controls import automatic_trade_allowed
         if automatic_trade_allowed(cycle, intent):
@@ -398,13 +458,18 @@ class ExecutionService:
         self, *, phase: str, execution_mode: str,
         phase_provider: Callable[[str], str] | None = None,
         allow_bot_buys: bool = True,
+        allow_bot_orders: bool = True,
     ) -> list[tuple[OrderIntent, BrokerOrderResult]]:
+        if config.VIKING_MODE and str(execution_mode).upper() != "PAPER":
+            return []
         self.recover_results()
         mode = str(execution_mode).upper()
         token_ready = True if mode == "PAPER" else self.real.has_trading_token()
         broker: Any = self.paper if mode == "PAPER" else self.real
         self._prepare_zero_fill_watches(mode)
         self._prepare_buy_remainders(mode)
+        if not self._bot_orders_allowed(mode, allow_bot_orders):
+            self.cancel_unsubmitted_bot_orders(mode)
         if self.bot_trade_allowed_provider or self.protection_history_allowed_provider or self.trade_state:
             for pending in self.queue.list_all():
                 if pending.execution_mode == mode and pending.status.upper() in {
@@ -418,12 +483,15 @@ class ExecutionService:
                             if self.protection_policy_provider(stage) == "ALERT"}
             if alert_stages:
                 self.cancel_unsubmitted_protect_sells(mode, stages=alert_stages)
+        self._deduplicate_local_sells(mode)
         self._revalidate_waiting_sells(phase, mode, broker, phase_provider)
+        self._manage_parent_buys(mode, include_local_exits=True)
         due = self.queue.claim_due(
             phase=phase,
             execution_mode=mode,
             token_ready=token_ready,
             allow_bot_buys=allow_bot_buys,
+            allow_bot_orders=self._bot_orders_allowed(mode, allow_bot_orders),
             quote_provider=self.quote_provider,
             phase_provider=phase_provider,
         )
@@ -446,6 +514,8 @@ class ExecutionService:
                     completed.append((current, BrokerOrderResult(True, "CANCELLED", message=current.result)))
                 continue
             intent = current
+            if self._cancel_bot_off_order(intent, allow_bot_orders):
+                continue
             origin_problem = self._armed_origin_error(intent)
             if origin_problem:
                 cancelled = self.queue.cancel_claimed_local(intent.id, origin_problem)
@@ -461,7 +531,10 @@ class ExecutionService:
                 completed.append((cancelled, BrokerOrderResult(True, "CANCELLED", message=cancelled.result)))
                 continue
             if intent.id in self._blocked_rechecks:
-                self.queue.wait_for_settlement(intent.id, "RECHECK: chờ quyết định mới hợp lệ")
+                if intent.settlement_waited:
+                    self.queue.wait_for_settlement(intent.id, "RECHECK: chờ quyết định mới hợp lệ")
+                else:
+                    self.queue.release(intent.id, "PENDING", "RECHECK: chờ quyết định mới hợp lệ")
                 continue
             pause_active = bool(
                 self.rule_state
@@ -525,6 +598,18 @@ class ExecutionService:
                     completed.append((intent, result))
                     continue
                 raw_sellable = sellable
+                if cycle and (cycle.independent_entry or len(self.trade_state.active_positions(intent.symbol, mode)) > 1):
+                    from .position_book import position_rows
+                    projected = position_rows(positions, self.trade_state.list_cycles(), mode, orders=self.queue.list_all(),
+                                              working_dates=(self.working_dates_provider() if self.working_dates_provider else None))
+                    sellable = available_to_sell([row for row in projected if row.get("tradeId") == cycle.id], intent.symbol)
+                pool_reserved = sum(max(item.remaining_quantity,
+                    int((item.details.get("requested_replace") or {}).get("quantity", 0)) - item.filled_quantity)
+                    for item in self.queue.list_all() if item.id != intent.id and item.symbol == intent.symbol
+                    and item.execution_mode == mode and item.side == "SELL"
+                    and item.status in {"WORKING", "PARTIAL", "UNKNOWN", "CANCEL_PENDING", "REPLACE_PENDING"}
+                    and (not intent.loan_package_id or not item.loan_package_id or item.loan_package_id == intent.loan_package_id))
+                sellable = min(sellable, max(0, broker_holding - pool_reserved))
                 if cycle:
                     reserved = sum(max(item.remaining_quantity, int((item.details.get("requested_replace") or {}).get("quantity", 0)) - item.filled_quantity) for item in self.queue.list_all()
                                    if item.id != intent.id and item.trade_id == intent.trade_id
@@ -585,7 +670,8 @@ class ExecutionService:
                         power = broker.get_buying_power(intent.symbol, intent.loan_package_id, execution_price)
                         if send_quantity > int(power["qmaxBuy"]) or send_quantity * execution_price * 1000 * (1 + fee_rate) > cash:
                             raise ValueError("Không đủ tiền/sức mua tiền mặt gồm phí")
-                        if self.trade_state and intent.trade_id and not self.trade_state.active_for(intent.symbol, mode, intent.loan_package_id):
+                        if (self.trade_state and intent.trade_id and not intent.details.get("independent_entry")
+                                and not self.trade_state.active_for(intent.symbol, mode, intent.loan_package_id)):
                             from .portfolio import position_cost
                             existing = [row for row in broker.get_positions(force=True) if str(row.get("symbol", "")).upper() == intent.symbol and str(row.get("loanPackageId", "")) == intent.loan_package_id and position_quantity(row) > 0]
                             if len(existing) > 1:
@@ -659,11 +745,38 @@ class ExecutionService:
                     cross_price <= float(latest_cross.get("threshold_price", session_cross.get("threshold_price", float("inf")))))
                 if (crossed_below
                         or not self.rule_state or not self.rule_state.session_cross_available(
-                    intent.symbol, mode, session_cross.get("cross_id", ""), allow_used=True,
+                    intent.symbol, mode, session_cross.get("cross_id", ""),
                 )):
                     self.queue.cancel_claimed_local(intent.id, "BUY bỏ qua: lần cắt EMA không còn hiệu lực")
                     continue
             # Re-read independent policies after slow snapshot/quote calls.
+            if intent.side == "SELL" and intent.reason == "TAKE_PROFIT" and self.trade_state:
+                cycle = self.trade_state.get(intent.trade_id)
+                if cycle and "TAKE_PROFIT" in cycle.exit_events and not intent.filled_quantity:
+                    self._cancel_unsent_order(intent, "TP đã khớp một lượt của trade; bỏ yêu cầu trùng chưa gửi")
+                    continue
+                tp_value = float(intent.details.get("tp_value", 0) or 0)
+                target = (tp_value if intent.details.get("tp_mode") == "PRICE" else
+                          cycle.avg_entry_price * (1 + abs(tp_value) / 100) if cycle else 0)
+                price_now = board_price((handoff_quote or {}).get("price", 0))
+                if (self._sell_recheck_required(intent) and tp_value > 0 and target > 0
+                        and price_now + 1e-9 < target):
+                    self._cancel_rechecked_sell(intent)
+                    continue
+            if intent.side == "SELL" and protection_stages(intent.reason, intent.details) and self.trade_state:
+                cycle = self.trade_state.get(intent.trade_id)
+                price_now = board_price((handoff_quote or {}).get("price", 0))
+                if cycle and price_now <= 0:
+                    self.queue.release(intent.id, "PENDING", "Chờ giá để kiểm tra lãi PROTECT")
+                    continue
+                if cycle and price_now <= cycle.avg_entry_price:
+                    self._cancel_unsent_order(intent, "PROTECT chỉ chốt khi giá còn trên vốn; giữ SL/TP/E")
+                    continue
+                if (cycle and intent.details.get("normal_repeat_round")
+                        and not intent.details.get("normal_repeat_below_arm_enabled", False)
+                        and price_now + 1e-9 < cycle.avg_entry_price * (1 + float(intent.details.get("normal_repeat_arm_pct", 0) or 0) / 100)):
+                    self._cancel_unsent_order(intent, "ARM LẶP: lãi hiện tại dưới ngưỡng ARM; giữ E/SL")
+                    continue
             # A legacy KEEP/T+2 request cannot bypass an operator's ALERT edit.
             if intent.side == "SELL" and self.protection_policy_provider:
                 stages = protection_stages(intent.reason, intent.details)
@@ -686,18 +799,63 @@ class ExecutionService:
                 current = self.queue.get(intent.id)
                 if not current or current.status != "SENDING":
                     continue
+                if self._cancel_bot_off_order(current, allow_bot_orders):
+                    continue
                 if self._cancel_disabled_position_order(intent):
                     continue
                 if self._cancel_unverified_protection(intent):
                     continue
+                # Account/quote I/O above can outlive the decision checked at
+                # the start of this batch. Re-read immediately before hand-off.
+                if self._sell_recheck_required(intent):
+                    raw_decision = self._current_sell_decision(intent)
+                    matches = self._decision_matches_sell(intent, raw_decision)
+                    if matches is False:
+                        self._cancel_rechecked_sell(intent)
+                        continue
+                    decision_row = raw_decision.to_dict() if hasattr(raw_decision, "to_dict") else raw_decision
+                    partial_e = bool(intent.reason == "INDICATOR_EXIT" and intent.filled_quantity > 0
+                                     and ((decision_row or {}).get("details") or {}).get("indicator_exit_active"))
+                    partial_tp = bool(intent.reason == "TAKE_PROFIT" and intent.filled_quantity > 0
+                                      and ((decision_row or {}).get("details") or {}).get("take_profit_active"))
+                    if matches is not True or (str((decision_row or {}).get("action", "WAIT")).upper() != "SELL" and not (partial_e or partial_tp)):
+                        self.queue.release(intent.id, "WAITING_SETTLEMENT" if intent.settlement_waited else "PENDING",
+                                           "RECHECK: chờ quyết định mới hợp lệ; chưa gửi broker")
+                        continue
                 cancelled = self._cancel_alert_order(intent)
                 if cancelled:
                     completed.append((cancelled, BrokerOrderResult(True, "CANCELLED", message=cancelled.result)))
                     continue
+                # Decision/policy providers above may block or outlive a toggle.
+                if self._cancel_bot_off_order(current, allow_bot_orders):
+                    continue
+                if intent.side == "BUY" and intent.source == "BOT" and intent.details.get("ema_cross_override"):
+                    activation = self.ema_cross_override_provider(intent.symbol, mode) if self.ema_cross_override_provider else ""
+                    if not activation:
+                        self.queue.cancel_claimed_local(intent.id, "BUY bỏ qua: đã tắt bỏ cắt EMA")
+                        continue
+                    intent.details["ema_cross_override_activation"] = str(activation)
+                    cross = self.rule_state.session_cross(intent.symbol, mode) if self.rule_state else {}
+                    if self.rule_state and self.rule_state.session_cross_available(intent.symbol, mode, cross.get("cross_id", "")):
+                        intent.details["ema_cross_override_cross"] = cross
                 if intent.side == "BUY" and self.trade_state:
-                    active_cycle = self.trade_state.active_for(intent.symbol, mode, intent.loan_package_id)
+                    active_cycle = (self.trade_state.get(intent.trade_id) if intent.details.get("independent_entry") else
+                                    self.trade_state.active_for(intent.symbol, mode, intent.loan_package_id))
                     if active_cycle:
+                        if intent.filled_quantity > 0 and intent.trade_id != active_cycle.id:
+                            self.queue.cancel_claimed_local(intent.id, "Lượt mẹ đã đổi; bỏ BUY dư")
+                            continue
                         intent.trade_id = send_intent.trade_id = active_cycle.id
+                    if self._parent_buy_exit(intent, include_local_exits=True):
+                        self.queue.cancel_claimed_local(intent.id, "ĐANG THOÁT HẾT LƯỢT MẸ · bỏ BUY dư")
+                        continue
+                if intent.side == "SELL" and self.trade_state:
+                    parent = self.trade_state.get(intent.trade_id)
+                    allocation = intent.details.get("exit_allocation") or {}
+                    if parent and parent.open_quantity > 0 and (
+                        intent.remaining_quantity >= parent.open_quantity or allocation.get("requested_pct", 0) >= 100
+                    ):
+                        intent.details["parent_full_exit"] = True
                 intent.request_tag = intent.request_tag or f"V2:{intent.id.upper()}:{intent.attempt}"
                 if intent.side == "SELL" and intent.details.get("protection_stage"):
                     intent.details["protection_handoff_price"] = board_price((handoff_quote or {}).get("price", 0))
@@ -705,6 +863,7 @@ class ExecutionService:
                 send_intent.request_tag = intent.request_tag
                 send_intent.handed_off_at = intent.handed_off_at
                 self.queue._update(intent.id, request_tag=intent.request_tag, handed_off_at=intent.handed_off_at, loan_package_id=intent.loan_package_id, trade_id=intent.trade_id, details=intent.details)
+            post_attempted = False
             try:
                 # Earlier broker calls in this batch may have crossed the
                 # deadline. Check again immediately before sending each BUY.
@@ -713,16 +872,53 @@ class ExecutionService:
                         False, "EXPIRED", message="Hết khung giờ mua", error="BUY_WINDOW_EXPIRED",
                     )
                 else:
+                    post_attempted = True
                     result = broker.place_order(send_intent)
             except Exception as exc:
                 result = BrokerOrderResult(False, "UNKNOWN", message=str(exc), error="ORDER_STATUS_UNKNOWN")
+            post_attempted = post_attempted and bool(send_intent.details.get("broker_post_attempted", True))
             key = f"submit:{intent.id}:{intent.attempt}"
-            payload = {"intent": intent.to_dict(), "result": asdict(result), "submitted": send_quantity}
+            payload = {"intent": intent.to_dict(), "result": asdict(result), "submitted": send_quantity,
+                       "post_attempted": post_attempted}
             self.database.put_result(key, payload)
             self._apply_submission(key, payload)
             self.flush_events()
             completed.append((intent, result))
+        self._manage_parent_buys(mode)
         return completed
+
+    def _deduplicate_local_sells(self, mode: str) -> None:
+        """Retire proven duplicate, never-sent automatic exits from old queues."""
+        with self.database:
+            groups = {}
+            for item in self.queue.list_all():
+                if (item.execution_mode != mode or item.side != "SELL" or item.source not in {"EM", "BOT"}
+                        or not item.trade_id or item.status not in {"PENDING", "WAITING_TOKEN", "WAITING_SETTLEMENT"}
+                        or item.filled_quantity or item.handed_off_at or item.broker_order_id or item.broker_order_ids):
+                    continue
+                key = (item.symbol, item.trade_id, item.loan_package_id, item.deal_id)
+                groups.setdefault(key, []).append(item)
+            for items in groups.values():
+                kept = min(items, key=lambda item: (
+                    -exit_priority(item.reason, float((item.details.get("exit_allocation") or {}).get(
+                        "requested_pct", item.details.get("sell_share_pct", 100))) / 100),
+                    item.created_at, item.id))
+                for item in items:
+                    if item.id != kept.id:
+                        self._cancel_unsent_order(item, f"SELL trùng cùng lượt mua; giữ yêu cầu #{kept.id[:8]}")
+                cycle = self.trade_state.get(kept.trade_id) if self.trade_state else None
+                if not cycle or cycle.symbol != kept.symbol or cycle.execution_mode != kept.execution_mode:
+                    continue
+                reserved = self.queue.reserved_sell_quantity(kept)
+                capacity = round_lot_down(max(0, cycle.open_quantity - reserved))
+                if capacity <= 0:
+                    self._cancel_unsent_order(kept, "Toàn bộ cổ còn giữ đã dành cho SELL khác cùng lượt mua")
+                elif kept.remaining_quantity > capacity:
+                    evidence = dict(kept.details.get("exit_allocation") or {})
+                    evidence.update(held_quantity=cycle.open_quantity, entry_quantity=cycle.entry_quantity,
+                                    sold_quantity=cycle.sold_quantity, reserved_quantity=reserved)
+                    self.queue.replace_local(kept.id, quantity=capacity,
+                        details={**kept.details, "exit_allocation": evidence})
 
     @staticmethod
     def _decision_matches_sell(intent: OrderIntent, raw: Any) -> bool | None:
@@ -733,15 +929,46 @@ class ExecutionService:
         if not isinstance(raw, dict):
             return None
         details = raw.get("details") if isinstance(raw.get("details"), dict) else {}
+        if details.get("trade_id") and intent.trade_id and details["trade_id"] != intent.trade_id:
+            return None
+        requested = {value for value in str(intent.reason or "").upper().split("+") if value}
+        if "INDICATOR_EXIT" in requested and details.get("indicator_exit_condition_known") is False:
+            return None  # Missing data cannot expire E or authorize its cached SELL.
         if str(raw.get("action", "WAIT") or "WAIT").upper() != "SELL":
+            if "INDICATOR_EXIT" in requested and "indicator_exit_active" not in details:
+                return None  # A generic WAIT is not evidence that this E ended.
+            if (intent.reason == "TAKE_PROFIT" and intent.filled_quantity > 0
+                    and details.get("take_profit_active")):
+                return True  # Finish the original TP allocation as shares settle.
+            if (intent.reason == "INDICATOR_EXIT" and intent.filled_quantity > 0
+                    and details.get("indicator_exit_active")
+                    and details.get("indicator_exit_episode") == intent.details.get("indicator_exit_episode")):
+                return True  # Continue this order's remainder, never start another E.
             # The price condition is still true, but PROTECT cannot act before settlement.
             waiting_event = str(details.get("protection_waiting_event", "")).upper()
-            requested = set(str(intent.reason or "").upper().split("+"))
             return bool(waiting_event and waiting_event in requested)
         current = {str(raw.get("event", "") or "").upper()}
         current.update(str(value or "").upper() for value in details.get("triggered_events", []) or [])
-        requested = {value for value in str(intent.reason or "").upper().split("+") if value}
+        if "INDICATOR_EXIT" in requested and "INDICATOR_EXIT" in current:
+            episode = intent.details.get("indicator_exit_episode")
+            if episode:
+                current_episode = details.get("indicator_exit_episode")
+                if current_episode is None:
+                    return None  # A versioned E needs evidence for its own episode.
+                if current_episode != episode:
+                    return False  # A later E cannot revive an expired request.
         return bool(requested & current) if requested else True
+
+    def _sell_recheck_required(self, intent: OrderIntent) -> bool:
+        return intent.side == "SELL" and intent.source == "EM" and intent.sell_wait_policy == "RECHECK"
+
+    def _current_sell_decision(self, intent: OrderIntent) -> Any:
+        try:
+            from .position_book import position_decision
+            raw = self.sell_decision_provider(intent.symbol, intent.execution_mode) if self.sell_decision_provider else None
+            return position_decision(raw.to_dict() if hasattr(raw, "to_dict") else raw, intent.trade_id)
+        except Exception:
+            return None  # A failed read never grants permission to send an old exit.
 
     def _revalidate_waiting_sells(
         self, phase: str, mode: str, broker: Any,
@@ -750,39 +977,51 @@ class ExecutionService:
         candidates = [
             item for item in self.queue.list_all()
             if item.execution_mode == mode
-            and item.side == "SELL"
-            and item.source == "EM"
             and item.status in {"PENDING", "WAITING_TOKEN", "WAITING_SETTLEMENT"}
-            and (item.settlement_waited or item.status == "WAITING_TOKEN")
-            and item.sell_wait_policy == "RECHECK"
+            and self._sell_recheck_required(item)
             and (not (item.broker_order_id or item.handed_off_at)
                  or (item.settlement_waited and item.filled_quantity > 0 and item.working_quantity == 0))
-            and self.queue._phase_is_due(
-                item, phase_provider(item.symbol) if phase_provider else phase,
-            )
         ]
         self._blocked_rechecks = {item.id for item in candidates}
-        if not candidates or not self.sell_decision_provider:
+        if not candidates:
             return
-        try:
-            positions = broker.get_positions() if mode == "PAPER" else broker.get_positions(force=True)
-        except TypeError:
-            positions = broker.get_positions()
-        except Exception:
-            return
+        positions = None
         for intent in candidates:
-            raw_decision = self.sell_decision_provider(intent.symbol, intent.execution_mode)
+            cycle = self.trade_state.get(intent.trade_id) if self.trade_state and intent.trade_id else None
+            if cycle and cycle.open_quantity == 0 and not any(
+                    item.trade_id == cycle.id and item.side == "BUY" and item.status not in FINAL_STATUSES
+                    for item in self.queue.list_all()):
+                self._cancel_unsent_order(intent, "Vị thế đã đóng; bỏ SELL chưa gửi")
+                continue
+            raw_decision = self._current_sell_decision(intent)
             matches = self._decision_matches_sell(
                 intent,
                 raw_decision,
             )
             if matches is True:
+                if not self.queue._phase_is_due(intent, phase_provider(intent.symbol) if phase_provider else phase):
+                    continue
+                if positions is None:
+                    try:
+                        try:
+                            positions = broker.get_positions() if mode == "PAPER" else broker.get_positions(force=True)
+                        except TypeError:
+                            positions = broker.get_positions()
+                    except Exception:
+                        continue
                 matching_positions = [row for row in positions if not intent.loan_package_id
                                       or str(row.get("loanPackageId", "")) == intent.loan_package_id]
                 if round_lot_down(min(intent.remaining_quantity, available_to_sell(matching_positions, intent.symbol))) <= 0:
+                    if any(str(row.get("symbol", "")).upper() == intent.symbol and position_quantity(row) > 0
+                           for row in matching_positions):
+                        self.queue.wait_for_settlement(intent.id, "Chờ cổ phiếu về; RECHECK trước khi gửi")
                     continue
                 current_decision = raw_decision.to_dict() if hasattr(raw_decision, "to_dict") else raw_decision
-                if str(current_decision.get("action", "WAIT")).upper() != "SELL":
+                partial_e = bool(intent.reason == "INDICATOR_EXIT" and intent.filled_quantity > 0
+                                 and (current_decision.get("details") or {}).get("indicator_exit_active"))
+                partial_tp = bool(intent.reason == "TAKE_PROFIT" and intent.filled_quantity > 0
+                                  and (current_decision.get("details") or {}).get("take_profit_active"))
+                if str(current_decision.get("action", "WAIT")).upper() != "SELL" and not (partial_e or partial_tp):
                     continue  # Settlement snapshot may arrive before the daemon's updated SELL.
                 self._blocked_rechecks.discard(intent.id)
                 if intent.filled_quantity <= 0:
@@ -795,7 +1034,7 @@ class ExecutionService:
                         else {}
                     )
                     fraction = float(
-                        raw_decision.get("quantity_fraction", 1.0)
+                        (raw_decision.get("quantity_fraction", 1.0) or 1.0)
                         if isinstance(raw_decision, dict) else 1.0
                     )
                     holding = sum(
@@ -814,7 +1053,10 @@ class ExecutionService:
                         holding = min(holding, cycle.open_quantity)
                     desired = sale_quantity(holding, cycle.entry_quantity if cycle else holding,
                                             fraction, decision_details.get("sell_basis", "REMAINING"))
-                    refreshed_details = {
+                    reserved = self.queue.reserved_sell_quantity(intent)
+                    desired = min(desired, round_lot_down(max(0, holding - reserved)))
+                    refreshed_details = dict(intent.details)
+                    refreshed_details.update({
                         key: decision_details.get(key)
                         for key in (
                             "normal_policy", "arm_policy", "dynamic_policy", "normal_atr_value", "normal_dynamic_enabled", "normal_repeat_enabled",
@@ -826,11 +1068,19 @@ class ExecutionService:
                             "normal_retention_until_enabled", "sell_share_pct",
                             "normal_mfe_pct", "normal_peak_price", "normal_effective_trail_pct",
                             "normal_trigger_price", "normal_protected_profit_pct",
+                            "normal_repeat_step_pct", "normal_next_trigger_price",
+                            "normal_repeat_round", "normal_repeat_below_arm_enabled", "normal_repeat_arm_pct", "normal_trail_basis",
                             "normal_trigger_peak_pct", "normal_rearm_after_pct",
                             "protection_stage", "sell_basis", "current_price",
+                            "indicator_exit_sell_pct", "indicator_exit_sell_basis", "indicator_exit_repeat_enabled",
                         )
                         if key in decision_details
-                    }
+                    })
+                    if intent.details.get("exit_allocation"):
+                        refreshed_details["exit_allocation"] = {**intent.details["exit_allocation"],
+                            "requested_pct": fraction * 100, "basis": decision_details.get("sell_basis", "REMAINING"),
+                            "held_quantity": holding, "entry_quantity": cycle.entry_quantity if cycle else holding,
+                            "sold_quantity": cycle.sold_quantity if cycle else None, "reserved_quantity": reserved}
                     is_protect = bool(PROTECTION_EVENTS.intersection({
                         value
                         for value in str(intent.reason or "").upper().split("+")
@@ -843,17 +1093,29 @@ class ExecutionService:
                         self.queue.replace_local(
                             intent.id,
                             quantity=desired,
-                            details=refreshed_details if is_protect else None,
+                            details=refreshed_details if is_protect or intent.details.get("exit_allocation") else None,
                         )
                 continue
             if matches is None:
                 continue
+            self._cancel_rechecked_sell(intent)
+
+    def _cancel_rechecked_sell(self, intent: OrderIntent) -> None:
+        with self.database:
+            current = self.queue.get(intent.id)
+            if not current:
+                return
+            if current.status == "SENDING":
+                if ((current.broker_order_id or current.handed_off_at)
+                        and not (current.settlement_waited and current.filled_quantity > 0 and current.working_quantity == 0)):
+                    return
+                self.queue.release(current.id, "PENDING")
             cancelled = self.queue.cancel_waiting_sell(
                 intent.id,
                 "RECHECK: điều kiện SELL không còn đúng; huỷ yêu cầu chưa gửi",
             )
             if not cancelled:
-                continue
+                return
             if intent.filled_quantity > 0:
                 self._mark_exit_events(intent)
             elif self.rule_state and intent.signal in {"BUY", "SELL"} and intent.candle_key:
@@ -927,6 +1189,13 @@ class ExecutionService:
         raw = result.raw if isinstance(result.raw, dict) else {}
         body = raw.get("data") if isinstance(raw.get("data"), dict) else raw
         price = account_price(body, body.get("averagePrice", body.get("price", 0.0)))
+        if self.rule_state and intent.side == "BUY" and intent.filled_quantity <= 0:
+            # BUY consumes on its first accounted fill. SELL is handled below,
+            # after accounting proves that the position has no shares left.
+            self.rule_state.record_session_cross_fill(
+                intent.symbol, intent.execution_mode, order_id=intent.id, side=intent.side,
+                evidence=intent.details.get("session_ema_cross") if intent.side == "BUY" else None,
+            )
         broker_fee, broker_tax = self.queue._broker_costs({**body, "fillQuantity": filled})
         fee = broker_fee + broker_tax
         if intent.side == "BUY":
@@ -954,6 +1223,7 @@ class ExecutionService:
                     entry_budget=intent.entry_budget,
                     loan_package_id=intent.loan_package_id,
                     deal_id=intent.deal_id,
+                    independent_entry=bool(intent.details.get("independent_entry")),
                 )
                 if created_cycle.id != intent.trade_id:
                     intent.trade_id = created_cycle.id
@@ -973,8 +1243,17 @@ class ExecutionService:
                 self._emit_trade_event("OPEN", cycle, intent)
         else:
             previous = self.trade_state.get(intent.trade_id)
+            if previous and previous.open_quantity > 0 and intent.remaining_quantity >= previous.open_quantity:
+                current = self.queue.get(intent.id)
+                if current:
+                    self.queue._update(intent.id, details={**current.details, "parent_full_exit": True})
             keep_open = any(item.trade_id == intent.trade_id and item.side == "BUY" and item.status not in FINAL_STATUSES for item in self.queue.list_all())
             cycle = self.trade_state.record_sell_fill(intent.trade_id, filled, price, fee, keep_open=keep_open)
+            if (self.rule_state and previous and cycle
+                    and previous.open_quantity > 0 and cycle.open_quantity == 0):
+                self.rule_state.record_session_cross_fill(
+                    intent.symbol, intent.execution_mode, order_id=intent.id, side="SELL",
+                )
             if mark_events:
                 self._mark_exit_events(intent)
                 cycle = self.trade_state.get(intent.trade_id) or cycle
@@ -1000,12 +1279,17 @@ class ExecutionService:
                 self.trade_state.mark_exit_once(intent.trade_id, event)
         if self.rule_state and events:
             details = intent.details if isinstance(intent.details, dict) else {}
-            trigger_price = float(details.get("protection_handoff_price", details.get("current_price", 0)) or 0)
+            if "INDICATOR_EXIT" in events and details.get("indicator_exit_episode"):
+                self.rule_state.save_indicator_exit_state(intent.symbol, intent.trade_id, {},
+                    filled_episode=int(details["indicator_exit_episode"]))
+            anchors = [float(details.get(key, 0) or 0) for key in ("current_price", "protection_handoff_price")]
+            trigger_price = min((price for price in anchors if math.isfinite(price) and price > 0), default=0.0)
             if self.quote_provider:
                 try:
                     current_quote = self.quote_provider(intent.symbol)
                     if quote_is_fresh(current_quote, intent.symbol):
-                        trigger_price = board_price((current_quote or {}).get("price", trigger_price))
+                        observed = board_price((current_quote or {}).get("price", trigger_price))
+                        trigger_price = min(trigger_price, observed) if trigger_price > 0 else observed
                 except Exception:
                     # A quote outage cannot roll back a confirmed broker fill.
                     pass
@@ -1026,10 +1310,154 @@ class ExecutionService:
     def account_snapshot(self, mode: str, *, force: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
         if str(mode).upper() == "PAPER":
             return self.paper.get_balance(), self.paper.get_positions(), self.paper.get_orders()
+        if config.VIKING_MODE:
+            return {}, [], []
         if force:
             return (self.real.get_balance(force=True) or {}, self.real.get_positions(force=True),
                     self.real.get_orders(force=True))
         return self.real.get_balance() or {}, self.real.get_positions(), self.real.get_orders()
+
+    def _parent_buy_exit(self, item: OrderIntent, *, include_local_exits: bool = False) -> str:
+        """Return the closing SELL of this exact parent, never another book/trade."""
+        if item.side != "BUY" or not item.trade_id or not self.trade_state:
+            return ""
+        cycle = self.trade_state.get(item.trade_id)
+        if (not cycle or cycle.symbol != item.symbol or cycle.execution_mode != item.execution_mode
+                or (item.loan_package_id and item.loan_package_id != cycle.loan_package_id)):
+            return ""
+        if item.details.get("parent_exit_order_id"):
+            return str(item.details["parent_exit_order_id"])
+        sales = [other for other in self.queue.list_all()
+                 if other.side == "SELL" and other.trade_id == cycle.id
+                 and other.symbol == item.symbol and other.execution_mode == item.execution_mode
+                 and (not other.loan_package_id or other.loan_package_id == cycle.loan_package_id)]
+        for sale in sales:
+            if sale.status in {"CANCELLED", "EXPIRED", "REJECTED", "FAILED"}:
+                continue
+            if sale.id in self._blocked_rechecks and not (sale.handed_off_at or sale.filled_quantity):
+                continue
+            if not include_local_exits and not (sale.handed_off_at or sale.filled_quantity):
+                continue
+            allocation = sale.details.get("exit_allocation") or {}
+            full = (sale.details.get("parent_full_exit") or
+                    allocation.get("requested_pct", 0) >= 100 or
+                    (allocation.get("held_quantity", 0) > 0 and
+                     sale.quantity >= allocation["held_quantity"]) or
+                    (cycle.open_quantity > 0 and sale.remaining_quantity >= cycle.open_quantity))
+            if full and (sale.status not in FINAL_STATUSES or sale.filled_quantity):
+                return sale.id
+        if cycle.status == "CLOSED" or (cycle.sold_quantity > 0 and cycle.open_quantity == 0):
+            return "PARENT_CLOSED"
+        return ""
+
+    def _manage_parent_buys(self, mode: str, *, include_local_exits: bool = False) -> None:
+        """Stop children of a closing parent, retaining every fill until reconciliation.
+
+        Cancellation is durable, scoped to broker IDs and retried at most once
+        per 30 seconds. A cancel ACK/timeout is never a terminal fill snapshot.
+        No network operation is performed inside the ledger transaction.
+        """
+        broker = self.paper if mode == "PAPER" else self.real
+        for item in self.queue.list_all():
+            if item.execution_mode != mode or item.side != "BUY":
+                continue
+            exit_id = self._parent_buy_exit(item, include_local_exits=include_local_exits)
+            if not exit_id:
+                continue
+            message = "THOÁT HẾT LƯỢT MẸ · hủy BUY dư"
+            with self.database:
+                current = self.queue.get(item.id)
+                if not current:
+                    continue
+                details = {**current.details, "buy_remainder_closed": True, "parent_exit_order_id": exit_id}
+                if details != current.details:
+                    current = self.queue._update(item.id, details=details)
+                sale = self.queue.get(exit_id)
+                if sale and not sale.details.get("parent_full_exit"):
+                    self.queue._update(sale.id, details={**sale.details, "parent_full_exit": True})
+            if current.status in FINAL_STATUSES:
+                continue
+            if self._cancel_unsent_order(current, message):
+                continue
+            # Old broker IDs can be reused today. Only history may terminate
+            # yesterday's order; never send a cancellation against that ID.
+            today = datetime.fromtimestamp(self.queue._now(), VN_TZ).date().isoformat()
+            ids = set() if submitted_day(current) != today else {
+                value for value in [current.broker_order_id, *current.broker_order_ids] if value
+                and (current.details.get("broker_progress", {}).get(value) or {}).get("status") not in FINAL_STATUSES}
+            if current.status != "CANCEL_PENDING" or not current.cancel_requested:
+                self.queue.mark_broker_cancelled(current.id, message + " · CHỜ ĐỐI SOÁT HỦY")
+            if not ids or (mode == "REAL" and not broker.has_trading_token()):
+                note = message + (" · CHỜ TOKEN" if ids else " · CHỜ ĐỐI SOÁT ID/LỊCH SỬ")
+                if current.result != note:
+                    self.queue._update(current.id, result=note)
+                continue
+            for broker_id in sorted(ids):
+                current = self.queue.get(item.id)
+                attempts = dict(current.details.get("parent_cancel_attempts") or {})
+                now = self.queue._now()
+                if broker_id in attempts and now - float(attempts[broker_id]) < 30:
+                    continue
+                attempts[broker_id] = now
+                self.queue._update(current.id, details={**current.details, "parent_cancel_attempts": attempts})
+                try:
+                    result = broker.cancel_order(broker_id)
+                    note = result.message or result.error or result.status
+                except Exception:
+                    note = "Chưa rõ kết quả hủy; chờ đối soát"
+                self.queue._update(current.id, result=message + " · " + note)
+        self._drain_parent_exit_fills(mode)
+
+    def _drain_parent_exit_fills(self, mode: str) -> None:
+        """Late BUY fills stay in the same parent and its full-exit request.
+
+        Only a completed full SELL can be extended, after every BUY child is
+        terminal. Existing T+2, RECHECK, token and BOT policies still apply.
+        Cancelled/rejected exits are never resurrected.
+        """
+        if not self.trade_state:
+            return
+        closed = []
+        with self.database:
+            orders = self.queue.list_all()
+            for buy in orders:
+                if buy.side != "BUY" or buy.execution_mode != mode:
+                    continue
+                exit_id = buy.details.get("parent_exit_order_id")
+                sale = self.queue.get(exit_id) if exit_id else None
+                cycle = self.trade_state.get(buy.trade_id) if exit_id else None
+                if (cycle and cycle.execution_mode == mode and cycle.status == "OPEN"
+                        and cycle.open_quantity == 0 and cycle.sold_quantity > 0 and not any(
+                            other.trade_id == cycle.id and other.execution_mode == mode
+                            and other.status not in FINAL_STATUSES for other in self.queue.list_all())):
+                    cycle.status, cycle.closed_at = "CLOSED", self.queue._now()
+                    self.trade_state.save(cycle)
+                    closed.append((cycle, sale or buy))
+                if not sale or sale.execution_mode != mode or sale.status != "FILLED" or not sale.details.get("parent_full_exit"):
+                    continue
+                if not cycle or cycle.open_quantity <= 0 or cycle.execution_mode != mode or sale.trade_id != cycle.id:
+                    continue
+                if any(other.trade_id == cycle.id and other.execution_mode == mode and other.status not in FINAL_STATUSES
+                       for other in orders):
+                    continue
+                quantity = round_lot_down(cycle.open_quantity)
+                if quantity <= 0:
+                    continue
+                progress = dict(sale.details.get("broker_progress") or {})
+                if sale.broker_order_id and sale.broker_order_id not in progress:
+                    progress[sale.broker_order_id] = {"filled": sale.broker_filled_quantity,
+                        "notional": sale.broker_notional_logged, "fee": sale.broker_fee_logged,
+                        "tax": sale.broker_tax_logged, "status": "FILLED"}
+                self.queue._update(sale.id, status="WAITING_SETTLEMENT", quantity=sale.filled_quantity + quantity,
+                    remaining_quantity=quantity, broker_order_id="",
+                    broker_order_ids=list(dict.fromkeys(value for value in [*sale.broker_order_ids, sale.broker_order_id] if value)),
+                    request_tag="", handed_off_at=0.0, claimed_at=0.0, working_quantity=0,
+                    broker_filled_quantity=0, broker_fee_logged=0.0, broker_tax_logged=0.0,
+                    broker_notional_logged=0.0, attempt=sale.attempt + 1, settlement_waited=True,
+                    details={**sale.details, "parent_exit_drain": True, "broker_progress": progress},
+                    result="THOÁT HẾT LƯỢT MẸ · chờ bán phần BUY vừa khớp khi hủy")
+        for cycle, sale in closed:
+            self._emit_trade_event("CLOSED", cycle, sale)
 
     def _prepare_buy_remainders(self, mode: str) -> list[OrderIntent]:
         """Continue an expired, partially executed BUY using the same logical ID.
@@ -1096,12 +1524,11 @@ class ExecutionService:
                 if not current or current.status != "WAITING_REMAINDER" or current.filled_quantity != item.filled_quantity:
                     continue
                 cycle = self.trade_state.get(item.trade_id) if self.trade_state and item.trade_id else None
-                exiting = any(other.trade_id == item.trade_id and other.execution_mode == mode
-                              and other.side == "SELL" and other.status not in FINAL_STATUSES for other in self.queue.list_all())
-                if self.trade_state and (not cycle or cycle.status != "OPEN" or cycle.sold_quantity or exiting):
+                if self.trade_state and (not cycle or cycle.status != "OPEN" or cycle.open_quantity <= 0
+                                         or self._parent_buy_exit(item)):
                     details["buy_remainder_closed"] = True
                     self.queue._update(item.id, status="EXPIRED", details=details,
-                        result="HẾT HIỆU LỰC · vị thế đã thoát hoặc đang có yêu cầu bán")
+                        result="HẾT HIỆU LỰC · vị thế đã thoát hoặc đang thoát hết")
                     continue
                 archive = list(details.get("buy_remainder_history") or [])
                 archive.append({"date": submitted_day, "broker_order_id": item.broker_order_id,
@@ -1109,6 +1536,9 @@ class ExecutionService:
                 details.update(buy_remainder=True, buy_remainder_history=archive, broker_progress={},
                                reservation_price=price)
                 details.pop("session_ema_cross", None)
+                details.pop("ema_cross_override", None)
+                details.pop("ema_cross_override_activation", None)
+                details.pop("ema_cross_override_cross", None)
                 details.pop("broker_order_type", None)
                 expiry = datetime.fromisoformat(deadline).replace(hour=15, tzinfo=VN_TZ).timestamp()
                 ready = self.queue._update(item.id, status="PENDING", order_type="LO", limit_price=price,
@@ -1251,6 +1681,8 @@ class ExecutionService:
         return matches
 
     def reconcile_working(self, execution_mode: str) -> list[OrderIntent]:
+        if config.VIKING_MODE and str(execution_mode or "PAPER").upper() != "PAPER":
+            return []
         self.recover_results()
         mode = str(execution_mode or "PAPER").upper()
         broker = self.paper if mode == "PAPER" else self.real
@@ -1263,6 +1695,7 @@ class ExecutionService:
         ]
         # Do not poll DNSE /orders when Viking has nothing to reconcile.
         if not active:
+            self._manage_parent_buys(mode)
             return []
         try:
             # Reuse the DNSE client's short order cache. Reconciliation runs
@@ -1319,6 +1752,7 @@ class ExecutionService:
                     updated.append(reconciled)
         updated.extend(self._prepare_buy_remainders(mode))
         self._prepare_zero_fill_watches(mode)
+        self._manage_parent_buys(mode)
         return updated
 
     def _reconcile_remainder_costs(self, mode: str, broker: Any) -> None:
@@ -1480,6 +1914,8 @@ class ExecutionService:
                     if cycle and cycle.status == "OPEN" and cycle.open_quantity == 0 and not any(item.trade_id == cycle.id and item.side == "BUY" and item.status not in FINAL_STATUSES for item in self.queue.list_all()):
                         cycle.status, cycle.closed_at = "CLOSED", time.time()
                         self.trade_state.save(cycle)
+                        closing = self.queue.get(reconciled.details.get("parent_exit_order_id", ""))
+                        self._emit_trade_event("CLOSED", cycle, closing or reconciled)
                 if (not delta and intent.side == "SELL" and reconciled
                         and reconciled.status in FINAL_STATUSES and reconciled.filled_quantity > 0):
                     # A cancellation can finish a partial SELL with no new fill.
@@ -1552,6 +1988,8 @@ class ExecutionService:
         A successful quantity snapshot alone never invents a fill or its price.
         Cumulative order progress is consumed once per ID, not once per poll.
         """
+        if config.VIKING_MODE:
+            return []
         if not self.trade_state or not isinstance(positions, list):
             return []
         self._reconcile_external_costs(broker_orders)
@@ -1564,6 +2002,16 @@ class ExecutionService:
             latest_cycle_snapshot = cycle.to_dict()
             if time.time() - cycle.opened_at < 15:
                 continue
+            peers = [value for value in self.trade_state.active_positions(cycle.symbol, "REAL")
+                     if not cycle.loan_package_id or not value.loan_package_id or value.loan_package_id == cycle.loan_package_id]
+            if len(peers) > 1 and (not cycle.deal_id or any(
+                    value.id != cycle.id and (not value.deal_id or value.deal_id == cycle.deal_id) for value in peers)):
+                held = sum(position_quantity(row) for row in positions if str(row.get("symbol", "")).upper() == cycle.symbol
+                           and (not cycle.loan_package_id or str(row.get("loanPackageId", "")) == cycle.loan_package_id))
+                if held < sum(value.open_quantity for value in peers):
+                    results.append({"status": "RECONCILE_REQUIRED", "symbol": cycle.symbol, "trade_id": cycle.id,
+                                    "reason": "Snapshot gộp thiếu cổ; chưa xác định vị thế của SELL ngoài app"})
+                continue  # An unscoped external SELL must never be applied to every owned BUY.
             matching = [row for row in positions if str(row.get("symbol", "")).upper() == cycle.symbol]
             if not cycle.loan_package_id and isinstance(self.real, DNSEClient):
                 try:
@@ -1573,11 +2021,28 @@ class ExecutionService:
                     continue
             if cycle.loan_package_id:
                 matching = [row for row in matching if str(row.get("loanPackageId", "")) == cycle.loan_package_id]
+            same_package = matching
+            if cycle.deal_id and matching:
+                bound = [row for row in matching
+                         if str(row.get("id", row.get("positionId", "")) or "") == cycle.deal_id]
+                if not bound:
+                    results.append({"status": "RECONCILE_REQUIRED", "symbol": cycle.symbol,
+                                    "trade_id": cycle.id, "reason": "Chưa thấy Deal đã gắn trong snapshot; không chọn Deal khác"})
+                    continue
+                matching = bound
+            elif not cycle.deal_id:
+                active = [row for row in matching if position_quantity(row) > 0]
+                if active:
+                    matching = active  # A closed old Deal is not another active holding.
             if len(matching) > 1:
-                results.append({"status": "RECONCILE_REQUIRED", "symbol": cycle.symbol, "reason": "Không xác định duy nhất Deal được quản lý"})
+                results.append({"status": "RECONCILE_REQUIRED", "symbol": cycle.symbol,
+                                "trade_id": cycle.id, "reason": "Không xác định duy nhất Deal được quản lý"})
                 continue
             if matching:
                 cycle.deal_id = str(matching[0].get("id", matching[0].get("positionId", cycle.deal_id)) or cycle.deal_id)
+            has_peer_deal = any(position_quantity(row) > 0
+                                and str(row.get("id", row.get("positionId", "")) or "") != cycle.deal_id
+                                for row in same_package)
             actual = sum(position_quantity(row) for row in matching)
             # Unknown local hand-offs must first be bound/reconciled. They are
             # not reclassified as somebody else's external trade.
@@ -1609,6 +2074,11 @@ class ExecutionService:
                     continue
                 if cycle.loan_package_id and str(row.get("loanPackageId", "")) != cycle.loan_package_id:
                     continue
+                order_deal = str(row.get("dealId", row.get("positionId", "")) or "")
+                if cycle.deal_id and order_deal and order_deal != cycle.deal_id:
+                    continue
+                if has_peer_deal and not order_deal:
+                    continue  # An unscoped external fill cannot be assigned between active Deals.
                 from .validation import timestamp_value
                 observed = timestamp_value(row.get("modifiedDate", row.get("updatedAt", row.get("createdDate", row.get("createdAt")))))
                 if not observed or observed < cycle.opened_at:
@@ -1628,6 +2098,8 @@ class ExecutionService:
                 side = str(row.get("side", "")).upper()
                 if side not in {"NB", "BUY", "NS", "SELL"}:
                     continue
+                if cycle.independent_entry and side in {"NB", "BUY"}:
+                    continue  # Outside BUYs never increase an independent position's cost or quantity.
                 notional = self.queue._broker_notional(row)
                 delta_notional = notional - float(previous.get("notional", 0))
                 if delta_notional <= 0:

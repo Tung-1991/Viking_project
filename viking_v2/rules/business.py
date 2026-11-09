@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import date, datetime
 from math import isfinite
 from typing import Any, Iterable
 
 from ..config import DEFAULT_RULE_PARAMETERS, merge_rule_parameters
 from ..models import StrategyDecision
 from ..exit_modes import normalize_indicator_exit_policy, normalize_normal_policy
-from ..trading.market import active_trading_minutes, normalize_exchange, validate_buy_window
+from ..trading.market import VN_TZ, active_trading_minutes, normalize_exchange, validate_buy_window
 from .observations import ema_cross_evidence
 
 
@@ -85,6 +85,7 @@ def crossover_signal(
     buy_signal_require_ema_cross: bool = True,
     sell_use_ema: bool = True,
     sell_use_rsi: bool = True,
+    sell_signal_require_ema_cross: bool = False,
 ) -> str:
     rows = list(rows or [])
     values = closes(rows)
@@ -111,7 +112,43 @@ def crossover_signal(
         buy_signal_require_ema_cross=buy_signal_require_ema_cross,
         sell_use_ema=sell_use_ema,
         sell_use_rsi=sell_use_rsi,
+        sell_signal_require_ema_cross=sell_signal_require_ema_cross,
     )
+
+
+def _indicator_number(source: dict[str, Any], key: str) -> float | None:
+    try:
+        value = source.get(key)
+        parsed = None if value is None else float(value)
+        return parsed if parsed is not None and isfinite(parsed) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _signal_side_ready(
+    current: dict[str, Any] | None, previous: dict[str, Any] | None, *,
+    side: str, use_ema: bool, use_rsi: bool, require_cross: bool,
+) -> bool:
+    """Distinguish an evaluated false condition from unavailable indicator data."""
+    current = current if isinstance(current, dict) else {}
+    previous = previous if isinstance(previous, dict) else {}
+    if current.get("signal_ready") is False:
+        return False
+    required = []
+    if use_ema:
+        required.extend(_indicator_number(current, f"{side}_ema_{key}") for key in ("fast", "slow"))
+        if require_cross:
+            required.extend(_indicator_number(previous, f"{side}_ema_{key}") for key in ("fast", "slow"))
+    if use_rsi:
+        required.extend(_indicator_number(current, key) for key in ("rsi", "rsi_previous"))
+    try:
+        count = int(current["sample_count"]) if current.get("sample_count") is not None else None
+    except (TypeError, ValueError):
+        count = None
+    slow_period = int(current.get(f"{side}_ema_slow_period", 1) or 1)
+    period = int(current.get("rsi_period", 1) or 1)
+    history = max(2, slow_period + 1 if use_ema else 2, period + 2 if use_rsi else 2)
+    return (count is None or count >= history) and not any(value is None for value in required)
 
 
 def crossover_signal_from_snapshots(
@@ -124,28 +161,23 @@ def crossover_signal_from_snapshots(
     buy_signal_require_ema_cross: bool = True,
     sell_use_ema: bool = True,
     sell_use_rsi: bool = True,
+    sell_signal_require_ema_cross: bool = False,
 ) -> str:
-    """Evaluate BUY levels (or an optional fresh cross) and the SELL transition.
+    """Evaluate BUY levels (or an optional fresh cross) and SELL conditions.
 
     ``current`` may be an unfinished daily candle rebuilt from a live tick or
     an intraday source bar. BUY defaults to requiring a fresh upward cross.
     When its fresh-cross option is enabled, compare with the preceding
     observation of that same candle, not repeatedly with yesterday's close.
-    RSI keeps the documented daily comparison through ``rsi_previous``.
+    SELL defaults to exit EMA levels; the optional legacy mode requires a fresh
+    downward cross. RSI compares against ``rsi_previous`` in both modes.
     """
     current = current if isinstance(current, dict) else {}
     previous = previous if isinstance(previous, dict) else {}
     if current.get("signal_ready") is False:
         return ""
 
-    def number(source: dict[str, Any], key: str) -> float | None:
-        try:
-            value = source.get(key)
-            parsed = None if value is None else float(value)
-            return parsed if parsed is not None and isfinite(parsed) else None
-        except (TypeError, ValueError, OverflowError):
-            return None
-
+    number = _indicator_number
     current_rsi = number(current, "rsi")
     previous_daily_rsi = number(current, "rsi_previous")
     current_buy_fast = number(current, "buy_ema_fast")
@@ -156,48 +188,26 @@ def crossover_signal_from_snapshots(
     current_sell_slow = number(current, "sell_ema_slow")
     previous_sell_fast = number(previous, "sell_ema_fast")
     previous_sell_slow = number(previous, "sell_ema_slow")
-    sample_count = current.get("sample_count")
-    try:
-        count = int(sample_count) if sample_count is not None else None
-    except (TypeError, ValueError):
-        count = None
-    buy_slow_period = int(current.get("buy_ema_slow_period", 1) or 1)
-    sell_slow_period = int(current.get("sell_ema_slow_period", 1) or 1)
-    period = int(current.get("rsi_period", 1) or 1)
-
-    def side_ready(*, use_ema: bool, use_rsi: bool, slow_period: int,
-                   ema_values: tuple[float | None, ...]) -> bool:
-        required: list[float | None] = []
-        if use_rsi:
-            required.extend((current_rsi, previous_daily_rsi))
-        if use_ema:
-            required.extend(ema_values)
-        history = max(2, slow_period + 1 if use_ema else 2, period + 2 if use_rsi else 2)
-        return (count is None or count >= history) and not any(value is None for value in required)
-
-    buy_ready = side_ready(
-        use_ema=buy_use_ema, use_rsi=buy_use_rsi, slow_period=buy_slow_period,
-        ema_values=(
-            (current_buy_fast, current_buy_slow, previous_buy_fast, previous_buy_slow)
-            if buy_signal_require_ema_cross else (current_buy_fast, current_buy_slow)
-        ),
+    buy_ready = _signal_side_ready(
+        current, previous, side="buy", use_ema=buy_use_ema, use_rsi=buy_use_rsi,
+        require_cross=buy_signal_require_ema_cross,
     )
-    sell_ready = side_ready(
-        use_ema=sell_use_ema, use_rsi=sell_use_rsi, slow_period=sell_slow_period,
-        ema_values=(current_sell_fast, current_sell_slow, previous_sell_fast, previous_sell_slow),
+    sell_ready = _signal_side_ready(
+        current, previous, side="sell", use_ema=sell_use_ema, use_rsi=sell_use_rsi,
+        require_cross=sell_signal_require_ema_cross,
     )
 
-    # BUY level mode needs only current EMAs. Fresh-cross mode and SELL still
-    # require a valid previous observation; never compare missing EMA values.
+    # Each side requires its own previous EMA only when its cross option is ON.
     buy_ema_ok = buy_ready and (
         not buy_use_ema or (
             current_buy_fast > current_buy_slow
             and (not buy_signal_require_ema_cross or previous_buy_fast <= previous_buy_slow)
         )
     )
-    crossed_down = sell_ready and (
+    sell_ema_ok = sell_ready and (
         not sell_use_ema or (
-            previous_sell_fast >= previous_sell_slow and current_sell_fast < current_sell_slow
+            current_sell_fast < current_sell_slow
+            and (not sell_signal_require_ema_cross or previous_sell_fast >= previous_sell_slow)
         )
     )
     buy_signal = buy_ready and bool(buy_use_ema or buy_use_rsi) and (
@@ -205,7 +215,7 @@ def crossover_signal_from_snapshots(
         and (not buy_use_rsi or current_rsi > previous_daily_rsi)
     )
     sell_signal = sell_ready and bool(sell_use_ema or sell_use_rsi) and (
-        (not sell_use_ema or crossed_down)
+        (not sell_use_ema or sell_ema_ok)
         and (not sell_use_rsi or current_rsi < previous_daily_rsi)
     )
     if str(prefer or "BUY").upper() == "SELL":
@@ -264,7 +274,9 @@ def indicator_snapshot(
         "rsi_previous_time": rows[-2].get("time", "") if len(rows) >= 2 else "",
     }
 
-def crossover_count(rows: Iterable[dict[str, Any]], fast: int = 3, slow: int = 6, window: int = 10) -> int:
+def crossover_count(rows: Iterable[dict[str, Any]], fast: int = 3, slow: int = 6, window: int = 10,
+                    *, after_session: str = "") -> int:
+    rows = [row for row in (rows or []) if closes([row])]
     values = closes(rows)
     if len(values) < 2:
         return 0
@@ -282,9 +294,42 @@ def crossover_count(rows: Iterable[dict[str, Any]], fast: int = 3, slow: int = 6
     for index in range(start, len(values)):
         current = 1 if fast_values[index] > slow_values[index] else -1 if fast_values[index] < slow_values[index] else 0
         if current:
-            count += int(previous != 0 and current != previous)
+            after_reset = True
+            if after_session:
+                after_reset = datetime.fromtimestamp(float(rows[index]["time"]), VN_TZ).date().isoformat() > after_session
+            count += int(previous != 0 and current != previous and after_reset)
             previous = current
     return count
+
+
+def whipsaw_reset_profile(reset: dict | None, fast: int, slow: int) -> dict:
+    """A reset belongs to its BUY EMA pair; changing the pair restores raw history."""
+    row = reset if isinstance(reset, dict) else {}
+    try:
+        cutoff = date.fromisoformat(row.get("after_session", "")).isoformat()
+        valid = row.get("id") and row.get("pair") == f"{fast}/{slow}"
+    except (ValueError, TypeError):
+        return {}
+    return {**row, "after_session": cutoff} if valid else {}
+
+
+def whipsaw_snapshot(rows, fast=3, slow=6, window=10, *, reset=None) -> dict:
+    """Shared LIVE/PAPER/replay/preview count; EMA always retains its full seed."""
+    rows = list(rows)
+    raw = crossover_count(rows, fast, slow, window)
+    active = whipsaw_reset_profile(reset, fast, slow)
+    if active:
+        try:
+            count = crossover_count(rows, fast, slow, window, after_session=active["after_session"])
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            # Unverifiable candle dates cannot grant a manual bypass.
+            active, count = {}, raw
+    else:
+        count = raw
+    return {"whipsaw_crossovers": count, "whipsaw_raw_crossovers": raw,
+            "whipsaw_reset_id": active.get("id", ""),
+            "whipsaw_reset_after": active.get("after_session", "")}
+
 
 def pivot_points(rows: list[dict[str, Any]], left: int = 3, right: int = 3) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
     left = max(1, int(left or 3))
@@ -338,10 +383,14 @@ class StaticRuleParameters:
     buy_volume_min_ratio: float = float(DEFAULT_RULE_PARAMETERS["buy_volume_min_ratio"])
     sell_signal_use_ema: bool = bool(DEFAULT_RULE_PARAMETERS["sell_signal_use_ema"])
     sell_signal_use_rsi: bool = bool(DEFAULT_RULE_PARAMETERS["sell_signal_use_rsi"])
+    sell_signal_require_ema_cross: bool = bool(DEFAULT_RULE_PARAMETERS["sell_signal_require_ema_cross"])
     # OFF is controlled per trade by the IND_EXIT E/M switch. When E is ON,
     # ALERT reports the original VA EMA/RSI exit without placing an order;
-    # E AUTO exits the remainder; ARM/DYNAMIC have independent sale settings.
+    # E AUTO sells its configured fraction; ARM/DYNAMIC have independent settings.
     indicator_exit_policy: str = str(DEFAULT_RULE_PARAMETERS["indicator_exit_policy"])
+    indicator_exit_sell_pct: float = float(DEFAULT_RULE_PARAMETERS["indicator_exit_sell_pct"])
+    indicator_exit_sell_basis: str = str(DEFAULT_RULE_PARAMETERS["indicator_exit_sell_basis"])
+    indicator_exit_repeat_enabled: bool = bool(DEFAULT_RULE_PARAMETERS["indicator_exit_repeat_enabled"])
     max_positions: int = int(DEFAULT_RULE_PARAMETERS["max_positions"])
     initial_sl_pct: float = float(DEFAULT_RULE_PARAMETERS["initial_sl_pct"])
     reentry_sl_pct: float = float(DEFAULT_RULE_PARAMETERS["reentry_sl_pct"])
@@ -351,6 +400,7 @@ class StaticRuleParameters:
     no_compound_enabled: bool = bool(DEFAULT_RULE_PARAMETERS["no_compound_enabled"])
     force_min_lot_enabled: bool = bool(DEFAULT_RULE_PARAMETERS["force_min_lot_enabled"])
     take_profit_pct: float = float(DEFAULT_RULE_PARAMETERS["take_profit_pct"])
+    take_profit_sell_pct: float = float(DEFAULT_RULE_PARAMETERS["take_profit_sell_pct"])
     normal_arm_pct: float = float(DEFAULT_RULE_PARAMETERS["normal_arm_pct"])
     normal_sell_pct: float = float(DEFAULT_RULE_PARAMETERS["normal_sell_pct"])
     normal_sell_basis: str = "ORIGINAL"
@@ -386,6 +436,7 @@ class StaticRuleParameters:
     # Existing accounts keep their pre-settlement floor unless enabled.
     normal_t2_reset_enabled: bool = bool(DEFAULT_RULE_PARAMETERS["normal_t2_reset_enabled"])
     normal_repeat_enabled: bool = bool(DEFAULT_RULE_PARAMETERS["normal_repeat_enabled"])
+    normal_repeat_below_arm_enabled: bool = bool(DEFAULT_RULE_PARAMETERS["normal_repeat_below_arm_enabled"])
     whipsaw_enabled: bool = bool(DEFAULT_RULE_PARAMETERS["whipsaw_enabled"])
     whipsaw_n: int = int(DEFAULT_RULE_PARAMETERS["whipsaw_n"])
     whipsaw_x: int = int(DEFAULT_RULE_PARAMETERS["whipsaw_x"])
@@ -414,17 +465,23 @@ class StaticRuleParameters:
         self.buy_ema_cross_sessions = int(self.buy_ema_cross_sessions)
         if not 1 <= self.buy_ema_cross_sessions <= 250:
             raise ValueError("Giữ EMA phải từ 1 đến 250 phiên")
-        for key in ("normal_sell_basis", "dynamic_sell_basis"):
+        for key in ("normal_sell_basis", "dynamic_sell_basis", "indicator_exit_sell_basis"):
             value = str(getattr(self, key)).upper()
             if value not in {"ORIGINAL", "REMAINING"}:
                 raise ValueError("Cơ sở bán phải là ORIGINAL hoặc REMAINING")
             setattr(self, key, value)
         if not 0 < float(self.dynamic_sell_pct) <= 100:
             raise ValueError("KL bán Dynamic phải từ trên 0 đến 100%")
+        if not 0 < float(self.indicator_exit_sell_pct) <= 100:
+            raise ValueError("KL bán E phải từ trên 0 đến 100%")
+        if not 0 < float(self.take_profit_sell_pct) <= 100:
+            raise ValueError("KL bán TP phải từ trên 0 đến 100%")
         self.dynamic_repeat_enabled = bool(self.dynamic_repeat_enabled)
+        self.indicator_exit_repeat_enabled = bool(self.indicator_exit_repeat_enabled)
         self.buy_volume_enabled = bool(self.buy_volume_enabled)
         self.sell_signal_use_ema = bool(self.sell_signal_use_ema)
         self.sell_signal_use_rsi = bool(self.sell_signal_use_rsi)
+        self.sell_signal_require_ema_cross = bool(self.sell_signal_require_ema_cross)
         self.indicator_exit_policy = normalize_indicator_exit_policy(
             self.indicator_exit_policy
         )
@@ -441,6 +498,7 @@ class StaticRuleParameters:
         self.normal_dynamic_enabled = bool(self.normal_dynamic_enabled)
         self.normal_t2_reset_enabled = bool(self.normal_t2_reset_enabled)
         self.normal_repeat_enabled = bool(self.normal_repeat_enabled)
+        self.normal_repeat_below_arm_enabled = bool(self.normal_repeat_below_arm_enabled)
         self.loss_lock_mode = str(self.loss_lock_mode or "TIMED").upper()
         if self.loss_lock_mode not in {"TIMED", "BLOCK"}:
             raise ValueError("Khóa sau lỗ phải là TIMED hoặc BLOCK")
@@ -509,6 +567,8 @@ class StaticRuleParameters:
             raise ValueError("Stop Loss phải là số âm")
         if not 0 < self.normal_sell_pct <= 100:
             raise ValueError("Tỷ lệ bán PROTECT phải lớn hơn 0 và không quá 100%")
+        if not 0 < self.take_profit_sell_pct <= 100:
+            raise ValueError("Tỷ lệ bán TP phải lớn hơn 0 và không quá 100%")
         if not 0 < self.normal_giveback_pct <= 100:
             raise ValueError("Mức giảm PROTECT phải lớn hơn 0 và không quá 100%")
         if not 0 < self.normal_atr_multiplier <= 10:
@@ -779,7 +839,7 @@ def protect_level(
 ) -> ProtectLevel:
     """Calculate PROTECT from running MFE without using future data.
 
-    At/above ARM, TRAIL remains the configured percentage drawdown from peak.
+    At/above ARM, TRAIL subtracts percentage points from profit on entry cost.
     Below ARM, each enabled floor contributes independently.  START can gate
     both floors; with START off they begin after the first observed gain.
     With the retention cutoff off, retention continues until ARM.
@@ -812,7 +872,7 @@ def protect_level(
     effective = trail if armed or not dynamic_enabled else atr_distance if atr_floor_enabled else 0.0
     peak_price = entry * (1.0 + mfe / 100.0) if entry > 0 else 0.0
     calculated = (
-        peak_price * (1.0 - effective / 100.0)
+        (entry * (1.0 + (mfe - trail) / 100.0) if armed else peak_price * (1.0 - effective / 100.0))
         if peak_price > 0 and (armed or atr_floor_enabled) else 0.0
     )
     retention = (
@@ -887,7 +947,7 @@ def normal_auto_stop_profit(
     arm_pct: float,
     trailing_gap_pct: float,
 ) -> float:
-    """Compatibility helper returning the new peak-percentage trail P/L."""
+    """Compatibility helper returning the ARM profit-point trailing P/L."""
     level = protect_level(
         1.0, peak_profit_pct, arm_pct, trailing_gap_pct,
         dynamic_enabled=False,
@@ -958,6 +1018,12 @@ class StaticRule:
 
     def evaluate(self, market_context: dict[str, Any], portfolio_state: dict[str, Any]) -> StrategyDecision:
         context = market_context or {}
+        if context.get("ema_cross_override") is True:
+            # Exactly the existing RULE option, scoped by the caller to one book/symbol.
+            decision = StaticRule(replace(self.params, buy_signal_require_ema_cross=False)).evaluate(
+                {**context, "ema_cross_override": False}, portfolio_state)
+            decision.details["ema_cross_override"] = True
+            return decision
         portfolio = portfolio_state or {}
         symbol = str(context.get("symbol", "") or "").upper()
         signal_mode = str(context.get("signal_mode", "CLOSED") or "CLOSED")
@@ -1022,7 +1088,9 @@ class StaticRule:
         previous_indicators = context.get("previous_indicators")
         cross_previous = (previous_indicators if isinstance(previous_indicators, dict)
                           else indicator_snapshot(bars[:-1], self.params.buy_ema_fast,
-                                                  self.params.buy_ema_slow, self.params.rsi_period))
+                                                  self.params.buy_ema_slow, self.params.rsi_period,
+                                                  sell_fast=self.params.sell_ema_fast,
+                                                  sell_slow=self.params.sell_ema_slow))
         cross_evidence = ema_cross_evidence(
             indicators, cross_previous, required=self.params.buy_signal_require_ema_cross,
             use_ema=self.params.buy_signal_use_ema,
@@ -1047,6 +1115,7 @@ class StaticRule:
                 buy_signal_require_ema_cross=self.params.buy_signal_require_ema_cross and not session_mode,
                 sell_use_ema=self.params.sell_signal_use_ema,
                 sell_use_rsi=self.params.sell_signal_use_rsi,
+                sell_signal_require_ema_cross=self.params.sell_signal_require_ema_cross,
             )
         else:
             signal = crossover_signal(
@@ -1062,6 +1131,7 @@ class StaticRule:
                 buy_signal_require_ema_cross=self.params.buy_signal_require_ema_cross and not session_mode,
                 sell_use_ema=self.params.sell_signal_use_ema,
                 sell_use_rsi=self.params.sell_signal_use_rsi,
+                sell_signal_require_ema_cross=self.params.sell_signal_require_ema_cross,
             )
         confirmed_entry = bool(context.get("confirmed_buy")) and indicators.get("signal_ready") is not False
         if quantity <= 0 and confirmed_entry:
@@ -1072,15 +1142,9 @@ class StaticRule:
         ):
             signal = ""
         # Whipsaw is an entry guard, so it follows the BUY EMA pair only.
-        crosses = (
-            crossover_count(
-                bars,
-                self.params.buy_ema_fast,
-                self.params.buy_ema_slow,
-                self.params.whipsaw_x,
-            )
-            if self.params.buy_signal_use_ema else 0
-        )
+        whipsaw = whipsaw_snapshot(bars, self.params.buy_ema_fast, self.params.buy_ema_slow,
+            self.params.whipsaw_x, reset=context.get("whipsaw_reset", portfolio.get("whipsaw_reset")))
+        crosses = whipsaw["whipsaw_crossovers"] if self.params.buy_signal_use_ema else 0
         buy_volume = entry_volume_snapshot(
             bars, self.params.buy_volume_average_sessions,
         )
@@ -1096,8 +1160,14 @@ class StaticRule:
                 ) or 0.0
             ),
             "indicators": indicators,
+            "indicator_exit_condition_known": _signal_side_ready(
+                indicators, cross_previous, side="sell", use_ema=self.params.sell_signal_use_ema,
+                use_rsi=self.params.sell_signal_use_rsi,
+                require_cross=self.params.sell_signal_require_ema_cross,
+            ),
             "ema_cross": cross_evidence,
             "indicator_interval": str(context.get("indicator_interval", "") or ""),
+            "indicator_exit_observation": dict(context.get("indicator_exit_observation") or {}),
             "buy_confirmation_forced": bool(context.get("confirmed_buy")),
             "entry_checks": {
                 "nav": float(portfolio.get("nav", 0.0) or 0.0),
@@ -1108,6 +1178,8 @@ class StaticRule:
                 "order_budget": float(portfolio.get("order_budget", 0.0) or 0.0),
                 "minimum_order_room": float(portfolio.get("minimum_order_room", 0.0) or 0.0),
                 "buy_fee_rate": float(portfolio.get("buy_fee_rate", 0.0) or 0.0),
+                "buy_signal_use_ema": self.params.buy_signal_use_ema,
+                "buy_signal_use_rsi": self.params.buy_signal_use_rsi,
                 "force_min_lot_enabled": self.params.force_min_lot_enabled,
                 "loss_streak": int(portfolio.get("loss_streak", 0) or 0),
                 "loss_lock_count": self.params.loss_lock_count,
@@ -1120,6 +1192,7 @@ class StaticRule:
                 "entry_slot_available": bool(portfolio.get("entry_slot_available", int(portfolio.get("open_positions", 0) or 0) < self.params.max_positions)),
                 "buy_budget_price": float(portfolio.get("buy_budget_price", 0.0) or 0.0),
                 "whipsaw_enabled": self.params.whipsaw_enabled,
+                **whipsaw,
                 "whipsaw_crossovers": crosses,
                 "whipsaw_limit": self.params.whipsaw_n,
                 "whipsaw_window": self.params.whipsaw_x,
@@ -1247,6 +1320,7 @@ class StaticRule:
         current_profit = ((current / entry) - 1.0) * 100.0 if entry > 0 and current > 0 else 0.0
         peak_profit = max(current_profit, float(position.get("peak_profit_pct", current_profit) or current_profit))
         if position.get("analysis_price_available") is False:
+            details["indicator_exit_condition_known"] = False
             return StrategyDecision(
                 "WAIT", symbol, "NO_MATCHED_POSITION_PRICE", signal=signal,
                 market_state=market_state, details=details, scope="POSITION_MANAGEMENT",
@@ -1257,6 +1331,7 @@ class StaticRule:
             "current_profit_pct": current_profit,
             "peak_profit_pct": peak_profit,
             "protect_arm_notice": position.get("protect_arm_notice"),
+            "protect_dynamic_start_notice": position.get("protect_dynamic_start_notice"),
             "market_data_policy": position.get("market_data_policy"),
             "price_history_repaired_at": position.get("price_history_repaired_at", 0.0),
             "auto_sell_enabled": position.get("auto_sell_enabled", True),
@@ -1299,45 +1374,87 @@ class StaticRule:
         }
         details["em_modes"] = sorted(em_modes)
 
-        # Take profit is the mirror of stop loss above: a target typed onto the
-        # position wins outright, and with nothing typed the TP tactic falls back
-        # to the global percentage.  Like SL it closes the whole position, so it
-        # needs no other exit layer switched on.
+        # Explicit position targets override the global TP threshold. The fill
+        # ledger consumes TP once per trade; an unfilled cancellation does not.
         tp_mode = str(position.get("tp_mode", "NONE") or "NONE").upper()
         tp_value = float(position.get("tp_value", 0.0) or 0.0)
         if tp_mode == "PRICE" and tp_value > 0:
             target_hit = current > 0 and current >= tp_value
             details.update(tp_mode="PRICE", tp_value=tp_value)
         elif tp_mode == "PERCENT" and tp_value > 0:
-            target_hit = current_profit >= abs(tp_value)
+            target_hit = current_profit + 1e-9 >= abs(tp_value)
             details.update(tp_mode="PERCENT", tp_value=abs(tp_value))
         elif "TP" in em_modes and self.params.take_profit_pct > 0:
-            target_hit = current_profit >= self.params.take_profit_pct
+            target_hit = current_profit + 1e-9 >= self.params.take_profit_pct
             details.update(tp_mode="PERCENT", tp_value=self.params.take_profit_pct)
         else:
             target_hit = False
-        if target_hit:
+        tp_done = bool(position.get("take_profit_done") or "TAKE_PROFIT" in (position.get("exit_events") or []))
+        details.update(take_profit_active=target_hit, take_profit_done=tp_done,
+                       take_profit_sell_pct=self.params.take_profit_sell_pct)
+
+        def take_profit_decision():
             return StrategyDecision(
                 "SELL", symbol, "TAKE_PROFIT", event="TAKE_PROFIT", signal=signal,
-                market_state=market_state, quantity_fraction=1.0, details=details,
+                market_state=market_state, quantity_fraction=self.params.take_profit_sell_pct / 100.0,
+                details={**details, "sell_share_pct": self.params.take_profit_sell_pct, "sell_basis": "ORIGINAL"},
                 scope="POSITION_MANAGEMENT",
             )
+
+        if target_hit and not tp_done and self.params.take_profit_sell_pct >= 100:
+            return take_profit_decision()
         indicator_alert = False
-        if "IND_EXIT" in em_modes and signal == "SELL":
+        exit_signal = signal
+        condition_known = details.get("indicator_exit_condition_known", False)
+        exit_observation = details.get("indicator_exit_observation") or {}
+        if exit_observation:
+            condition_known = _signal_side_ready(
+                exit_observation.get("current"), exit_observation.get("previous"), side="sell",
+                use_ema=self.params.sell_signal_use_ema, use_rsi=self.params.sell_signal_use_rsi,
+                require_cross=self.params.sell_signal_require_ema_cross,
+            )
+            exit_signal = crossover_signal_from_snapshots(
+                exit_observation.get("current"), exit_observation.get("previous"),
+                prefer="SELL", buy_use_ema=False, buy_use_rsi=False,
+                sell_use_ema=self.params.sell_signal_use_ema,
+                sell_use_rsi=self.params.sell_signal_use_rsi,
+                sell_signal_require_ema_cross=self.params.sell_signal_require_ema_cross,
+            )
+        from .indicator_exit import observe_exit, exit_already_filled
+        previous_e = position.get("indicator_exit_state") or {}
+        e_state = (observe_exit(previous_e, "IND_EXIT" in em_modes and exit_signal == "SELL")
+                   if condition_known else observe_exit(previous_e, bool(previous_e.get("active"))))
+        details.update(indicator_exit_condition_known=condition_known,
+                       indicator_exit_state=e_state, indicator_exit_active=e_state["active"],
+                       indicator_exit_episode=e_state["episode"],
+                       indicator_exit_sell_pct=self.params.indicator_exit_sell_pct,
+                       indicator_exit_sell_basis=self.params.indicator_exit_sell_basis,
+                       indicator_exit_repeat_enabled=self.params.indicator_exit_repeat_enabled)
+        if condition_known and e_state["active"]:
+            signal = "SELL"
+            if exit_observation:
+                details["indicators"] = dict(exit_observation.get("current") or {})
+                details["indicator_exit_recovered"] = bool(exit_observation.get("recovered"))
             indicator_policy = self.params.indicator_exit_policy
             details.update(
                 indicator_exit_policy=indicator_policy,
                 indicator_exit_use_ema=self.params.sell_signal_use_ema,
                 indicator_exit_use_rsi=self.params.sell_signal_use_rsi,
+                indicator_exit_require_ema_cross=self.params.sell_signal_require_ema_cross,
             )
             if indicator_policy == "ALERT":
                 indicator_alert = True
-            else:
+            elif not exit_already_filled(e_state, repeat=self.params.indicator_exit_repeat_enabled):
+                details.update(sell_share_pct=self.params.indicator_exit_sell_pct,
+                               sell_basis=self.params.indicator_exit_sell_basis)
                 return StrategyDecision(
                     "SELL", symbol, "SELL_SIGNAL", event="INDICATOR_EXIT", signal="SELL",
-                    market_state=market_state, quantity_fraction=1.0, details=details,
+                    market_state=market_state, quantity_fraction=self.params.indicator_exit_sell_pct / 100.0, details=details,
                     scope="POSITION_MANAGEMENT",
                 )
+
+        if target_hit and not tp_done:
+            return take_profit_decision()
 
         triggered: list[str] = []
         normal_enabled = "NORMAL" in em_modes and not bool(position.get("normal_execution_managed"))
@@ -1353,7 +1470,8 @@ class StaticRule:
                 )
             normal_enabled = False
         if normal_enabled:
-            from .protection import sale_options, repeat_ready, dynamic_floor_previous, policy_for_stage
+            from .protection import (sale_options, repeat_ready, repeat_trigger_price, dynamic_floor_previous,
+                                     policy_for_stage, observe_arm_repeat, arm_repeat_peak_key, arm_repeat_level)
             # The live daily series marks today's in-progress candle as open.
             # DYNAMIC must only use information known before the current
             # session, so ATR never consumes that partial candle.
@@ -1377,12 +1495,19 @@ class StaticRule:
             prefix = "normal" if stage == "ARM" else "dynamic"
             share, basis, repeat = sale_options(self.params, stage)
             repeat = bool(repeat and share < 100)
+            position = dict(position)
+            observe_arm_repeat(position, price=current, entry=entry, arm_pct=self.params.normal_arm_pct)
+            count = int(position.get(prefix + ("_alert_count" if policy == "ALERT" else "_protection_count"), 0) or 0)
+            if policy == "AUTO" and position.get(prefix + "_protection_done"):
+                count = max(1, count)
+            arm_round = stage == "ARM" and count > 0
+            round_peak_price = float(position.get(arm_repeat_peak_key(policy), 0) or 0) if arm_round else 0.0
             level = protect_level(
                 entry,
                 protection_peak,
                 self.params.normal_arm_pct,
                 self.params.normal_giveback_pct,
-                dynamic_enabled=self.params.normal_dynamic_enabled,
+                dynamic_enabled=self.params.normal_dynamic_enabled and not arm_round,
                 sl_price=sl_price,
                 atr_pct=atr_pct,
                 atr_multiplier=self.params.normal_atr_multiplier,
@@ -1393,9 +1518,12 @@ class StaticRule:
                 retention_until_pct=self.params.normal_retention_until_pct,
                 retention_enabled=self.params.normal_retention_enabled,
                 retention_until_enabled=self.params.normal_retention_until_enabled,
-                previous_trigger_price=(dynamic_floor_previous(position, self.params.normal_retention_pct)
+                previous_trigger_price=(0.0 if arm_round else dynamic_floor_previous(position, self.params.normal_retention_pct)
                                         if stage == "DYN" else float(position.get("normal_trigger_price", 0.0) or 0.0)),
             )
+            if arm_round:
+                level = arm_repeat_level(level, position, policy=policy, repeat=repeat,
+                                         entry_price=entry, step_pct=self.params.normal_giveback_pct)
             details.update(
                 normal_policy=policy,
                 arm_policy=self.params.normal_policy,
@@ -1416,11 +1544,18 @@ class StaticRule:
                 normal_retention_enabled=self.params.normal_retention_enabled,
                 normal_retention_until_enabled=self.params.normal_retention_until_enabled,
                 normal_repeat_enabled=repeat,
-                normal_mfe_pct=level.mfe_pct,
-                normal_peak_price=level.peak_price,
+                normal_mfe_pct=protection_peak,
+                normal_repeat_round=arm_round,
+                normal_repeat_peak_price=round_peak_price,
+                normal_repeat_arm_pct=self.params.normal_arm_pct,
+                normal_repeat_below_arm_enabled=self.params.normal_repeat_below_arm_enabled,
+                normal_trail_basis="PROFIT_POINTS" if stage == "ARM" else "PRICE_PERCENT",
+                normal_peak_price=entry * (1 + protection_peak / 100),
+                normal_trail_peak_price=level.peak_price,
                 normal_effective_trail_pct=level.effective_trail_pct,
                 normal_trigger_price=level.trigger_price,
                 normal_protected_profit_pct=level.trigger_profit_pct,
+                dynamic_start_active=stage == "DYN" and level.active,
             )
             count_key = prefix + ("_alert_count" if policy == "ALERT" else "_protection_count")
             last_key = prefix + ("_last_alert_peak_pct" if policy == "ALERT" else "_last_trigger_peak_pct")
@@ -1428,24 +1563,33 @@ class StaticRule:
             if policy == "AUTO" and bool(position.get(prefix + "_protection_done")):
                 count = max(1, count)
             last_trigger_peak = max(0.0, float(position.get(last_key, 0.0) or 0.0))
-            rearm_mfe = (
-                protect_rearm_mfe(last_trigger_peak, self.params.normal_giveback_pct)
-                if count > 0 and repeat else 0.0
-            )
+            rearm_mfe = ((self.params.normal_arm_pct if stage == "ARM" else
+                          protect_rearm_mfe(last_trigger_peak, self.params.normal_giveback_pct))
+                         if count > 0 and repeat else 0.0)
             details.update(
                 normal_event_count=count,
                 normal_last_trigger_peak_pct=last_trigger_peak,
                 normal_rearm_mfe_pct=rearm_mfe,
             )
+            step_pct = self.params.normal_giveback_pct
+            repeat_level = repeat_trigger_price(
+                position, stage=stage, policy=policy, repeat=repeat,
+                level=level.trigger_price, step_pct=step_pct, entry_price=entry,
+            )
+            details.update(normal_repeat_step_pct=step_pct, normal_next_trigger_price=repeat_level)
             eligible = level.active
             state = level.state
             if count > 0 and not repeat:
                 eligible = False
                 state = "ALERT" if policy == "ALERT" else "DONE"
             elif count > 0 and not repeat_ready(position, stage=stage, policy=policy, repeat=repeat,
-                                               price=current, level=level.trigger_price):
+                                               price=current, level=level.trigger_price, step_pct=step_pct, entry_price=entry):
                 eligible = False
                 state = "REARM"
+            if arm_round and not self.params.normal_repeat_below_arm_enabled and current + 1e-9 < entry * (1 + self.params.normal_arm_pct / 100):
+                eligible = False
+                state = "REARM"
+                details["normal_repeat_profit_blocked"] = True
             details["normal_state"] = state
 
             # Arming and triggering stay separate observations.  Live ticks do
@@ -1462,7 +1606,7 @@ class StaticRule:
                         scope="POSITION_MANAGEMENT",
                     )
 
-            if eligible and current > 0 and current <= level.trigger_price + 1e-9:
+            if eligible and current > entry and current <= level.trigger_price + 1e-9:
                 if "trade_quantity" in position and float(position.get("trade_quantity", 0) or 0) < 100:
                     details.update(normal_state="WAITING_SETTLEMENT",
                                    protection_waiting_event="NORMAL_PROTECTION" if stage == "ARM" else "DYNAMIC_PROTECTION")
@@ -1471,12 +1615,19 @@ class StaticRule:
                         market_state=market_state, details=details, scope="POSITION_MANAGEMENT",
                     )
                 details["normal_trigger_peak_pct"] = level.mfe_pct
-                details["normal_rearm_after_pct"] = protect_rearm_mfe(
-                    level.mfe_pct, self.params.normal_giveback_pct,
-                )
+                details["normal_rearm_after_pct"] = (self.params.normal_arm_pct if stage == "ARM" else
+                    protect_rearm_mfe(level.mfe_pct, self.params.normal_giveback_pct))
                 if policy == "ALERT":
                     details["normal_state"] = "ALERT"
                     details["protect_occurrence"] = f"{symbol}|{position.get('trade_id', '')}|{stage}|{count + 1}"
+                    details["protect_step"] = {
+                        "number": count + 1, "price": current, "level": repeat_level,
+                        "previous_price": float(position.get(prefix + "_last_alert_price", 0) or 0),
+                        "step_pct": step_pct, "repeat": repeat,
+                        "round_peak_price": round_peak_price, "arm_pct": self.params.normal_arm_pct,
+                        "entry_price": entry,
+                        "below_arm_enabled": self.params.normal_repeat_below_arm_enabled,
+                    }
                     return StrategyDecision(
                         "WAIT", symbol, "PROTECT_ALERT", event="PROTECT_ALERT",
                         signal=signal, market_state=market_state, details=details,

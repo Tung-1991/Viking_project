@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 import customtkinter as ctk
 
-from ..config import AppSettings, account_root, load_settings, save_settings
+from ..config import AppSettings, account_root, load_settings, save_settings, trading_priority_symbols
 from ..branding import APP_NAME, window_title
 from ..dashboard.windows import FONT_KEY, FONT_VALUE, PALETTE, StableTabview, _HoverHint, _window
 from .business import StaticRuleParameters
@@ -191,6 +191,8 @@ class RuleSettingsPopup:
         if attributes is not None:
             self.tabs.set("NGHIỆP VỤ")
             self.phase_tabs.set(next(iter(self.phase_tabs._tab_dict)))
+            from ..dashboard.display import sync_window_display
+            sync_window_display(self.top, showing=True)
             # Restore visibility last, after input and normal window chrome.
             for key in ("-toolwindow", "-disabled", "-alpha"):
                 self.top.attributes(key, attributes[key])
@@ -586,8 +588,9 @@ class RuleSettingsPopup:
         self.buy_ema_memory_group.pack(fill="x", padx=8, pady=(3, 5))
         self.buy_ema_memory_group._viking_compact = True
         memory_hint = (
-            "VA: giữ lần cắt tới khi dùng.\n"
-            "X PHIÊN: giữ tối đa X phiên, tính cả phiên cắt.\n"
+            "VA không dùng lịch sử: đang trên mà chưa có lần cắt thì chờ xuống rồi lên.\n"
+            "X PHIÊN dùng lịch sử: đang trên và có cắt lên hợp lệ trong X phiên thì đạt.\n"
+            "Đang dưới/bằng: ở cả hai mode đều chờ cắt lên.\n"
             "Mỗi lần cắt chỉ dùng để BUY một lần."
         )
         self.buy_signal_require_ema_cross = self._switch(
@@ -614,8 +617,10 @@ class RuleSettingsPopup:
             font=("Segoe UI", 11), width=105, switch_width=34, switch_height=18)
         self.buy_ema_va_lookback_switch.grid(row=1, column=0, sticky="w", pady=(4, 0))
         _HoverHint(self.buy_ema_va_lookback_switch,
-                   "BẬT: quét X phiên trước lúc thêm mã, bằng giá đóng từng phút.\n"
-                   "TẮT: chỉ theo dõi từ lúc thêm mã.")
+                   "BẬT: VA dùng cả lần cắt được xác minh trong X phiên gần nhất.\n"
+                   "X tính cả hôm nay khi đã mở phiên: X=2 là lùi một phiên trước; preset VA bật mức này.\n"
+                   "TẮT: VA chỉ dùng lần cắt theo dõi từ lúc thêm mã.\n"
+                   "Lịch sử X phiên trên P2 luôn được tải để xem, không phụ thuộc công tắc này.")
         ctk.CTkLabel(memory_row, text="X", font=("Segoe UI", 11),
                      text_color=self.TEXT, anchor="w").grid(row=1, column=1, sticky="e", padx=(8, 4), pady=(4, 0))
         self.buy_ema_cross_sessions = ctk.CTkEntry(
@@ -624,14 +629,14 @@ class RuleSettingsPopup:
         self.buy_ema_cross_sessions.insert(0, str(self.params.buy_ema_cross_sessions))
         self.buy_ema_cross_sessions.grid(row=1, column=2, pady=(4, 0))
         _HoverHint(self.buy_ema_cross_sessions,
-                   "VA + QUÉT: số phiên nhìn lại.\n"
+                   "P2 luôn tải X phiên gần nhất; mặc định X=3, gồm phiên hiện tại khi đã mở, bỏ ngày nghỉ.\n"
+                   "VA + QUÉT: số phiên nhìn lại để dùng tín hiệu.\n"
                    "X PHIÊN: số phiên nhìn lại và thời hạn lần cắt.\n"
-                   "Số CẮT: 0P chỉ hôm nay; XP cộng X phiên trước.")
+                   "Tải lịch sử để xem không tự bật điều kiện BUY.")
         def refresh_memory_field(*_args):
             va = self.buy_ema_cross_mode.get() == "∞ VA"
             self.buy_ema_va_lookback_switch.configure(state="normal" if va else "disabled")
-            self.buy_ema_cross_sessions.configure(
-                state="normal" if not va or self.buy_ema_va_lookback_enabled.get() else "disabled")
+            self.buy_ema_cross_sessions.configure(state="normal")
         self.buy_ema_cross_mode.trace_add("write", refresh_memory_field)
         self.buy_ema_va_lookback_enabled.trace_add("write", refresh_memory_field)
         refresh_memory_field()
@@ -733,11 +738,13 @@ class RuleSettingsPopup:
 
         capital = self._card(body, "VỐN", "Exposure ở Phase 1 vẫn là trần tổng danh mục. Nhóm này giới hạn số position và cách tái sử dụng vốn theo mã.", 1, 0)
         self.max_positions = self._field(capital, "Tối đa mã BOT", self.params.max_positions,
-            "Tổng số mã BOT, gồm vị thế và BUY đang chờ. Priority giữ slot bên trong tổng này.\n"
+            "Tổng số mã BOT, gồm vị thế và BUY đang chờ. Priority Bật giữ slot; Alert không giữ slot mới.\n"
             "Ví dụ tối đa 5, có 2 Priority → mã thường dùng tối đa 3 slot. MANUAL không chiếm slot BOT.")
         self.no_compound = self._switch(
             capital, "KHÔNG COMPOUND", self.params.no_compound_enabled,
-            "ON: vốn 100, lời thành 108 thì lần sau tối đa 100; lỗ còn 97 thì lần sau tối đa 97. OFF: chia lại theo NAV.",
+            "VỐN RIÊNG ON: luôn theo hạn mức đã đặt; cap 7 triệu, bán được 9 triệu vẫn tối đa 7 triệu. "
+            "Mua ít ở lượt trước không làm giảm cap; lãi/lỗ thay đổi tiền khả dụng. "
+            "Không có cap riêng: ON giữ vốn gốc, lỗ làm giảm vốn; OFF chia lại theo NAV.",
         )
         self.force_min_lot = self._switch(
             capital, "AUTO 100 CP", self.params.force_min_lot_enabled,
@@ -828,8 +835,8 @@ class RuleSettingsPopup:
         # The SL/TP and PROTECT headers already describe the page.
         # Avoid a third banner that pushes the useful controls below the fold.
         take = self._card(
-            body, "SL / TP · BÁN 100%",
-            "Cả hai đều bán sạch vị thế. SL của BOT có thể bật/tắt ở tab THỰC THI và được lưu theo từng trade; TP chỉ chạy khi trade có gắn TP.",
+            body, "SL / TP · THOÁT VỊ THẾ",
+            "SL bán hết. TP bán theo tỷ lệ GỐC riêng, một lượt đã khớp mỗi trade; phần còn lại tiếp tục theo ARM/E/SL. TP chỉ chạy khi trade có gắn TP.",
             1, 0, span=2,
         )
         limits = ctk.CTkFrame(take, fg_color="transparent")
@@ -846,17 +853,21 @@ class RuleSettingsPopup:
         )
         self.reentry_sl = self._field(
             limit_cells[1], "SL vào lại (%)", self.params.reentry_sl_pct,
-            "Mặc định -2.5%, áp dụng cho lần vào lại sau một lệnh LOSS của cùng chu kỳ.",
+            "Áp dụng mức này cho lần vào lại sau một lệnh LOSS của cùng chu kỳ. Preset VA: -2,8%.",
         )
         self.take_profit = self._field(
             limit_cells[2], "TP (%)", self.params.take_profit_pct,
             "Mặc định +7% tính từ giá vốn. Đặt 0 để tắt hẳn.",
         )
+        self.take_profit_sell = self._field(
+            limit_cells[2], "Bán TP (% GỐC)", self.params.take_profit_sell_pct,
+            "% tổng CP mua đã khớp, làm tròn lô; 100% bán hết phần còn lại. Một lượt TP đã khớp mỗi trade. RECHECK bỏ TP chưa gửi khi giá dưới ngưỡng.",
+        )
 
         self.protect_card = self._card(
             body, "PROTECT · BẢO VỆ & THOÁT",
             "Ba cách bảo vệ nằm cùng khung: sau ARM, Dynamic trước ARM, và tín hiệu E.\n"
-            "ARM, DYNAMIC và E có AUTO/ALERT riêng. E AUTO bán hết, không đợi ARM.\n"
+            "ARM, DYNAMIC và E có AUTO/ALERT và tỷ lệ bán riêng. E không đợi ARM.\n"
             "Công tắc E/M của từng vị thế quyết định có dùng PROTECT/E hay không.",
             2, 0, span=2,
         )
@@ -866,8 +877,8 @@ class RuleSettingsPopup:
         self.exit_left_column = groups
         normal = self._card(
             groups, "SAU ARM",
-            "Đạt mức lãi ARM → theo dõi đỉnh → giá lùi TRAIL% từ đỉnh thì chạm PROTECT.\n"
-            "Mua 100; ARM 7%; đỉnh 110; TRAIL 2,5% → chạm mức 107,25. MFE là lãi đỉnh từng đạt.",
+            "Đạt ARM → theo đỉnh lãi → trừ số điểm % LÙI LÃI để chốt.\n"
+            "Ví dụ đỉnh lãi +10%, lùi 2,8 điểm % → mốc +7,2%. MFE giữ đỉnh cả lượt.",
             0, 0,
         )
         self.protect_trail_card = normal
@@ -889,22 +900,30 @@ class RuleSettingsPopup:
         ).pack(side="right", padx=(0, 6))
         self.normal_arm = self._field(normal, "ARM (%)", self.params.normal_arm_pct,
             "MFE ≥ ARM mới bật bảo vệ sau ARM. Mua 100, ARM 7% → từng lên ít nhất 107; không bán ngay tại 107.")
-        self.normal_giveback = self._field(normal, "Lùi đỉnh (%)", self.params.normal_giveback_pct,
-            "TRAIL: giảm X% từ giá đỉnh → chạm PROTECT.\nĐỉnh 110, lùi 2,5% → 107,25; không trừ từ giá mua.")
+        self.normal_giveback = self._field(normal, "Lùi lãi (điểm %)", self.params.normal_giveback_pct,
+            "ARM trừ thẳng mức lãi: đỉnh +10%, lùi 2,8 điểm % → bán ở +7,2%.\n"
+            "REPEAT giảm tiếp từng bậc; đỉnh mới nâng lại mốc. DYNAMIC giữ phép tính riêng.")
         self.normal_sell = self._field(
             normal, "KL bán (%)", self.params.normal_sell_pct,
-            "GỐC: % KL đã mua khớp. CÒN LẠI: % KL chưa bán. Làm tròn lô 100, giới hạn theo cổ bán được. E/SL/TP bán 100%.",
+            "GỐC: % KL đã mua khớp. CÒN LẠI: % KL chưa bán. Làm tròn lô 100, tối thiểu 1 lô; không vượt cổ đang giữ. Chỉ bán khi giá còn trên vốn. SL bán hết; TP có tỷ lệ riêng.",
         )
         self.normal_sell_basis = tk.StringVar(value="GỐC" if self.params.normal_sell_basis == "ORIGINAL" else "CÒN LẠI")
         ctk.CTkSegmentedButton(normal, values=["GỐC", "CÒN LẠI"], variable=self.normal_sell_basis,
                               selected_color=self.BLUE).pack(fill="x", padx=12, pady=4)
         self.normal_repeat = self._switch(
             normal, "LẶP BÁN", self.params.normal_repeat_enabled,
-            "ON: chạm lại mức hoặc giảm tiếp đạt điều kiện → bán thêm theo %.\n"
-            "Giá đứng im không bán lặp; chờ lệnh trước kết thúc. OFF: bán một lần. Không áp dụng E/SL/TP.",
+            "ON: giảm thêm đủ số điểm % lãi hoặc chạm mốc theo đỉnh mới thì bán tiếp.\n"
+            "Ví dụ lãi +10% → +7,2% → +4,4% với bước 2,8. LẶP DƯỚI ARM OFF chặn bậc +4,4% nếu ARM +4,5%.\n"
+            "Chờ lệnh trước kết thúc. OFF: bán một lần. Không áp dụng E/SL/TP.",
         )
         self.repeat_switch = next(child for child in self.normal_repeat._viking_row.winfo_children()
                                   if isinstance(child, ctk.CTkSwitch))
+        self.normal_repeat_below_arm = self._switch(
+            normal, "LẶP DƯỚI ARM", self.params.normal_repeat_below_arm_enabled,
+            "OFF mặc định: điểm bán LẶP phải còn lãi ít nhất bằng ARM đang đặt (VA +4,5%).\n"
+            "ON: cho bán lặp dưới ARM, nhưng giá vẫn phải cao hơn vốn trước phí/thuế.\n"
+            "Chỉ áp dụng lần bán lặp ARM; không đổi lần bán đầu, DYNAMIC, E hoặc SL.",
+        )
         ctk.CTkLabel(normal, text="Đạt ARM → theo đỉnh → chạm mức.\nKL / LẶP riêng cho sau ARM.",
                     font=("Segoe UI", 11), text_color=self.MUTED, justify="left", anchor="w",
                     wraplength=230).pack(fill="x", padx=12, pady=(0, 4))
@@ -995,8 +1014,9 @@ class RuleSettingsPopup:
         self.dynamic_sell.master.pack_configure(padx=6, pady=(4, 2))
         self.dynamic_sell_basis = tk.StringVar(value="GỐC" if self.params.dynamic_sell_basis == "ORIGINAL" else "CÒN LẠI")
         self.dynamic_repeat = self._switch(sale, "LẶP", self.params.dynamic_repeat_enabled,
-            "ON: chạm lại mức hoặc giảm tiếp đạt điều kiện → bán thêm theo %.\n"
-            "Giá đứng im không bán lặp; chờ lệnh trước kết thúc. OFF: bán một lần.")
+            "ON: sau lần bán trước, giá phải giảm thêm đủ tỷ lệ LÙI ĐỈNH của ARM mới bán tiếp.\n"
+            "Ví dụ 2,8%: bán tại 100 → lượt tiếp theo ≤ 97,2. Hồi rồi chạm lại không đủ.\n"
+            "Chờ lệnh trước kết thúc. OFF: bán một lần. DYNAMIC vẫn giữ % bán và cơ sở KL riêng.")
         repeat_row = self.dynamic_repeat._viking_row
         repeat_row.pack_configure(padx=6, pady=(2, 4))
         self.dynamic_repeat_switch = next(child for child in repeat_row.winfo_children()
@@ -1012,13 +1032,23 @@ class RuleSettingsPopup:
         )
         self.dynamic_sell_basis_selector.grid(row=0, column=0, sticky="ew")
         indicator = self._card(
-            groups, "E · BÁN 100%",
-            "OFF nằm ở công tắc E/M của từng trade. Khi E được bật: ALERT chỉ ghi nhận; AUTO bán toàn bộ phần còn lại. "
+            groups, "E",
+            "OFF nằm ở công tắc E/M của từng trade. Khi E được bật: ALERT chỉ ghi nhận; AUTO bán theo tỷ lệ GỐC/CÒN LẠI đã chọn. "
             "EMA SELL chỉnh riêng tại đây; chu kỳ RSI hiện dùng chung với BUY. "
             "E độc lập với ARM và KL bán của PROTECT. Lưu áp dụng cho tài khoản đang chọn, kể cả vị thế đang mở.",
             0, 2,
         )
         self.exit_card = indicator
+        e_header = indicator._viking_header
+        e_header.pack_configure(padx=10)
+        ctk.CTkLabel(e_header, text="BÁN (%)", font=("Segoe UI", 11, "bold"),
+                     text_color=self.TITLE).pack(side="left", padx=(8, 4))
+        self.indicator_exit_sell = ctk.CTkEntry(e_header, width=54, height=28, font=("Segoe UI", 12))
+        self.indicator_exit_sell.insert(0, str(self.params.indicator_exit_sell_pct).removesuffix(".0"))
+        self.indicator_exit_sell.pack(side="left")
+        _HoverHint(self.indicator_exit_sell,
+                   "Trên 0 đến 100% theo GỐC/CÒN LẠI, mặc định 100%. Làm tròn lô 100, tối thiểu 1 lô. "
+                   "Mỗi đợt E chỉ bán một lần; LẶP ON phải hết điều kiện rồi xuất hiện E mới mới bán tiếp.")
         for card in (normal, dynamic_box, indicator):
             card.grid_configure(padx=4, pady=4)
         indicator_policy_row = ctk.CTkFrame(indicator, fg_color="transparent")
@@ -1038,12 +1068,13 @@ class RuleSettingsPopup:
         self._hint_icon(
             indicator_policy_row,
             "ALERT: E vẫn đọc EMA SELL + RSI nhưng không đặt lệnh. Muốn gửi tin, bật E · EXIT ALERT trong TELEGRAM. "
-            "AUTO: E bán 100% phần còn lại, độc lập với ARM của PROTECT. "
+            "AUTO: E bán theo tỷ lệ ở tiêu đề, độc lập với ARM của PROTECT. "
             "Công tắc THỰC THI chỉ chọn E mặc định cho trade BOT mới; trade đang giữ chỉnh E/M riêng.",
         ).pack(side="right", padx=(0, 6))
         self.sell_ema_fast = self._field(
             indicator, "EMA nhanh", self.params.sell_ema_fast,
-            "E chính: EMA nhanh cắt xuống EMA chậm. Tách biệt EMA BUY ở Phase 2.",
+            "E mặc định: EMA nhanh dưới EMA chậm thì thoát; còn dưới thì còn hiệu lực. "
+            "Bật E CŨ để chỉ nhận lần cắt xuống mới. Tách biệt EMA BUY ở Phase 2.",
         )
         self.sell_ema_slow = self._field(
             indicator, "EMA chậm", self.params.sell_ema_slow,
@@ -1065,9 +1096,40 @@ class RuleSettingsPopup:
                 text_color=self.TEXT,
             ).pack(side="left", padx=(0, 12))
 
-        ctk.CTkLabel(indicator, text="AUTO bán 100% · ALERT chỉ báo.\nE không chờ ARM của PROTECT.",
-                    font=("Segoe UI", 11), text_color=self.MUTED, justify="left", anchor="w",
-                    wraplength=230).pack(fill="x", padx=12, pady=(0, 4))
+        self.sell_signal_require_ema_cross = self._switch(
+            indicator, "E CŨ", self.params.sell_signal_require_ema_cross,
+            "OFF (mặc định, E mới): EMA SELL nhanh dưới chậm là còn điều kiện thoát; "
+            "cổ về vẫn dưới thì bán.\n"
+            "ON (E cũ): chỉ nhận lúc EMA nhanh từ trên/ngang cắt xuống dưới EMA chậm. "
+            "Với RECHECK, yêu cầu chưa gửi có thể bị hủy ở lần kiểm tra tiếp theo; "
+            "cổ về khi EMA vẫn dưới phải đợi lần cắt xuống mới.\n"
+            "Chỉ áp dụng khi EMA của E bật; không đổi BUY, RSI SELL, AUTO/ALERT hoặc KEEP/RECHECK.",
+        )
+
+        e_sale = ctk.CTkFrame(indicator, fg_color="transparent", width=200, height=26)
+        e_sale.pack(fill="x", padx=12, pady=(0, 4))
+        e_sale.grid_propagate(False)
+        e_sale.grid_columnconfigure(0, weight=1)
+        self.indicator_exit_sell_basis = tk.StringVar(
+            value="GỐC" if self.params.indicator_exit_sell_basis == "ORIGINAL" else "CÒN LẠI")
+        self.indicator_exit_basis_selector = ctk.CTkSegmentedButton(
+            e_sale, values=["GỐC", "CÒN LẠI"], variable=self.indicator_exit_sell_basis,
+            selected_color=self.BLUE, height=26, width=136,
+            font=("Segoe UI", 10), dynamic_resizing=False)
+        self.indicator_exit_basis_selector.grid(row=0, column=0, sticky="ew")
+        self.indicator_exit_repeat = tk.BooleanVar(value=self.params.indicator_exit_repeat_enabled)
+        self.indicator_exit_repeat_switch = ctk.CTkSwitch(
+            e_sale, text="LẶP", variable=self.indicator_exit_repeat, width=60, height=26,
+            switch_width=26, switch_height=16, font=("Segoe UI", 10),
+            text_color=self.TEXT, progress_color=self.BLUE)
+        self.indicator_exit_repeat_switch.grid(row=0, column=1, sticky="e")
+        _HoverHint(e_sale,
+                   "GỐC: % tổng CP mua đã khớp của trade. CÒN LẠI: % CP chưa bán, mặc định. "
+                   "100% bán hết phần còn lại ở cả hai cách. E không chờ ARM, không yêu cầu đang lãi.")
+        _HoverHint(self.indicator_exit_repeat_switch,
+                   "ON (mặc định): bán tiếp khi điều kiện E đã hết rồi xuất hiện đợt mới. "
+                   "OFF: chỉ một lượt E đã khớp trong toàn trade. Lệnh khớp từng phần vẫn được hoàn tất; "
+                   "hủy chưa khớp không tiêu lượt. Không dùng bước giảm giá 2,8% của ARM.")
 
 
     def _refresh_realtime_interval_state(self) -> None:
@@ -1147,8 +1209,8 @@ class RuleSettingsPopup:
             "TP": self._switch(
                 bot_em, "TP",
                 "TP" in enabled_modes,
-                "Mặc định OFF. Lãi chạm mức Chốt lời thì bán sạch vị thế ngay; "
-                "chạy được cả khi ba tactic kia đều tắt.",
+                "Mặc định OFF; preset VA ON. Lãi chạm TP thì bán theo ô Bán TP (% GỐC), một lượt đã khớp mỗi trade. "
+                "Chạy độc lập với ARM/E; chờ cổ về theo RECHECK/KEEP.",
             ),
             "NORMAL": self._switch(
                 bot_em, "PROTECT", "NORMAL" in enabled_modes,
@@ -1157,7 +1219,7 @@ class RuleSettingsPopup:
             "IND_EXIT": self._switch(
                 bot_em, "E · EXIT SELL", "IND_EXIT" in enabled_modes,
                 "OFF: bỏ E khỏi trade BOT mới. ON: E chạy theo MODE ALERT/AUTO trong tab E/M; "
-                "ALERT không đặt lệnh, AUTO bán 100% phần còn lại.",
+                "ALERT không đặt lệnh, AUTO bán theo tỷ lệ E trên cổ còn lại.",
             ),
         }
 
@@ -1245,14 +1307,20 @@ class RuleSettingsPopup:
             retain = get(self.normal_retention_pct) if self.normal_retention_enabled.get() else "OFF"
             cutoff = f"{get(self.normal_retention_until_pct)}%" if self.normal_retention_until_enabled.get() else "ARM"
             dynamic = f"\nATR ×{start}/{trail} · giữ {retain + '%' if retain != 'OFF' else retain} tới {cutoff}"
+        exit_ema = "EMA OFF"
+        if self.sell_signal_ema.get():
+            exit_mode = "CẮT" if self.sell_signal_require_ema_cross.get() else "DƯỚI"
+            exit_ema = f"EMA {get(self.sell_ema_fast)}/{get(self.sell_ema_slow)} {exit_mode}"
         return {
             "SL": f"SL {get(self.initial_sl)}% / vào lại {get(self.reentry_sl)}% · bán 100%",
-            "TP": f"TP +{get(self.take_profit)}% · bán 100%",
+            "TP": f"TP +{get(self.take_profit)}% · bán {get(self.take_profit_sell)}% GỐC · 1 lượt/trade",
             "NORMAL": (f"ARM {self.normal_policy.get()} · ARM {get(self.normal_arm)}% · lùi {get(self.normal_giveback)}%"
-                       f"\nARM {get(self.normal_sell)}% {self.normal_sell_basis.get()} · LẶP {'ON' if self._protect_repeat_enabled() else 'OFF'}"
+                       f"\nARM {get(self.normal_sell)}% {self.normal_sell_basis.get()} · LẶP {'ON' if self._protect_repeat_enabled() else 'OFF'} · DƯỚI ARM {'ON' if self.normal_repeat_below_arm.get() else 'OFF'}"
                        f"\nDYN {self.dynamic_policy.get() if self.normal_dynamic.get() else 'OFF'} {get(self.dynamic_sell)}% {self.dynamic_sell_basis.get()} · LẶP {'ON' if self._protect_repeat_enabled(dynamic=True) else 'OFF'}{dynamic}"),
-            "IND_EXIT": (f"E {self.indicator_exit_policy.get()} · {'bán 100%' if self.indicator_exit_policy.get() == 'AUTO' else 'chỉ báo'}\n"
-                         f"{f'EMA {get(self.sell_ema_fast)}/{get(self.sell_ema_slow)}' if self.sell_signal_ema.get() else 'EMA OFF'} · "
+            "IND_EXIT": (f"E {self.indicator_exit_policy.get()} · "
+                         f"{('bán ' + get(self.indicator_exit_sell) + '% ' + self.indicator_exit_sell_basis.get()) if self.indicator_exit_policy.get() == 'AUTO' else 'chỉ báo'}"
+                         f" · LẶP {'ON' if self.indicator_exit_repeat.get() else 'OFF'}\n"
+                         f"{exit_ema} · "
                          f"{f'RSI{get(self.rsi_period)}' if self.sell_signal_rsi.get() else 'RSI OFF'}"),
         }
 
@@ -1287,15 +1355,17 @@ class RuleSettingsPopup:
         self._saved_execution_flags = {"SL": self.bot_sl_enabled.get(), **{key: value.get() for key, value in self.bot_em_vars.items()}}
         self._preview_traces = []
         variables = [self.normal_policy, self.dynamic_policy, self.indicator_exit_policy, self.normal_dynamic, self.normal_repeat,
+                     self.normal_repeat_below_arm,
                      self.normal_sell_basis, self.dynamic_sell_basis, self.dynamic_repeat,
+                     self.indicator_exit_sell_basis, self.indicator_exit_repeat,
                      self.shared_rsi_period, self.bot_sl_enabled, *self.bot_em_vars.values(),
                      self.normal_atr_activation_enabled, self.normal_atr_trail_enabled,
                      self.normal_retention_enabled, self.normal_retention_until_enabled,
-                     self.sell_signal_ema, self.sell_signal_rsi]
+                     self.sell_signal_ema, self.sell_signal_rsi, self.sell_signal_require_ema_cross]
         for variable in variables:
             self._preview_traces.append((variable, variable.trace_add("write", self._refresh_execution_preview)))
-        for entry in (self.initial_sl, self.reentry_sl, self.take_profit, self.normal_arm, self.normal_giveback,
-                      self.normal_sell, self.dynamic_sell, self.sell_ema_fast, self.sell_ema_slow,
+        for entry in (self.initial_sl, self.reentry_sl, self.take_profit, self.take_profit_sell, self.normal_arm, self.normal_giveback,
+                      self.normal_sell, self.dynamic_sell, self.indicator_exit_sell, self.sell_ema_fast, self.sell_ema_slow,
                       self.normal_atr_activation_multiplier, self.normal_atr_multiplier,
                       self.normal_retention_pct, self.normal_retention_until_pct):
             entry.bind("<KeyRelease>", self._refresh_execution_preview, add="+")
@@ -1472,8 +1542,8 @@ class RuleSettingsPopup:
                 self.buy_confirmation_minutes, "Xác nhận BUY",
             ))
             max_positions = int(self._number(self.max_positions, "Tối đa position"))
-            if max_positions < len(set(self.settings.priority_symbols)):
-                raise ValueError("Tối đa mã BOT phải đủ số mã Priority đã lưu")
+            if max_positions < len(set(trading_priority_symbols(self.settings))):
+                raise ValueError("Tối đa mã BOT phải đủ số mã Priority đang Bật")
             loss_lock = int(self._number(self.loss_lock, "Lỗ liên tiếp"))
             loss_lock_hours = (self.params.loss_lock_hours if self.loss_block.get()
                                else int(self._number(self.loss_lock_hours, "Khóa trong (giờ)")))
@@ -1495,6 +1565,9 @@ class RuleSettingsPopup:
             high_volume = self._nonnegative(self.high_volume, "High Volume")
             low_volume = self._nonnegative(self.low_volume, "Low Volume")
             take_profit = self._nonnegative(self.take_profit, "Chốt lời")
+            take_profit_sell = self._number(self.take_profit_sell, "Tỷ lệ bán TP")
+            if not 0 < take_profit_sell <= 100:
+                raise ValueError("Tỷ lệ bán TP phải lớn hơn 0 và không quá 100%")
             normal_arm = self._nonnegative(self.normal_arm, "Normal kích hoạt")
             normal_giveback = self._nonnegative(self.normal_giveback, "Normal giveback")
             normal_atr_multiplier = self._number(
@@ -1511,6 +1584,9 @@ class RuleSettingsPopup:
             )
             normal_sell = self._nonnegative(self.normal_sell, "Protect bán bao nhiêu")
             dynamic_sell = self._nonnegative(self.dynamic_sell, "Dynamic bán bao nhiêu")
+            indicator_exit_sell = self._number(self.indicator_exit_sell, "E bán bao nhiêu")
+            if not 0 < indicator_exit_sell <= 100:
+                raise ValueError("Tỷ lệ bán E phải lớn hơn 0 và không quá 100%")
             cross_sessions = int(self.buy_ema_cross_sessions.get())
             if not 0 < dynamic_sell <= 100 or not 1 <= cross_sessions <= 250:
                 raise ValueError("Dynamic bán 1–100%; giữ EMA 1–250 phiên")
@@ -1598,6 +1674,7 @@ class RuleSettingsPopup:
             self.params.buy_volume_min_ratio = buy_volume_minimum / 100.0
             self.params.sell_signal_use_ema = bool(self.sell_signal_ema.get())
             self.params.sell_signal_use_rsi = bool(self.sell_signal_rsi.get())
+            self.params.sell_signal_require_ema_cross = bool(self.sell_signal_require_ema_cross.get())
             self.params.indicator_exit_policy = self.indicator_exit_policy.get()
             self.params.buy_confirmation_enabled = bool(self.buy_confirmation_enabled.get())
             self.params.buy_confirmation_minutes = buy_confirmation_minutes
@@ -1620,7 +1697,11 @@ class RuleSettingsPopup:
             self.params.whipsaw_n = whipsaw_n
             self.params.whipsaw_x = whipsaw_x
             self.params.take_profit_pct = take_profit
+            self.params.take_profit_sell_pct = take_profit_sell
             self.params.normal_policy = self.normal_policy.get()
+            self.params.indicator_exit_sell_pct = indicator_exit_sell
+            self.params.indicator_exit_sell_basis = "ORIGINAL" if self.indicator_exit_sell_basis.get() == "GỐC" else "REMAINING"
+            self.params.indicator_exit_repeat_enabled = bool(self.indicator_exit_repeat.get())
             self.params.dynamic_policy = self.dynamic_policy.get()
             self.params.normal_arm_pct = normal_arm
             self.params.normal_giveback_pct = normal_giveback
@@ -1639,6 +1720,7 @@ class RuleSettingsPopup:
             self.params.dynamic_repeat_enabled = bool(self.dynamic_repeat.get())
             self.params.normal_dynamic_enabled = bool(self.normal_dynamic.get())
             self.params.normal_repeat_enabled = bool(self.normal_repeat.get())
+            self.params.normal_repeat_below_arm_enabled = bool(self.normal_repeat_below_arm.get())
             self.params.validate()
             # Activation is per trade. These legacy booleans must never act as
             # an invisible global master after the new UI is saved.

@@ -170,16 +170,35 @@ def bot_slot_state(max_positions: int, priority_symbols: Iterable[str], occupied
             "regular_used": regular_used, "regular_limit": regular_limit, "entry_available": allowed}
 
 
+def uses_no_compound_ledger(
+    symbol: str, *, no_compound_enabled: bool,
+    priority_capital_enabled: bool, priority_symbols: Iterable[str],
+) -> bool:
+    """Fixed Priority caps already prevent profits increasing the BUY allowance.
+
+    A ledger seeded by a previous fill must not shrink that configured cap.
+    Cash, P1, holdings, pending orders and per-entry limits still bound sizing.
+    Keep the legacy ledger for symbols without an explicit fixed envelope.
+    """
+    fixed_cap = priority_capital_enabled and str(symbol).upper() in {
+        str(value).upper() for value in priority_symbols
+    }
+    return bool(no_compound_enabled and not fixed_cap)
+
+
 def priority_capital_budget(
     symbol: str, *, total: float, symbols: Iterable[str], allocations: dict[str, Any],
     budget: float, account_room: float, cash: float, fee_rate: float,
     holding_costs: dict[str, float], pending_costs: dict[str, float],
     pending_cash: float = 0.0,
+    first_come: bool = False,
 ) -> dict[str, Any]:
-    """Fixed Priority envelopes, including fees; unused money is never lent out.
+    """Per-code caps including fees, limited by cash and existing commitments.
 
     Holdings consume acquisition capital, not fluctuating market value. The
-    latter is still checked separately through Phase 1's account_room.
+    latter is still checked separately through Phase 1's account_room. Private
+    Priority codes use cash in arrival order; explicit savings stay reserved.
+    Other codes and the legacy automatic envelopes retain their reservations.
     """
     priority = {str(value).upper() for value in symbols}
     rows = config.normalize_priority_allocations(allocations, priority)
@@ -199,9 +218,17 @@ def priority_capital_budget(
     per_order_limit = limit * use_pct / 100.0
     max_orders = config.priority_max_orders(rows.get(symbol, {}).get("max_orders", 1))
     buy_limit = config.priority_buy_limit(rows.get(symbol, {}))
+    if first_come and symbol in priority:
+        # An unspent BUY allowance is a ceiling, not a cash reservation.
+        # Protect only configured savings/unassigned money, not future buys.
+        reserved = unassigned + sum(
+            max(0.0, limits[value] - max(config.priority_buy_limit(rows.get(value, {})), committed[value]))
+            for value in priority
+        )
     if symbol in priority:
         # Even the current symbol cannot spend its explicit savings.
-        reserved += max(0.0, limit - max(buy_limit, committed[symbol]))
+        if not first_come:
+            reserved += max(0.0, limit - max(buy_limit, committed[symbol]))
         symbol_room = min(per_order_limit, max(0.0, buy_limit - committed[symbol])) / fee_factor
     else:
         symbol_room = max(0.0, budget)
@@ -214,6 +241,7 @@ def priority_capital_budget(
         "committed_vnd": committed.get(symbol, 0.0), "reserved_cash": reserved,
         "holding_cost_vnd": max(0.0, holding_costs.get(symbol, 0.0)),
         "pending_cost_vnd": max(0.0, pending_costs.get(symbol, 0.0)),
+        "first_come": bool(first_come and symbol in priority),
         "reason": "" if allowed > 0 else "PRIORITY_CAPITAL_LIMIT",
     }
 
@@ -228,27 +256,30 @@ def priority_entry_orders(
     Filled IDs survive queue cleanup/restart. Old positions without IDs count
     as at least one entry. A partially filled pending order is counted once.
     """
-    cycle = trades.active_for(symbol, mode)
+    cycles = trades.active_positions(symbol, mode)
+    cycle = cycles[0] if cycles else None
     maximum = config.priority_max_orders(allocations.get(symbol, {}).get("max_orders", 1)) if enabled and symbol in symbols else 1
     intents = [item for item in queue.list_all() if item.symbol == symbol and item.execution_mode == mode]
-    bot_cycle = cycle if cycle and cycle.source == "BOT" else None
-    filled = set(bot_cycle.entry_order_ids) if bot_cycle else set()
+    bot_cycles = [value for value in cycles if value.source == "BOT"]
+    bot_cycle = bot_cycles[0] if bot_cycles else None
+    filled = {entry for value in bot_cycles for entry in value.entry_order_ids}
     if bot_cycle and not filled:
         filled.update(item.id for item in intents if managed_buy(item)
                       and item.trade_id == bot_cycle.id and item.filled_quantity > 0)
-    used = max(len(filled), int(bool(bot_cycle and bot_cycle.entry_quantity > 0)))
+    used = sum(max(len(value.entry_order_ids), 1) for value in bot_cycles)
     pending_buys = [item for item in intents if item.side == "BUY" and item.id != exclude_intent_id
                     and item.status not in {"FILLED", "CANCELLED", "EXPIRED", "FAILED", "REJECTED"}]
     pending = {item.id for item in pending_buys if managed_buy(item)}
     # The legacy marker stands for the original filled order if its old row
     # is still working. Do not count that same partial fill twice.
-    covered = filled | {item.id for item in intents if bot_cycle and managed_buy(item)
-                        and item.trade_id == bot_cycle.id and item.filled_quantity > 0}
+    covered = filled | {item.id for item in intents if managed_buy(item)
+                        and item.trade_id in {value.id for value in bot_cycles} and item.filled_quantity > 0}
     used += len(pending - covered)
     exiting = any(item.side == "SELL" and item.status not in {"FILLED", "CANCELLED", "EXPIRED", "FAILED", "REJECTED"} for item in intents)
     allowed = bool(enabled and symbol in symbols and maximum > 1 and cycle
                    and cycle.source == "BOT" and cycle.open_quantity > 0
-                   and cycle.sold_quantity == 0 and not pending_buys and not exiting and used < maximum)
+                   and all(value.independent_entry or value.sold_quantity == 0 for value in cycles)
+                   and not pending_buys and not exiting and used < maximum)
     return {"entry_orders_used": used, "entry_orders_max": maximum,
             "entry_orders_available": used < maximum, "scale_in_allowed": allowed}
 
@@ -334,6 +365,11 @@ def confirmed_holding_values(positions: list[dict[str, Any]], cycles: Iterable[A
     Consume matching quantities once, by package where known. A holding in a
     different loan package must not hide the missing cash-package holding.
     """
+    cycles = list(cycles)
+    if fee_rate is not None and any(cycle.independent_entry for cycle in cycles
+                                   if cycle.execution_mode == mode and cycle.status == "OPEN"):
+        from .position_book import position_rows
+        positions = position_rows(positions, cycles, mode)
     values: dict[str, float] = {}
     factor = 1.0 + max(0.0, fee_rate or 0.0)
     remaining_lots: dict[tuple[str, str], list[list[float]]] = {}
@@ -385,6 +421,19 @@ def nav_from_balance(balance: dict[str, Any], positions: Iterable[dict[str, Any]
     return explicit if explicit > 0 else cash_from_balance(balance) + stock_value(positions)
 
 class PortfolioContextBuilder:
+    def build_all(self, symbol: str, **options) -> list[dict[str, Any]]:
+        cycles = self.trades.active_positions(symbol, options["execution_mode"])
+        if not cycles:
+            return [self.build(symbol, **options)]
+        portfolios = [self.build(symbol, **options, position_trade_id=cycle.id) for cycle in cycles]
+        # A fresh BUY is independent of all existing exit/price state. Do not
+        # suppress management when MAX has been reached or another leg exits.
+        if any(p.get("entry_orders_available") and p.get("entry_orders_max", 1) > 1 for p in portfolios):
+            entry = self.build(symbol, **options, position_trade_id="")
+            if entry.get("scale_in_allowed"):
+                portfolios.append(entry)
+        return portfolios
+
     def __init__(self, queue: OrderQueue, trades: TradeStateStore, rule_state: RuleStateStore,
                  buy_fee_rate: Callable[[], float] | None = None):
         # Read through a callable so editing the rate in the RULE popup
@@ -405,6 +454,7 @@ class PortfolioContextBuilder:
         exposure: float,
         max_positions: int,
         priority_symbols: Iterable[str] = (),
+        priority_alert_symbols: Iterable[str] = (),
         priority_capital_enabled: bool = False,
         priority_total_capital: float = 0.0,
         priority_allocations: dict[str, Any] | None = None,
@@ -423,9 +473,13 @@ class PortfolioContextBuilder:
         normal_dynamic_policy: str = "AUTO",
         budget_only: bool = False,
         manual_buy: bool = False,
+        fee_rate: float | None = None,
+        position_trade_id: str | None = None,
     ) -> dict[str, Any]:
         symbol = str(symbol or "").upper()
         priority_symbols = tuple(priority_symbols)
+        slot_priority_symbols = set(config.priority_slot_symbols(
+            priority_symbols, priority_alert_symbols, priority_capital_enabled, priority_allocations))
         mode = str(execution_mode or "PAPER").upper()
         rows = [row for row in positions or [] if isinstance(row, dict)]
         nav = nav_from_balance(balance or {}, rows)
@@ -449,7 +503,7 @@ class PortfolioContextBuilder:
             "symbol_pending_buy_count": len(symbol_pending_buys),
             "symbol_pending_buy_quantity": sum(item.remaining_quantity for item in symbol_pending_buys),
         }
-        fee_rate = max(0.0, float(self.buy_fee_rate() or 0.0))
+        fee_rate = max(0.0, float((self.buy_fee_rate() if fee_rate is None else fee_rate) or 0.0))
         for item in pending_buys:
             requested = item.details.get("requested_replace") or {}
             reservation_quantity = max(item.remaining_quantity, int(requested.get("quantity", 0)) - item.filled_quantity) + min(
@@ -478,8 +532,8 @@ class PortfolioContextBuilder:
             max_positions=max_positions,
             current_stock_value=current_value,
             pending_buy_value=pending_value,
-            available_cash=cash,
-            fee_rate=self.buy_fee_rate(),
+            available_cash=max(0.0, cash - pending_cash),
+            fee_rate=fee_rate,
         )
         exposure_room = max(
             0.0,
@@ -487,7 +541,7 @@ class PortfolioContextBuilder:
         )
         minimum_order_room = min(
             exposure_room,
-            cash / (1.0 + max(0.0, float(self.buy_fee_rate() or 0.0))),
+            max(0.0, cash - pending_cash) / (1.0 + fee_rate),
         )
         if manual_buy:
             # A typed MANUAL ticket keeps Priority envelopes, but does not
@@ -499,25 +553,29 @@ class PortfolioContextBuilder:
             holding_costs = confirmed_holding_values(rows, cycles, mode, tick, fee_rate=fee_rate)
             envelope = stock_exposure_limit(nav, exposure) / max(1, max_positions) * (1.0 + fee_rate)
             allocations = (priority_allocations or {}) if priority_capital_enabled else {
-                value: {"limit_vnd": envelope, "use_pct": 100.0} for value in priority_symbols}
-            total = priority_total_capital if priority_capital_enabled else envelope * len(priority_symbols)
+                value: {"limit_vnd": envelope, "use_pct": 100.0} for value in slot_priority_symbols}
+            total = priority_total_capital if priority_capital_enabled else envelope * len(slot_priority_symbols)
             priority_capital = priority_capital_budget(
-                symbol, total=total, symbols=priority_symbols,
+                symbol, total=total, symbols=priority_symbols if priority_capital_enabled else slot_priority_symbols,
                 allocations=allocations, budget=budget,
                 account_room=minimum_order_room, cash=cash, fee_rate=fee_rate,
                 holding_costs=holding_costs, pending_costs=pending_costs, pending_cash=pending_cash,
+                first_come=priority_capital_enabled,
             )
             budget = priority_capital["budget"]
             minimum_order_room = priority_capital["minimum_room"]
         no_compound_limited = False
-        if no_compound_enabled and not manual_buy:
+        if not manual_buy and uses_no_compound_ledger(
+            symbol, no_compound_enabled=no_compound_enabled,
+            priority_capital_enabled=priority_capital_enabled, priority_symbols=priority_symbols,
+        ):
             before_no_compound = budget
             budget = self.trades.capital_available(symbol, mode, budget)
             no_compound_limited = budget < before_no_compound
             minimum_order_room = min(
                 minimum_order_room,
                 self.trades.capital_available(symbol, mode, float("inf"))
-                / (1.0 + max(0.0, float(self.buy_fee_rate() or 0.0))),
+                / (1.0 + fee_rate),
             )
         entry_orders = priority_entry_orders(
             symbol, mode, self.trades, self.queue, priority_capital_enabled,
@@ -555,17 +613,19 @@ class PortfolioContextBuilder:
         }
         priority_set = {
             str(value or "").strip().upper()
-            for value in priority_symbols
+            for value in slot_priority_symbols
             if str(value or "").strip()
         }
-        active_trade = self.trades.active_for(symbol, mode)
+        active_trade = (self.trades.get(position_trade_id) if position_trade_id else
+                        self.trades.active_for(symbol, mode) if position_trade_id is None else None)
         overrides = active_trade.exit_rule_overrides if active_trade else {}
         normal_t2_reset_enabled = bool(normal_t2_reset_enabled and
             overrides.get("normal_dynamic_enabled", normal_dynamic_enabled) and
             overrides.get("dynamic_policy", normal_dynamic_policy) == "AUTO")
         if active_trade and active_trade.loan_package_id:
             matching_rows = [row for row in matching_rows if str(row.get("loanPackageId", "")) == active_trade.loan_package_id]
-        if active_trade and sum(position_quantity(row) for row in matching_rows) < active_trade.open_quantity:
+        if sum(position_quantity(row) for row in matching_rows) < sum(
+                cycle.open_quantity for cycle in self.trades.active_positions(symbol, mode)):
             # A lagging/incomplete position snapshot must not authorize an add.
             entry_orders["scale_in_allowed"] = False
         active_loss_streak = self.trades.active_loss_streak(
@@ -583,6 +643,7 @@ class PortfolioContextBuilder:
             slots["entry_available"] = (len(priority_set) <= max_positions and
                                        len(bot_open_symbols | {item.symbol for item in bot_pending_buys}) <= max_positions)
         context: dict[str, Any] = {
+            "whipsaw_reset": self.rule_state.whipsaw_reset(symbol, mode),
             "nav": nav,
             "available_cash": cash,
             "current_stock_value": current_value,
@@ -591,7 +652,7 @@ class PortfolioContextBuilder:
             "order_budget": budget,
             **pending_summary,
             "minimum_order_room": minimum_order_room,
-            "buy_fee_rate": max(0.0, float(self.buy_fee_rate() or 0.0)),
+            "buy_fee_rate": fee_rate,
             # max_positions is a BOT quota. MANUAL/EXTERNAL holdings still
             # consume cash/exposure above, but never consume a BOT slot.
             "open_positions": slots["used"],
@@ -613,6 +674,12 @@ class PortfolioContextBuilder:
         if action:
             context["corporate_action"] = action
             context["corporate_action_blocked"] = bool(action.get("blocks_entry", False))
+        if position_trade_id == "":
+            return context
+        if active_trade and (active_trade.independent_entry or len(self.trades.active_positions(symbol, mode)) > 1):
+            from .position_book import position_rows
+            projected = position_rows(rows, cycles, mode, working_dates=working_dates, orders=self.queue.list_all())
+            matching_rows = [row for row in projected if row.get("tradeId") == active_trade.id]
         if not matching_rows:
             return context
         broker_quantity = sum(position_quantity(row) for row in matching_rows)
@@ -661,7 +728,8 @@ class PortfolioContextBuilder:
             )
         current_net_pnl = realized_net + unrealized - estimated_exit_cost
         fully_sellable = available_to_sell(matching_rows, symbol) >= quantity > 0
-        analysis_price_available = not (tick.get("frozen") or tick.get("stale")
+        analysis_price_available = not (any(row.get("_broker_shortfall") for row in matching_rows)
+            or tick.get("frozen") or tick.get("stale")
             or tick.get("price_source") == "EXPECTED"
             or (tick.get("boardId") is not None and tick["boardId"] != "G1"))
         metrics = self.rule_state.update_position_metrics(
@@ -673,7 +741,7 @@ class PortfolioContextBuilder:
             t2_dynamic_enabled=normal_t2_reset_enabled,
             sellable=fully_sellable,
             normal_arm_pct=normal_arm_pct,
-            entry_avg_price=avg_price if entry_orders["entry_orders_max"] > 1 else 0.0,
+            entry_avg_price=avg_price if (active_trade and active_trade.independent_entry or entry_orders["entry_orders_max"] > 1) else 0.0,
             entry_notional_vnd=(active_trade.buy_notional if active_trade else avg_price * broker_quantity * 1000.0),
             market_data_policy=(MATCHED_DATA_POLICY if tick.get("market_data_policy") == MATCHED_DATA_POLICY
                                 and tick.get("boardId") == "G1" and tick.get("price_source") == "MATCH" else ""),
@@ -707,12 +775,15 @@ class PortfolioContextBuilder:
             "tp_mode": str(active_trade.tp_mode) if active_trade else "NONE",
             "tp_value": float(active_trade.tp_value) if active_trade else 0.0,
             "em_modes": list(active_trade.em_modes) if active_trade else [],
+            "exit_events": list(active_trade.exit_events) if active_trade else [],
             "current_net_pnl": current_net_pnl,
             "estimated_exit_cost": estimated_exit_cost,
             **metrics,
         }
         context["position_quantity"] = quantity
         context["trade_id"] = trade_id
+        if position_trade_id:
+            context["scale_in_allowed"] = False
         if action and action.get("active"):
             context["corporate_action_warning"] = True
         return context

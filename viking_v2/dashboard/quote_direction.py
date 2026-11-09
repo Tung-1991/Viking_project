@@ -9,8 +9,8 @@ from ..trading.validation import quote_is_fresh, timestamp_value
 from .view import COL_SURFACE_2
 
 
-TICK_UP_BG = "#153D2B"
-TICK_DOWN_BG = "#49262B"
+TICK_UP_BG = "#DCFCE7"
+TICK_DOWN_BG = "#FEE2E2"
 PRICE_DIRECTION_HINT = (
     "Nền so với giá hiển thị trước đó của cùng mã: xanh tăng, đỏ giảm.\n"
     "Giá đứng giữ màu của lần đổi gần nhất. Đổi mã/giá cũ/ngoài phiên: nền xám.\n"

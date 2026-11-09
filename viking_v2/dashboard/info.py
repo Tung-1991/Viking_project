@@ -30,7 +30,6 @@ class InfoPopup:
         self.backtest_store = backtest_store
         self.on_visibility_changed = on_visibility_changed
 
-        parent.update_idletasks()
         sw, sh = int(parent.winfo_screenwidth()), int(parent.winfo_screenheight())
         width, height = min(1240, sw - 60), min(780, sh - 80)
         x, y = max(10, (sw - width) // 2), max(10, (sh - height) // 3)
@@ -63,6 +62,7 @@ class InfoPopup:
             head, text="↻  LÀM MỚI", width=118, height=34,
             font=(self.FONT, 12, "bold"), fg_color=PALETTE["BLUE"],
             hover_color=PALETTE["BLUE_HOVER"], command=self.refresh,
+            text_color="#FFFFFF",
         ).grid(row=0, column=1, rowspan=2)
 
         self.tabs = ctk.CTkTabview(
@@ -93,7 +93,7 @@ class InfoPopup:
             body.grid_columnconfigure(0, weight=1)
             self.bodies[name] = body
 
-        self.refresh()
+        self._render_keys: dict[str, str] = {}
         self.show()
 
     @staticmethod
@@ -150,7 +150,7 @@ class InfoPopup:
 
         ctk.CTkLabel(
             section, text=title, font=(self.FONT, 13, "bold"),
-            text_color="#60A5FA", anchor="w",
+            text_color="#1D4ED8", anchor="w",
         ).grid(
             row=0, column=0, columnspan=columns, sticky="ew",
             padx=12, pady=(8, 5),
@@ -213,7 +213,8 @@ class InfoPopup:
         ) or "OFF"
         sell_conditions = " + ".join(
             label for enabled, label in (
-                (p.sell_signal_use_ema, f"EMA {p.sell_ema_fast}/{p.sell_ema_slow}"),
+                (p.sell_signal_use_ema, f"EMA {p.sell_ema_fast}/{p.sell_ema_slow} "
+                 + ("CẮT" if p.sell_signal_require_ema_cross else "DƯỚI")),
                 (p.sell_signal_use_rsi, f"RSI{p.rsi_period} ↓"),
             ) if enabled
         ) or "OFF"
@@ -304,9 +305,8 @@ class InfoPopup:
         row = self._section(body, row, "PHASE 3 · VỐN / THOÁT", phase3_items)
         return self._section(body, row, "E · EXIT SELL", exit_items)
 
-    def _render_real(self) -> None:
+    def _render_real(self, settings: Any) -> None:
         body = self._clear("REAL")
-        settings = self.real_settings()
         p = StaticRuleParameters.from_dict(settings.rule_parameters)
         row = self._section(body, 0, "PHẠM VI", [
             ("CHẾ ĐỘ", "BOT THẬT", PALETTE["GREEN"]),
@@ -343,9 +343,9 @@ class InfoPopup:
                 profiles.append(value)
         return profiles
 
-    def _mode2_section(self, body: Any, row: int) -> int:
+    def _mode2_section(self, body: Any, row: int, raw_scenarios: list[dict]) -> int:
         scenarios: list[BacktestScenario] = []
-        for raw in self.backtest_store.load_scenarios():
+        for raw in raw_scenarios:
             try:
                 scenarios.append(BacktestScenario.from_dict(raw))
             except (TypeError, ValueError):
@@ -376,9 +376,9 @@ class InfoPopup:
             items.append(("BỘ TEST", "  ·  ".join(profiles[index:index + 2]), PALETTE["TEXT"]))
         return self._section(body, row, "MODE 2 · KỊCH BẢN", items, columns=1)
 
-    def _render_backtest(self) -> None:
+    def _render_backtest(self, raw_settings: dict, raw_scenarios: list[dict], raw_runs: list[dict]) -> None:
         body = self._clear("BACKTEST")
-        settings = BacktestSettings.from_dict(self.backtest_store.load_settings())
+        settings = BacktestSettings.from_dict(raw_settings)
         p = StaticRuleParameters.from_dict(settings.rule_parameters)
         phase = "TỰ NHẬN DIỆN" if settings.auto_market_phase else f"{settings.fixed_market_phase} · {settings.fixed_exposure_pct:g}%"
         row = self._section(body, 0, "PHẠM VI · MODE 1", [
@@ -403,10 +403,9 @@ class InfoPopup:
             ("THUẾ", f"{settings.sell_tax_pct:g}%", PALETTE["WARN"]),
         ], columns=2, grid_column=1, grid_span=1)
         row += 1
-        row = self._mode2_section(body, row)
+        row = self._mode2_section(body, row, raw_scenarios)
 
         runs: list[BacktestResult] = []
-        raw_runs = self.backtest_store.list_runs()
         for raw in raw_runs[:20]:
             try:
                 runs.append(BacktestResult.from_dict(raw))
@@ -427,8 +426,20 @@ class InfoPopup:
             ])
 
     def refresh(self) -> None:
-        self._render_real()
-        self._render_backtest()
+        if not self.top.winfo_exists():
+            return
+        settings = self.real_settings()
+        real_key = repr(settings.to_dict())
+        if self._render_keys.get("REAL") != real_key:
+            self._render_real(settings)
+            self._render_keys["REAL"] = real_key
+        raw_settings = self.backtest_store.load_settings()
+        raw_scenarios = self.backtest_store.load_scenarios()
+        raw_runs = self.backtest_store.list_runs()
+        backtest_key = repr((raw_settings, raw_scenarios, raw_runs))
+        if self._render_keys.get("BACKTEST") != backtest_key:
+            self._render_backtest(raw_settings, raw_scenarios, raw_runs)
+            self._render_keys["BACKTEST"] = backtest_key
 
     def show(self) -> None:
         self.refresh()

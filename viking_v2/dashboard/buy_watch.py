@@ -5,8 +5,10 @@ import customtkinter as ctk
 import tkinter as tk
 
 from ..trading.buy_watch import watch_armable
+from ..trading.buy_watch_preview import reference_price, set_reference_price
 from ..trading.portfolio import board_price
 from .view import _display_price
+from .windows import _window
 
 
 def show_arm_buy(app, action):
@@ -16,10 +18,8 @@ def show_arm_buy(app, action):
     watch = item.details["buy_watch"]
     day = datetime.fromisoformat(watch["session_date"]).strftime("%d/%m/%Y")
     tick = app._shared_tick(item.symbol) or {}
-    price = item.limit_price or float(item.details.get("signal_price", 0) or 0) or board_price(tick.get("price", 0))
-    top = ctk.CTkToplevel(app)
-    top.title(f"Bật mua tay · {item.symbol}")
-    top.geometry("600x430")
+    price = reference_price(item)[0] or board_price(tick.get("price", 0))
+    top = _window(app, f"Bật mua tay · {item.symbol}", "600x430")
     top.minsize(580, 430)
     top.transient(app)
     top.grab_set()
@@ -37,7 +37,7 @@ def show_arm_buy(app, action):
     for row, label, variable in ((2, "Khối lượng (CP)", quantity), (3, "Giá LO (đồng/CP)", limit_price)):
         ctk.CTkLabel(top, text=label).grid(row=row, column=0, sticky="w", padx=18, pady=7)
         ctk.CTkEntry(top, textvariable=variable).grid(row=row, column=1, sticky="ew", padx=18, pady=7)
-    status = ctk.CTkLabel(top, text="Nhấn BẬT MUA TAY mới xác nhận.\nLO chỉ khớp khi có bên bán phù hợp.", wraplength=560, text_color="#F59E0B")
+    status = ctk.CTkLabel(top, text="Nhấn BẬT MUA TAY mới xác nhận.\nLO chỉ khớp khi có bên bán phù hợp.", wraplength=560, text_color="#B45309")
     status.grid(row=4, column=0, columnspan=2, sticky="ew", padx=18, pady=8)
     busy = False
 
@@ -77,6 +77,54 @@ def show_arm_buy(app, action):
             app._post_ui(apply)
         future.add_done_callback(ready)
 
-    button = ctk.CTkButton(top, text="BẬT MUA TAY", command=submit, fg_color="#15803D")
+    button = ctk.CTkButton(top, text="BẬT MUA TAY", command=submit, fg_color="#15803D", text_color="#FFFFFF")
     button.grid(row=5, column=1, sticky="e", padx=18, pady=10)
-    ctk.CTkButton(top, text="ĐÓNG", command=top.destroy, fg_color="#3A3F47").grid(row=5, column=0, padx=18, pady=10)
+    ctk.CTkButton(top, text="ĐÓNG", command=top.destroy, fg_color="#DBEAFE", text_color="#172B4D").grid(row=5, column=0, padx=18, pady=10)
+
+
+def show_reference_price(app, action):
+    item = app.queue.get(str(action.get("local_id", "")))
+    from ..trading.buy_watch import watch_visible
+    if not item or not watch_visible(item, app.queue._now()):
+        return
+    top = _window(app, f"Giá LO giả định · {item.symbol}", "540x290")
+    top.transient(app)
+    top.grab_set()
+    ctk.CTkLabel(top, text=f"GIẢ ĐỊNH · {item.symbol} · {item.quantity:,} CP", font=("Segoe UI", 16, "bold")).pack(padx=18, pady=(16, 8))
+    ctk.CTkLabel(top, text="Chỉ đổi mốc tính PnL, MAE/MFE và SL/TP/Protect.\n"
+        "Đổi giá sẽ đo lại từ lúc lưu. Muốn mua thật: dùng Bật mua…",
+        justify="left", wraplength=500).pack(padx=18, pady=8)
+    value = tk.StringVar(master=top, value=_display_price(reference_price(item)[0]) if reference_price(item)[0] else "")
+    ctk.CTkEntry(top, textvariable=value, placeholder_text="Giá LO (đồng/CP)").pack(padx=18, pady=8)
+    status = ctk.CTkLabel(top, text="Lưu giá tham khảo không cấp quyền mua.", text_color="#B45309", wraplength=500)
+    status.pack(padx=18, pady=5)
+
+    def save():
+        try:
+            price = board_price(float(value.get().replace(",", "").strip()))
+        except (ValueError, OverflowError):
+            status.configure(text="Nhập giá LO hợp lệ, lớn hơn 0.")
+            return
+        button.configure(state="disabled")
+        future = app._io_executor.submit(lambda: set_reference_price(app.queue, item.id, price))
+
+        def ready(result):
+            try:
+                result.result()
+                error = ""
+            except Exception as exc:
+                error = str(exc) if isinstance(exc, ValueError) else "Chưa lưu được giá, thử lại."
+            def apply():
+                if not top.winfo_exists():
+                    return
+                if error:
+                    status.configure(text=error)
+                    button.configure(state="normal")
+                else:
+                    app._refresh_local()
+                    top.destroy()
+            app._post_ui(apply)
+        future.add_done_callback(ready)
+
+    button = ctk.CTkButton(top, text="LƯU GIÁ GIẢ ĐỊNH", command=save, fg_color="#A16207", text_color="#FFFFFF")
+    button.pack(padx=18, pady=8)

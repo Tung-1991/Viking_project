@@ -55,7 +55,7 @@ def ema_cross_caption(evidence: dict | None, window: dict | None = None) -> tupl
         "WAIT_UP": ("CẮT EMA · CHỜ LÊN", "wait"),
         "CROSSED_UP": ("CẮT EMA · ĐÃ LÊN" + (f" {clock}" if clock else ""), "ok"),
         "SESSION_ACTIVE": ("CẮT EMA · CÒN HIỆU LỰC" + (f" {clock[:5]}" if clock else ""), "ok"),
-        "SESSION_USED": ("CẮT EMA · ĐÃ DÙNG" + (f" {clock[:5]}" if clock else ""), "muted"),
+        "SESSION_USED": ("CẮT EMA · ĐÃ XẾP BUY" + (f" {clock[:5]}" if clock else ""), "muted"),
         "EXPIRED": ("CẮT EMA · HẾT PHIÊN", "muted"),
     }.get(state, ("CẮT EMA · —", "muted"))
 

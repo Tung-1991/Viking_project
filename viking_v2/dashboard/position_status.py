@@ -1,14 +1,86 @@
 """Explain position management from existing snapshots without changing trades."""
-from datetime import datetime
+from datetime import datetime, timedelta
 import math
 
 from ..trading.market import VN_TZ, STOCK_SETTLEMENT_RELEASE
 from ..rules.observations import finite
 from .view import _display_price, _number
+from ..services.position_break_even import position_break_even, break_even_caption
 
 
-def settlement_note(mode, settle, *, now=None):
+def _settlement_from_fills(cycle, sellable, working_dates, holidays, now):
+    """Display an estimate for owned fills; never change broker sellable stock."""
+    from ..config import DEFAULT_VN_TRADING_HOLIDAYS
+    from ..trading.market import is_working_day
+
+    fills = getattr(cycle, "buy_fills", ())
+    if not fills:
+        return "Chưa có lịch về", "Thiếu ngày khớp mua để dự kiến T+2; chờ lịch DNSE."
+    try:
+        fills = sorted((datetime.fromtimestamp(float(fill["at"]), VN_TZ).date(), int(fill["quantity"]))
+                       for fill in fills if int(fill["quantity"]) > 0 and float(fill["at"]) > 0)
+        if sum(qty for _, qty in fills) != cycle.entry_quantity:
+            raise ValueError("incomplete fills")
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return "Chưa có lịch về", "Lịch sử khớp mua chưa đủ tin cậy để dự kiến T+2; chờ lịch DNSE."
+    ignored = max(0, cycle.sold_quantity) + max(0, sellable)
+    due = set()
+    used_config_calendar = working_dates is None
+    holidays = set(DEFAULT_VN_TRADING_HOLIDAYS) | {str(day)[:10] for day in holidays or ()}
+    for bought, quantity in fills:
+        consumed = min(ignored, quantity)
+        ignored -= consumed
+        if consumed == quantity:
+            continue
+        if working_dates is not None:
+            future = sorted({str(day)[:10] for day in working_dates
+                             if str(day)[:10] > bought.isoformat()})
+            try:
+                future = [datetime.fromisoformat(day).date() for day in future]
+                future = [day for day in future if is_working_day(day, holidays=holidays)]
+                # DNSE may only publish its calendar from today onward. Do not
+                # move an older fill's T+2 forward by silently skipping that gap.
+                first_known = min(datetime.fromisoformat(str(day)[:10]).date() for day in working_dates)
+                earlier, day = [], bought + timedelta(days=1)
+                while day < first_known and len(earlier) < 2:
+                    if is_working_day(day, holidays=holidays):
+                        earlier.append(day)
+                    day += timedelta(days=1)
+                if earlier:
+                    used_config_calendar = True
+                    future = earlier + future
+                if len(future) < 2:
+                    raise ValueError("incomplete calendar")
+                due.add(future[1])
+            except (TypeError, ValueError):
+                return "Chưa đủ lịch T+2", "Lịch giao dịch chưa đủ hai phiên sau ngày khớp mua; chờ DNSE bổ sung."
+        else:
+            day, count = bought, 0
+            while count < 2:
+                day += timedelta(days=1)
+                if is_working_day(day, holidays=holidays):
+                    count += 1
+            due.add(day)
+    if not due:
+        return "Chưa có lịch về", "Chưa xác định được đợt khớp của phần cổ đang chờ; chờ lịch DNSE."
+    dates = sorted(due)
+    short = dates[0].strftime("%d/%m")
+    if len(dates) > 1:
+        short += "–" + dates[-1].strftime("%d/%m")
+    note = f"DỰ KIẾN {short}" if dates[-1] > now.date() else f"T+2 {short} · CHỜ DNSE XÁC NHẬN"
+    basis = ("ngày làm việc và lịch nghỉ đã cấu hình (lịch DNSE thiếu phạm vi)"
+             if used_config_calendar else "lịch giao dịch DNSE")
+    hint = ("Dự kiến T+2 từ ngày khớp mua và " + basis + ": "
+            + ", ".join(day.strftime("%d/%m/%Y") for day in dates)
+            + ". Chưa phải xác nhận cổ đã về; số CP bán được vẫn theo DNSE.")
+    return note, hint
+
+
+def settlement_note(mode, settle, *, now=None, cycle=None, sellable=0, working_dates=None, holidays=()):
+    now = now or datetime.now(VN_TZ)
     if not settle:
+        if cycle is not None and mode == "REAL":
+            return _settlement_from_fills(cycle, sellable, working_dates, holidays, now)
         return "Chưa có lịch về", "API chưa có ngày/giờ thanh toán cho phần cổ đang chờ."
     try:
         raw = str(settle).strip()
@@ -18,7 +90,6 @@ def settlement_note(mode, settle, *, now=None):
             target = datetime.combine(target.date(), STOCK_SETTLEMENT_RELEASE)
             has_time = True
         target = target.replace(tzinfo=VN_TZ) if target.tzinfo is None else target.astimezone(VN_TZ)
-        now = now or datetime.now(VN_TZ)
         day = target.strftime("%d/%m")
         if not has_time:
             note = f"DỰ KIẾN {day}" if target.date() > now.date() else f"{day} · CHỜ DNSE XÁC NHẬN"
@@ -38,38 +109,44 @@ def settlement_note(mode, settle, *, now=None):
 
 def position_status(*, symbol, mode, quantity, sellable, settle, price, entry, sl_enabled, sl_price,
                     tp_price, tp_pct, params, decision, normal_enabled, indicator_enabled, paused,
-                    protect_mode, normal_state, history_untrusted, pending_close=None, metrics=None, now=None):
+                    protect_mode, normal_state, history_untrusted, pending_close=None, metrics=None, now=None,
+                    break_even=None, cycle=None, working_dates=None, holidays=()):
     from .position_em import Milestone, em_status
 
     details = decision.get("details") or {}
     pending = max(0, quantity - sellable)
     available = f"BÁN ĐƯỢC {sellable:,} CP" + (f" · CHỜ VỀ {pending:,} CP" if pending else "")
-    availability = available
-    settlement = "Số cổ đã có thể bán theo snapshot tài khoản."
+    settlement = ""
     if pending:
-        note, settlement = settlement_note(mode, settle, now=now)
-        availability += f" · {note}"
+        note, settlement = settlement_note(mode, settle, now=now, cycle=cycle, sellable=sellable,
+                                           working_dates=working_dates, holidays=holidays)
+        available += f" · VỀ: {note}"
+    stock_status = available
+    available += " · " + break_even_caption(break_even, mode)
+    availability = available
     em = em_status(entry=entry, price=price, params=params, details=details, metrics=metrics or {}, ready=bool(decision),
         normal_enabled=normal_enabled, indicator_enabled=indicator_enabled, normal_state=normal_state,
         history_untrusted=history_untrusted, signal=str(decision.get("signal", "")).upper(), sl_price=sl_price)
     sl_hit = sl_enabled and price > 0 and sl_price > 0 and price <= sl_price + 1e-9
-    tp_hit = tp_price > 0 and price + 1e-9 >= tp_price
+    tp_done = bool(details.get("take_profit_done") or (metrics or {}).get("take_profit_done"))
+    tp_hit = not tp_done and tp_price > 0 and price + 1e-9 >= tp_price
     sl = "SL TẮT" if not sl_enabled else "SL ĐÃ CHẠM" if sl_hit else "SL BẬT"
-    tp = "TP TẮT" if tp_price <= 0 else f"TP {'ĐÃ CHẠM' if tp_hit else 'CHỜ'} +{tp_pct:g}%"
+    tp = ("TP TẮT" if tp_price <= 0 else "TP ĐÃ BÁN · 1 LƯỢT" if tp_done else
+          f"TP {'ĐÃ CHẠM' if tp_hit else 'CHỜ'} +{tp_pct:g}% · bán {params.get('take_profit_sell_pct', 100):g}% GỐC")
     trigger, trigger_policy = "", "AUTO"
     event = str(decision.get("event") or decision.get("reason") or "").upper()
     protection_selected = bool(set(event.split("+")).intersection({
         "NORMAL_PROTECTION", "DYNAMIC_PROTECTION", "PRICE_PROTECTION", "PROTECT_ALERT", "PROTECT_WAITING_SETTLEMENT"}))
     if sl_hit:
         trigger = f"SL ĐÃ CHẠM {_display_price(sl_price)}"
-    elif tp_hit:
+    elif tp_hit and not (em.e_hit and em.e_policy == "AUTO" and params.get("take_profit_sell_pct", 100) < 100):
         trigger = f"TP ĐÃ CHẠM +{tp_pct:g}% @ {_display_price(tp_price)}"
     elif em.e_hit and not (em.hit and (protection_selected or em.e_policy != "AUTO")):
         trigger, trigger_policy = "E CÓ TÍN HIỆU EMA/RSI", em.e_policy
     elif em.hit:
         trigger = f"PROTECT {'SAU ARM' if em.stage == 'ARM' else 'DYNAMIC'} · Đã chạm {_display_price(em.floor)}"
         trigger_policy = em.policy
-    order = "Chưa có yêu cầu SELL đang chờ; tín hiệu không đồng nghĩa đã gửi hoặc đã khớp."
+    order = "Chưa có yêu cầu SELL; tín hiệu chưa phải lệnh đã gửi/khớp."
     line1 = availability
     if pending_close is not None:
         state = pending_close.status.upper()
@@ -87,7 +164,8 @@ def position_status(*, symbol, mode, quantity, sellable, settle, price, entry, s
         }.get(state, (state, f"SELL {state}"))
         progress = f"Khớp {pending_close.filled_quantity:,}/{pending_close.quantity:,} CP"
         order = f"{state_text} · {progress}"
-        line1 = f"{available} · SELL {short} · {progress}"
+        order_stock = stock_status.split(" · ", 1)[1] if pending and sellable == 0 else stock_status
+        line1 = f"{order_stock} · SELL {short} · {progress}"
         reasons = set(str(pending_close.reason or "").upper().split("+"))
         source = next((label for key, label in (("STOP_LOSS", "SL"), ("TAKE_PROFIT", "TP"),
             ("INDICATOR_EXIT", "E"), ("SELL_SIGNAL", "E"), ("NORMAL_PROTECTION", "SAU ARM"),
@@ -111,7 +189,7 @@ def position_status(*, symbol, mode, quantity, sellable, settle, price, entry, s
             gap = price - sl_price
             milestones.append(Milestone("SL", sl_price, gap,
                 f"GẦN SL {_display_price(sl_price)} · Giá {_display_price(price)} · Còn {_display_price(gap)}đ/CP"))
-        if tp_price > price > 0:
+        if not tp_done and tp_price > price > 0:
             gap = tp_price - price
             milestones.append(Milestone("TP", tp_price, gap,
                 f"TP CHỜ +{tp_pct:g}% @ {_display_price(tp_price)} · Còn {_display_price(gap)}đ/CP"))
@@ -140,12 +218,37 @@ def position_status(*, symbol, mode, quantity, sellable, settle, price, entry, s
         if rsi is not None and previous is not None:
             evidence.append(f"RSI{params.get('rsi_period', 14)}: {previous:.2f} → {rsi:.2f}")
     hints = [f"{symbol} · {mode} · GIỮ {quantity:,} CP · Giá {_display_price(price)} / vốn {_display_price(entry)}",
-             availability, settlement, order, em.line, f"{sl_detail} · {tp_detail}", " · ".join(evidence), em.hint,
-             "Khoảng cách đến mốc dùng giá hiện tại; START/ARM được xác nhận bằng đỉnh MFE đã ghi nhận.",
-             "Các AUTO/ALERT ở dòng E/M là cấu hình từng nhánh; quyền tự bán và cổ bán được quyết định thực thi.", summary]
+             availability, settlement, order, em.line, f"{sl_detail} · {tp_detail}", " · ".join(evidence), em.hint, summary]
+    hints.append("Giá hòa vốn do " + ("DNSE" if mode == "REAL" else "sổ PAPER")
+                 + " cung cấp cho vị thế này; khác giá vốn, gồm cơ sở chi phí. Giá hiển thị làm tròn đến đồng; PnL dùng phần lẻ API.")
+    hints.append("BÁN ĐƯỢC là số cổ tài khoản cho phép bán hiện tại, không phải lượng đã bán hay tín hiệu SELL. "
+                 "CHỜ VỀ là phần chưa khả dụng để bán; DỰ KIẾN T+2 từ khớp mua không xác nhận cổ đã về.")
     if paused:
-        hints.insert(4, "TỰ BÁN TẠM DỪNG: SL/TP/PROTECT/E chỉ báo; muốn tự bán cần bật lại BOT vị thế. Lệnh đã gửi vẫn cần đối soát/hủy riêng.")
-    return "\n".join((line1, em.line, summary)), "\n".join(filter(None, hints))
+        hints.insert(4, "TỰ BÁN TẠM DỪNG: chỉ báo; lệnh đã gửi cần đối soát/hủy riêng.")
+    # EM details can already contain the focus shown in the third row line.
+    # Preserve all distinct reasons and prices without repeating paragraphs.
+    hint_lines = dict.fromkeys(line for block in hints for line in block.splitlines() if line)
+    return "\n".join((line1, em.line, summary)), "\n".join(hint_lines)
+
+
+def compact_position_reason(text):
+    """Keep settlement visible before a long, fitted preview reason."""
+    availability, _em, summary = text.splitlines()
+    urgent = any(word in (availability + " " + summary).upper()
+                 for word in ("SELL", "ĐÃ CHẠM", "TẠM DỪNG", "CÓ TÍN HIỆU"))
+    compact = availability.replace("BÁN ĐƯỢC ", "Có thể bán ").replace("CHỜ VỀ ", "Chờ về ").replace("CÒN", "Còn")
+    parts = compact.split(" · ")
+    order_parts = [part for part in parts if part.startswith(("SELL ", "Khớp "))]
+    settlement_parts = [part for part in parts if part.startswith("VỀ:")]
+    quantity_status = compact.split(" · HÒA VỐN", 1)[0]
+    if quantity_status.startswith("Có thể bán 0 CP · Chờ về "):
+        quantity_status = quantity_status.replace("Có thể bán 0 CP · Chờ về ", "Chờ cổ về: ", 1)
+    reason = " · ".join(order_parts) if order_parts else summary if urgent else quantity_status
+    if settlement_parts:
+        date = settlement_parts[0]
+        reason = reason.replace(" · " + date, "")
+        reason = date + " · " + reason
+    return reason, urgent
 
 
 def preview_position_status(view, symbol, status):
@@ -166,7 +269,16 @@ def preview_position_status(view, symbol, status):
     if not matches:
         return None
     store = getattr(view, "trade_state", None)
-    active = store.active_for(symbol, mode) if store else None
+    primary = decisions_for_mode(status, mode, default_paper=getattr(view.settings, "paper_mode", True)).get(symbol) or {}
+    target = (primary.get("details") or {}).get("trade_id")
+    active = store.get(target) if store and target else store.active_for(symbol, mode) if store else None
+    siblings = getattr(store, "active_positions", None)
+    if active and (active.independent_entry or callable(siblings) and len(siblings(symbol, mode)) > 1):
+        from ..trading.position_book import position_rows
+        matches = [row for row in position_rows(rows, store.list_cycles(), mode)
+                   if row.get("tradeId") == active.id]
+        if not matches:
+            return None
     # Multiple loan packages can hold the same symbol. Pick the exact cycle,
     # never combine settlement and SELL progress from different packages.
     row = next((row for row in matches if active and (
@@ -181,7 +293,8 @@ def preview_position_status(view, symbol, status):
     trade_id = cycle.id if cycle else row_id
     rule_store = getattr(view, "rule_state", None)
     metrics = rule_store.position_metrics(symbol, trade_id) if rule_store and trade_id else {}
-    decision = decisions_for_mode(status, mode, default_paper=getattr(view.settings, "paper_mode", True)).get(symbol) or {}
+    from ..trading.position_book import position_decision
+    decision = position_decision(primary, trade_id) or {}
     if not decision_is_fresh(decision, symbol, mode) or (
             (decision.get("details") or {}).get("trade_id") not in {None, "", trade_id}):
         decision = {}
@@ -225,4 +338,5 @@ def preview_position_status(view, symbol, status):
         price=price, entry=entry, sl_enabled=sl_enabled, sl_price=sl_price, tp_price=tp_price, tp_pct=tp_pct,
         params=params, decision=decision, normal_enabled="NORMAL" in modes, indicator_enabled="IND_EXIT" in modes,
         paused=paused, protect_mode=policy, normal_state=normal_state, history_untrusted=untrusted,
-        metrics=metrics, pending_close=pending)
+        metrics=metrics, pending_close=pending, break_even=position_break_even(row, mode), cycle=cycle,
+        working_dates=status.get("working_dates"), holidays=getattr(view.settings, "trading_holidays", ()))
