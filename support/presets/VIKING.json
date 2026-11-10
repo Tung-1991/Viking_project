@@ -1,0 +1,133 @@
+{
+  "watchlist": [
+    "MSN",
+    "VIX",
+    "VPB",
+    "IDC",
+    "HCM",
+    "CTS",
+    "QCG"
+  ],
+  "priority_symbols": [
+    "MSN",
+    "VIX",
+    "VPB",
+    "IDC",
+    "HCM",
+    "CTS",
+    "QCG"
+  ],
+  "priority_alert_symbols": [
+    "HCM",
+    "CTS",
+    "QCG"
+  ],
+  "telegram_enabled": true,
+  "telegram_replay_missed": false,
+  "sell_wait_policy": "RECHECK",
+  "signal_trace_enabled": true,
+  "signal_trace_interval_minutes": 2,
+  "signal_trace_start": "14:00",
+  "signal_trace_end": "14:30",
+  "daily_stats_mode": "DAILY",
+  "daily_stats_reset_time": "15:00",
+  "daily_stats_schedule_version": 2,
+  "priority_capital_enabled": true,
+  "priority_total_capital": 60000000,
+  "priority_allocations": {
+    "MSN": {
+      "limit_vnd": 16000000,
+      "use_pct": 100,
+      "max_orders": 1
+    },
+    "VIX": {
+      "limit_vnd": 12000000,
+      "use_pct": 100,
+      "max_orders": 1
+    },
+    "VPB": {
+      "limit_vnd": 15000000,
+      "use_pct": 100,
+      "max_orders": 1
+    },
+    "IDC": {
+      "limit_vnd": 17000000,
+      "use_pct": 100,
+      "max_orders": 1
+    },
+    "HCM": {
+      "limit_vnd": 0,
+      "use_pct": 100,
+      "max_orders": 1
+    },
+    "CTS": {
+      "limit_vnd": 0,
+      "use_pct": 100,
+      "max_orders": 1
+    },
+    "QCG": {
+      "limit_vnd": 0,
+      "use_pct": 100,
+      "max_orders": 1
+    }
+  },
+  "market_phase_override_enabled": true,
+  "market_phase_override_exposure_pct": 100,
+  "bot_em_modes": [
+    "TP",
+    "IND_EXIT"
+  ],
+  "telegram_notifications": {
+    "buy_queued": true,
+    "closed": true,
+    "protect": true,
+    "indicator_exit": true,
+    "blocked_buy": true,
+    "buy_lost": true,
+    "corporate_action": true,
+    "external_sell": true,
+    "system": true
+  },
+  "telegram_buy_delivery_mode": "IMMEDIATE",
+  "telegram_cooldown_minutes": {
+    "blocked_buy": 60,
+    "buy_lost": 60,
+    "system": 30
+  },
+  "rule_parameters": {
+    "max_positions": 4,
+    "take_profit_pct": 9,
+    "take_profit_sell_pct": 35,
+    "indicator_exit_policy": "AUTO",
+    "indicator_exit_sell_pct": 100,
+    "indicator_exit_sell_basis": "REMAINING",
+    "indicator_exit_repeat_enabled": true,
+    "sell_signal_use_ema": true,
+    "sell_signal_use_rsi": false,
+    "sell_signal_require_ema_cross": false,
+    "reentry_sl_pct": -2.8,
+    "normal_giveback_pct": 2.8,
+    "normal_arm_pct": 4.5,
+    "normal_retention_until_pct": 4.5,
+    "normal_policy": "AUTO",
+    "dynamic_policy": "ALERT",
+    "buy_signal_require_ema_cross": true,
+    "buy_ema_fast": 3,
+    "buy_ema_slow": 6,
+    "buy_window_enabled": true,
+    "buy_window_start": "14:00",
+    "buy_signal_session_cross_enabled": true,
+    "buy_ema_cross_mode": "VA",
+    "buy_ema_cross_sessions": 2,
+    "buy_ema_va_lookback_enabled": true,
+    "normal_sell_pct": 35,
+    "normal_sell_basis": "ORIGINAL",
+    "normal_repeat_enabled": true,
+    "normal_repeat_below_arm_enabled": false,
+    "dynamic_sell_pct": 35,
+    "dynamic_sell_basis": "ORIGINAL",
+    "dynamic_repeat_enabled": true,
+    "normal_retention_pct": 72,
+    "protect_config_version": 2
+  }
+}

@@ -1,7 +1,7 @@
-# Preset VA — cấu hình và TRACE
+# Preset VIKING — cấu hình và TRACE
 
-Cập nhật ngày 20/10/2026: thay HDB bằng VPB, giữ nguyên hạn mức 15 triệu. Preset: `VA_4_MA_50M.json`.
-Từ 29/10/2026 tăng tổng lên 60 triệu, IDC nhận 17 triệu còn lại. Giữ tên file cũ để tương thích launcher.
+Cập nhật ngày 20/10/2026: thay HDB bằng VPB, giữ nguyên hạn mức 15 triệu. Preset vận hành: `VIKING.json`. Bản `VA_4_MA_50M.json` chỉ giữ làm nguồn tham chiếu.
+Từ 29/10/2026 tăng tổng lên 60 triệu, IDC nhận 17 triệu còn lại. Tệp VA cũ giữ để tham chiếu; launcher VIKING nạp `VIKING.json`.
 Từ 05/11/2026 chuyển HCM sang Alert, vốn 0; VIX AUTO nhận đủ hạn mức 12 triệu của HCM.
 
 | Thiết lập | Giá trị |
@@ -13,8 +13,8 @@ Từ 05/11/2026 chuyển HCM sang Alert, vốn 0; VIX AUTO nhận đủ hạn m�
 | Nhịp ghi | 2 phút |
 | Mốc ghi | 14:00, 14:02, 14:04, …, 14:28, 14:30 |
 | Đủ khung giờ | 16 mẫu/mã/sổ; 112 mẫu cho bảy mã mỗi sổ |
-| Giờ BUY BOT | Từ 13:15 (theo preset hiện tại); nạp rõ cả công tắc khung giờ |
-| EMA BUY | 2/6; EMA SELL/RSI giữ theo máy |
+| Giờ BUY BOT | Từ 14:00 (preset VIKING của Kaiser); nạp rõ cả công tắc khung giờ |
+| EMA BUY | 3/6; EMA SELL/RSI giữ theo máy |
 | BUY cần EMA cắt lên | ON, chỉ sau khi theo dõi mã |
 | Giữ EMA | ∞ VA; có thể đổi ⏳ X PHIÊN trong RULE (ô X lưu 2) |
 | VA quét trước | ON, X=2: phiên hiện tại và một phiên trước khi phiên hiện tại đã mở |

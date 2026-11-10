@@ -275,7 +275,8 @@ class DashboardActionsMixin:
 
     def _default_tp_text(self) -> str:
         params = self.settings.rule_parameters if isinstance(self.settings.rule_parameters, dict) else {}
-        return f"{float(params.get('normal_arm_pct', 7.0) or 7.0):g}%"
+        key = "take_profit_pct" if config.VIKING_MODE else "normal_arm_pct"
+        return f"{float(params.get(key, 7.0) or 7.0):g}%"
 
     @staticmethod
     def _auction_preview_price(
@@ -576,7 +577,7 @@ class DashboardActionsMixin:
         elif actual_phase in {"OPEN", "CONTINUOUS"}:
             display_state, session_color = "PHIÊN · LIVE", COL_GREEN
         else:
-            display_state, session_color = "PHIÊN · CLOSED", COL_RED
+            display_state, session_color = "PHIÊN · CLOSED", COL_MUTED if config.VIKING_MODE else COL_RED
 
         change = display_price - reference if display_price > 0 and reference > 0 else 0.0
         change_pct = change / reference * 100.0 if reference > 0 else 0.0
@@ -589,12 +590,18 @@ class DashboardActionsMixin:
             price_color = change_color if display_price > 0 else COL_PREVIEW_TEXT
 
         self.lbl_price.configure(
-            text=_display_price(display_price), text_color=price_color,
+            text="Chờ giá DNSE" if config.VIKING_MODE and display_price <= 0 else _display_price(display_price),
+            text_color=COL_MUTED if config.VIKING_MODE and display_price <= 0 else price_color,
             fg_color=quote_background(
                 self, "main", self.symbol.get(), display_price, tick, market_status,
                 frozen=price_is_frozen or order_type != "MARKET",
             ),
         )
+        if config.VIKING_MODE:
+            font = ("Segoe UI", 15) if display_price <= 0 else ("Cascadia Mono", 30, "bold")
+            if getattr(self, "_main_quote_font", None) != font:
+                self.lbl_price.configure(font=font)
+                self._main_quote_font = font
         for name, title, key in (("lbl_floor", "SÀN", "floor_price"),
                                  ("lbl_ceiling", "TRẦN", "ceiling_price")):
             label = getattr(self, name, None)
@@ -656,8 +663,8 @@ class DashboardActionsMixin:
         )
         fee = money["fee"]
         reference = money.get("reference_quantity", 0)
-        for name, text in (("lbl_order_value_title", "100 CP + PHÍ" if reference else "VỐN + PHÍ"),
-                           ("lbl_fee_title", "PHÍ/100" if reference else "FEE")):
+        for name, text in (("lbl_order_value_title", "100 CP + PHÍ" if reference else "TỔNG DỰ KIẾN" if config.VIKING_MODE else "VỐN + PHÍ"),
+                           ("lbl_fee_title", "PHÍ/100" if reference else "PHÍ")):
             widget = getattr(self, name, None)
             if widget is not None:
                 widget.configure(text=text)

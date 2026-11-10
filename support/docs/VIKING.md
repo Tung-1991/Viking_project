@@ -6,9 +6,9 @@ khóa gửi/sửa/hủy lệnh REAL và các request thay đổi trạng thái D
 Daemon không đọc danh mục REAL; UI không đối soát tài khoản REAL.
 
 Giữ thuật toán và preset; cập nhật code không tự nạp đè workspace đã có. Workspace
-Viking mới dùng cùng preset và bộ merge đã kiểm tra của launcher, không dùng bộ
+Viking mới dùng preset riêng `VIKING.json` và bộ merge đã kiểm tra của launcher, không dùng bộ
 default kỹ thuật khác trong khi RULE bị ẩn. Preset: ngân sách 60 triệu, MAX 4 mã,
-EMA BUY 2/6, giờ mua 13:15, VA quét trước X=2, TP +9% bán 35% GỐC,
+EMA BUY 3/6, giờ mua 14:00, VA quét trước X=2, TP +9% bán 35% GỐC,
 ARM +4,5% bán 35% GỐC, DYNAMIC ALERT giữ lãi 72%, E AUTO 100% phần còn lại.
 Ngân sách phân bổ và số dư PAPER là hai cấu hình riêng; preset không reset số dư PAPER.
 RULE, bypass giao cắt,
@@ -58,8 +58,8 @@ chỉ ở runtime, không ghi preset/settings.
 | `backtest/` | Mô phỏng dùng chung rule/sizing, không chứng minh giá khớp/độ trễ LIVE |
 
 `support/launcher.ps1`/`START_SYSTEM.bat`: môi trường, update, start Windows.
-BAT 3: `support/presets/VA_4_MA_50M.json` qua `tools/apply_va_preset.py`; chỉ sửa
-danh sách/hạn mức/P1/max mã, EMA BUY 2/6, mua từ 13:15 và E AUTO (tạm từ 15/10/2026: EMA ON, RSI SELL OFF), bổ sung TP/IND_EXIT cho trade BOT mới (không bỏ
+BAT 3: `support/presets/VIKING.json` qua `tools/apply_va_preset.py`; chỉ sửa
+danh sách/hạn mức/P1/max mã, EMA BUY 3/6, mua từ 14:00 và E AUTO (tạm từ 15/10/2026: EMA ON, RSI SELL OFF), bổ sung TP/IND_EXIT cho trade BOT mới (không bỏ
 mode cũ). Từ 21/10/2026 còn đặt rõ SL vào lại −2,8% và lùi đỉnh/bước LẶP 2,8%,
 không giữ lại hai mức 2,5% cũ trên máy. ARM VA từ 21/10/2026 là +4,5%, lùi đỉnh 2,8%,
 bán GỐC và LẶP ON; ngưỡng GIỮ LÃI tới MFE cũng hạ về 4,5% cho đúng biên ARM.
@@ -79,13 +79,13 @@ Preset không đổi không ghi lại settings hay sinh backup; lỗi ghi settin
 Chỉ dọn backup thuộc mẫu này; không xóa SQLite, lịch sử, EMA, cache hoặc khóa tiến trình.
 Preset VA từ 05/11/2026 là 60 triệu: MSN 16, VIX 12, VPB 15, IDC 17 triệu,
 100%, MAX=1; HCM chuyển Alert, hạn mức 0 và chuyển đủ 12 triệu sang VIX AUTO.
-HCM/CTS/QCG vẫn được theo dõi nhưng không giữ slot BUY mới. Entry dùng EMA BUY 2/6,
-bật khung mua từ 13:15 cho toàn bộ mã (đổi từ 13:00 ngày 05/11); EMA SELL/RSI giữ theo máy. VIX được đặt AUTO
+HCM/CTS/QCG vẫn được theo dõi nhưng không giữ slot BUY mới. Entry dùng EMA BUY 3/6,
+bật khung mua từ 14:00 cho toàn bộ mã (đổi từ 13:00 ngày 05/11); EMA SELL/RSI giữ theo máy. VIX được đặt AUTO
 khi nạp preset, các lựa chọn Alert khác vẫn giữ. IDC không mượn cap mã khác.
 Preset bật VA QUÉT TRƯỚC với X=2, tương ứng hôm nay + một phiên giao dịch trước
 khi phiên hiện tại đã mở; preview ghi LÙI 1 PHIÊN. Ví dụ thêm mã ngày 20/10 được
 xét cắt ngày 19/10, không quét lùi thêm 16/10. Không reset bộ nhớ EMA khi nạp preset.
-Giữ tên file `VA_4_MA_50M.json` để tương thích đường nạp preset hiện có.
+Giữ tên file `VIKING.json` để tương thích đường nạp preset hiện có.
 Từ 22/10/2026 thêm QCG (Quốc Cường Gia Lai) vào watchlist/Priority ở chế độ Alert,
 hạn mức 0; chỉ theo dõi/báo tín hiệu theo công tắc Telegram và điều kiện EMA/RSI.
 Popup Priority chọn AUTO / ALERT, mục đang chọn được tô rõ. ALERT là đang theo dõi,
@@ -207,7 +207,7 @@ Nghiệp vụ P2 và đối chứng: [P2.md](P2.md).
 - Timeout gửi là chưa rõ kết quả, không POST lại trước đối soát. PendingCancel chưa
   phải hủy xong. Fill tích lũy chỉ áp dụng phần tăng mới; queue/vị thế cùng transaction
   SQLite. Khớp từng phần thuộc cùng lệnh/trade, không tự tách sổ.
-- BUY mới vẫn theo khung giờ mua (default từ 14:00, preset VA từ 05/11 là 13:15). BUY BOT chưa gửi/không khớp
+- BUY mới vẫn theo khung giờ mua (default từ 14:00, preset VA từ 05/11 là 14:00). BUY BOT chưa gửi/không khớp
   không chuyển thành yêu cầu mua ngày sau. MTL không có đối ứng có thể bị hủy ngay;
   MARKET trên HOSE/HNX hiện được adapter gửi dưới dạng MTL, không phải LO chờ hàng.
 - BUY BOT đã khớp một phần, phần LO hết hiệu lực được mua nốt **chỉ trong 1 ngày

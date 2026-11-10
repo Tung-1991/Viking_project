@@ -1,4 +1,4 @@
-"""Apply agreed VA allocation/E/notification settings; no broker or Telegram calls."""
+"""Apply the local VIKING allocation/E/notification preset; no broker or Telegram calls."""
 from __future__ import annotations
 
 import argparse
@@ -17,7 +17,7 @@ from viking_v2.exit_modes import normalize_exit_modes
 from viking_v2.trading.durable import AccountLease
 from viking_v2.services.maintenance import create_settings_backup, prune_settings_backups
 
-PRESET_PATH = PROJECT_ROOT / "support" / "presets" / "VA_4_MA_50M.json"
+PRESET_PATH = PROJECT_ROOT / "support" / "presets" / "VIKING.json"
 PRESET_FIELDS = {
     "watchlist", "priority_symbols", "priority_alert_symbols", "priority_capital_enabled", "priority_total_capital",
     "priority_allocations", "market_phase_override_enabled", "market_phase_override_exposure_pct",
@@ -52,7 +52,7 @@ PRESET_MEMORY_PROTECTION = {
     "reentry_sl_pct": -2.8, "normal_giveback_pct": 2.8,
     "normal_arm_pct": 4.5, "normal_retention_until_pct": 4.5, "indicator_exit_sell_pct": 100,
     "indicator_exit_sell_basis": "REMAINING", "indicator_exit_repeat_enabled": True,
-    "buy_ema_fast": 2, "buy_ema_slow": 6, "buy_window_enabled": True, "buy_window_start": "13:15",
+    "buy_ema_fast": 3, "buy_ema_slow": 6, "buy_window_enabled": True, "buy_window_start": "14:00",
     "take_profit_pct": 9, "take_profit_sell_pct": 35,
 }
 

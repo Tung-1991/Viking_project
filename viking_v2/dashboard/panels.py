@@ -39,6 +39,7 @@ from .view import (
     COL_PREVIEW_TEXT, COL_RED, COL_SURFACE, COL_SURFACE_2, COL_TEXT, COL_WARN, FONT_BOLD,
     COL_TITLE, FONT_PREVIEW_TITLE, FONT_PREVIEW_VALUE, _compact_vnd, _display_price,
     _number, _price_unit, _active_order_notice, _render_order_notice, short_order_reason,
+    action_text_color,
 )
 from .windows import (
     FONT_KEY,
@@ -347,7 +348,7 @@ class DashboardPanelsMixin:
 
         def setting_row(index: int, label: str) -> ctk.CTkFrame:
             ctk.CTkLabel(
-                control, text=label, font=FONT_KEY,
+                control, text=label, font=("Segoe UI", 11, "bold"),
                 text_color=COL_TITLE, anchor="w", justify="left",
             ).grid(row=index, column=0, sticky="ew", padx=(7, 6), pady=3)
             frame = ctk.CTkFrame(control, width=1, height=34, fg_color="transparent")
@@ -446,20 +447,20 @@ class DashboardPanelsMixin:
         )
         order.pack(fill="x", padx=6, pady=3)
 
-        quote = ctk.CTkFrame(order, fg_color=COL_SURFACE_2, corner_radius=8)
-        quote.pack(fill="x", padx=8, pady=(7, 4))
+        quote = ctk.CTkFrame(order, fg_color=COL_SURFACE, corner_radius=7)
+        quote.pack(fill="x", padx=10, pady=(9, 5))
         quote.grid_columnconfigure(0, weight=1)
         quote.grid_columnconfigure(1, weight=1)
         self.lbl_quote_symbol = ctk.CTkLabel(
-            quote, text=self.symbol.get(), width=72, height=28,
-            font=("Segoe UI", 14, "bold"), fg_color="#DBEAFE",
-            corner_radius=7, text_color=COL_TEXT, anchor="center",
+            quote, text=self.symbol.get(), width=60, height=26,
+            font=("Segoe UI", 17, "bold"), fg_color="transparent",
+            corner_radius=0, text_color=COL_TEXT, anchor="w",
         )
         self.lbl_quote_symbol.grid(row=0, column=0, sticky="w", padx=(11, 5), pady=(6, 0))
         change_box = ctk.CTkFrame(quote, fg_color="transparent")
         change_box.grid(row=0, column=1, sticky="e", padx=(5, 9), pady=(6, 0))
         self.lbl_change = ctk.CTkLabel(
-            change_box, text="--", font=FONT_MONO_VALUE,
+            change_box, text="--", font=("Segoe UI", 11),
             text_color=COL_MUTED, anchor="e",
         )
         self.lbl_change.pack(side="left")
@@ -483,7 +484,7 @@ class DashboardPanelsMixin:
         )
         self.lbl_floor.grid(row=0, column=0, sticky="ew", padx=(0, 5))
         self.lbl_price = ctk.CTkLabel(
-            price_row, text="---", font=("Cascadia Mono", 36, "bold"),
+            price_row, text="Chờ giá DNSE", height=54, font=("Segoe UI", 15),
             text_color=COL_TEXT, anchor="center", corner_radius=4,
         )
         self.lbl_price.grid(row=0, column=1, sticky="ew")
@@ -494,7 +495,7 @@ class DashboardPanelsMixin:
         self.lbl_ceiling.grid(row=0, column=2, sticky="ew", padx=(5, 0))
         _HoverHint(self.lbl_price, PRICE_DIRECTION_HINT)
         self.lbl_market = ctk.CTkLabel(
-            quote, text="CHỜ DỮ LIỆU", font=("Segoe UI", 11, "bold"),
+            quote, text="CHỜ DỮ LIỆU", font=("Segoe UI", 10),
             text_color=COL_WARN, anchor="center",
         )
         self.lbl_market.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 5))
@@ -509,7 +510,7 @@ class DashboardPanelsMixin:
         pnl_specs = (
             ("TP", "lbl_tp_title", "lbl_tp_preview", COL_GREEN),
             ("SL", "lbl_sl_title", "lbl_sl_preview", COL_RED),
-            ("FEE", "lbl_fee_title", "lbl_fee_preview", COL_WARN),
+            ("PHÍ", "lbl_fee_title", "lbl_fee_preview", COL_MUTED),
         )
         pnl_hints = {
             "TP": "Lãi ước tính trước phí/thuế theo giá vào và khối lượng đang nhập hoặc AUTO.\n"
@@ -521,14 +522,14 @@ class DashboardPanelsMixin:
             box = ctk.CTkFrame(pnl_panel, fg_color="transparent")
             box.grid(row=0, column=column, sticky="nsew", padx=5, pady=5)
             title_label = ctk.CTkLabel(
-                box, text=title, font=FONT_PREVIEW_TITLE, height=22,
+                box, text=title, font=("Segoe UI", 11, "bold"), height=18,
                 text_color=title_color, anchor="center",
             )
             title_label.pack(fill="x")
-            _HoverHint(title_label, self._ticket_fee_hint if title == "FEE" else pnl_hints[title])
+            _HoverHint(title_label, self._ticket_fee_hint if title == "PHÍ" else pnl_hints[title])
             label = ctk.CTkLabel(
-                box, text="NA", font=FONT_PREVIEW_VALUE,
-                text_color=COL_PREVIEW_TEXT, anchor="center", height=28,
+                box, text="—", font=("Cascadia Mono", 12),
+                text_color=COL_PREVIEW_TEXT, anchor="center", height=22,
             )
             label.pack(fill="x")
             setattr(self, title_attr, title_label)
@@ -538,13 +539,13 @@ class DashboardPanelsMixin:
         money_panel.grid(row=1, column=0, sticky="ew", pady=(5, 0))
         money_panel.grid_columnconfigure(1, weight=1)
         self.lbl_order_value_title = ctk.CTkLabel(
-            money_panel, text="VỐN + PHÍ", font=FONT_PREVIEW_TITLE, height=28,
+            money_panel, text="TỔNG DỰ KIẾN", font=("Segoe UI", 11), height=26,
             text_color=COL_PREVIEW_TEXT, anchor="w",
         )
         self.lbl_order_value_title.grid(row=0, column=0, sticky="w", padx=(12, 6), pady=2)
         _HoverHint(self.lbl_order_value_title, self._ticket_money_hint)
         self.lbl_order_value = ctk.CTkLabel(
-            money_panel, text="NA", font=FONT_PREVIEW_VALUE, height=28,
+            money_panel, text="—", font=("Cascadia Mono", 13, "bold"), height=26,
             text_color=COL_PREVIEW_TEXT, anchor="e",
         )
         self.lbl_order_value.grid(row=0, column=1, sticky="e", padx=(6, 12), pady=2)
@@ -562,10 +563,13 @@ class DashboardPanelsMixin:
             fg_color=COL_GRAY, button_color="#BFDBFE",
             button_hover_color="#64748B", corner_radius=8,
             dynamic_resizing=False,
+            text_color=COL_TEXT, text_color_disabled=COL_MUTED,
+            dropdown_fg_color=COL_SURFACE, dropdown_text_color=COL_TEXT,
+            dropdown_hover_color=COL_GRAY,
         )
         self.order_type_menu.grid(row=0, column=0, sticky="ew", padx=(0, 7))
         self.execute_button = ctk.CTkButton(
-            action, text="CACHE", font=("Segoe UI", 13, "bold"),
+            action, text="CACHE", font=("Segoe UI", 11, "bold"),
             height=38, fg_color="#16A34A", hover_color="#15803D",
             border_width=1, border_color=COL_GREEN,
             corner_radius=8, command=lambda: self._submit("BUY"),
@@ -639,6 +643,9 @@ class DashboardPanelsMixin:
         if config.VIKING_MODE:
             for widget in control.grid_slaves(row=3):
                 widget.grid_remove()
+            for widget in control.grid_slaves(row=2, column=0):
+                widget.grid_remove()
+            tools_row.grid_configure(column=0, columnspan=2, padx=7, pady=(2, 6))
             self.tp.master.grid_remove()
             self.sl.master.grid_remove()
 
@@ -646,14 +653,14 @@ class DashboardPanelsMixin:
         brand.pack(fill="x", padx=6, pady=(1, 0))
         self._startup_git_revision = git_revision()
         self.brand_label = ctk.CTkLabel(
-            brand, text=footer_text(self._startup_git_revision), font=("Segoe UI", 19, "bold"),
-            text_color="#1D4ED8", width=1, height=28,
+            brand, text=footer_text(self._startup_git_revision), font=("Segoe UI", 12),
+            text_color=COL_MUTED, width=1, height=24, anchor="w",
         )
         self.brand_label.pack(fill="x")
         _HoverHint(self.brand_label, f"Git HEAD khi mở app: {self._startup_git_revision}" if self._startup_git_revision
                    else "LOCAL: chưa xác định được Git HEAD của bản nguồn này.", placement="inside")
         self.brand_label.bind("<Configure>", lambda _event:
-            fit_label_text(self.brand_label, base_font=("Segoe UI", 19, "bold"), minimum_size=11), add="+")
+            fit_label_text(self.brand_label, base_font=("Segoe UI", 12), minimum_size=10), add="+")
 
     @staticmethod
     def _manual_input(
@@ -677,7 +684,7 @@ class DashboardPanelsMixin:
             padx=(0 if column == 0 else 4, 0), pady=(0, 4), sticky="ew",
         )
         title_widget = ctk.CTkLabel(
-            box, text=label, width=96, font=FONT_KEY,
+            box, text=label, width=82, font=("Segoe UI", 11, "bold"),
             text_color=COL_TITLE, anchor="w",
         )
         title_widget.grid(row=0, column=0, sticky="w", padx=(8, 2), pady=4)
@@ -3169,6 +3176,8 @@ class DashboardPanelsMixin:
             fg_color=button_bg,
             hover_color=button_hover,
             border_color=button_border,
+            text_color=action_text_color(button_bg),
+            text_color_disabled=action_text_color(button_bg),
         )
 
         tick_ts = float(tick.get("timestamp", 0.0) or 0.0)

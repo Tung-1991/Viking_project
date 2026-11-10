@@ -31,6 +31,18 @@ FONT_PREVIEW_TITLE = ("Segoe UI", 14, "bold", "italic")
 FONT_PREVIEW_VALUE = ("Cascadia Mono", 14)
 
 
+def action_text_color(background: str) -> str:
+    """Choose readable ink for both pale waiting states and filled actions."""
+    def luminance(color):
+        values = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in values]
+        return sum(v * w for v, w in zip(linear, (.2126, .7152, .0722)))
+
+    base = luminance(background)
+    return max((COL_TEXT, "#FFFFFF"), key=lambda color:
+               (max(base, luminance(color)) + .05) / (min(base, luminance(color)) + .05))
+
+
 def _order_form_key(subject: Any) -> tuple[str, ...]:
     """Scope a short-lived receipt/error to the form that produced it."""
     return tuple(

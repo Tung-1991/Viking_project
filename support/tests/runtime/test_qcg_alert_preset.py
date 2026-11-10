@@ -211,9 +211,9 @@ def test_native_rule_save_and_backtest_sync_keep_five_watched_four_trading(works
         rule_popup.save()
         assert saved and saved[-1]["rule_parameters"]["max_positions"] == 4
         assert saved[-1]["priority_alert_symbols"] == ["HCM", "CTS", "QCG"]
-        assert saved[-1]["rule_parameters"]["buy_ema_fast"] == 2
+        assert saved[-1]["rule_parameters"]["buy_ema_fast"] == 3
         assert saved[-1]["rule_parameters"]["buy_ema_slow"] == 6
-        assert saved[-1]["rule_parameters"]["buy_window_start"] == "13:15"
+        assert saved[-1]["rule_parameters"]["buy_window_start"] == "14:00"
     finally:
         rule_popup._close()
     backtest = BacktestPopup(ui_root, settings, None)
@@ -224,8 +224,8 @@ def test_native_rule_save_and_backtest_sync_keep_five_watched_four_trading(works
         assert values.priority_symbols == settings.priority_symbols
         assert values.priority_alert_symbols == ["HCM", "CTS", "QCG"]
         assert values.rule_parameters["max_positions"] == 4
-        assert values.rule_parameters["buy_ema_fast"] == 2 and values.rule_parameters["buy_ema_slow"] == 6
-        assert values.rule_parameters["buy_window_start"] == "13:15"
+        assert values.rule_parameters["buy_ema_fast"] == 3 and values.rule_parameters["buy_ema_slow"] == 6
+        assert values.rule_parameters["buy_window_start"] == "14:00"
     finally:
         backtest.close()
 

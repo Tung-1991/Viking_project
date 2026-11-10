@@ -1,5 +1,6 @@
 """Production Viking capability checks; all brokers/transports are local fakes."""
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -18,6 +19,15 @@ from viking_v2.trading.execution import ExecutionService
 from viking_v2.trading.orders import OrderQueue
 
 
+def test_viking_preset_only_overrides_the_requested_entry_pair_and_time():
+    from support.tools.apply_va_preset import PRESET_PATH
+    legacy = PRESET_PATH.with_name("VA_4_MA_50M.json")
+    expected = json.loads(legacy.read_text(encoding="utf-8-sig"))
+    expected["rule_parameters"].update(buy_ema_fast=3, buy_ema_slow=6, buy_window_start="14:00")
+    assert PRESET_PATH.name == "VIKING.json"
+    assert json.loads(PRESET_PATH.read_text(encoding="utf-8-sig")) == expected
+
+
 def test_new_viking_workspace_starts_with_the_launcher_preset(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "ACCOUNTS_ROOT", tmp_path / "accounts")
     settings = config.load_settings("NEW_VIKING")
@@ -26,8 +36,8 @@ def test_new_viking_workspace_starts_with_the_launcher_preset(tmp_path, monkeypa
     assert settings.priority_total_capital == 60_000_000
     assert settings.priority_allocations["IDC"]["limit_vnd"] == 17_000_000
     assert settings.rule_parameters["max_positions"] == 4
-    assert (settings.rule_parameters["buy_ema_fast"], settings.rule_parameters["buy_ema_slow"]) == (2, 6)
-    assert settings.rule_parameters["buy_window_start"] == "13:15"
+    assert (settings.rule_parameters["buy_ema_fast"], settings.rule_parameters["buy_ema_slow"]) == (3, 6)
+    assert settings.rule_parameters["buy_window_start"] == "14:00"
     assert settings.rule_parameters["buy_ema_va_lookback_enabled"] is True
     assert settings.rule_parameters["buy_ema_cross_sessions"] == 2
     assert settings.rule_parameters["dynamic_policy"] == "ALERT"
@@ -176,6 +186,9 @@ def test_viking_dashboard_is_paper_only_and_rule_is_inaccessible(tmp_path):
             app._rule_settings(); app._preload_rule_settings()
             assert app._rule_settings_popup is None
             assert app.cget('fg_color') == '#F4F7FB'
+            assert app.tp.get() == '9%'
+            assert '9%' in app.lbl_tp_title.cget('text')
+            assert app.lbl_price.cget('text') == 'Chờ giá DNSE'
             def luminance(color):
                 values = [int(color[i:i+2], 16) / 255 for i in (1, 3, 5)]
                 channels = [v / 12.92 if v <= 0.04045 else ((v + .055) / 1.055) ** 2.4 for v in values]
@@ -185,6 +198,11 @@ def test_viking_dashboard_is_paper_only_and_rule_is_inaccessible(tmp_path):
                     fg, bg = (luminance(button.cget(key)) for key in ('text_color', 'fg_color'))
                     assert (max(fg, bg) + .05) / (min(fg, bg) + .05) >= 4.5
                     assert button.cget('state') == 'normal'
+            foreground = app.execute_button.cget('text_color')
+            background = app.execute_button.cget('fg_color')
+            fg, bg = luminance(foreground), luminance(background)
+            assert (max(fg, bg) + .05) / (min(fg, bg) + .05) >= 4.5
+            assert app.order_type_menu.cget('text_color_disabled') == '#475569'
             for name in ('LỆNH', 'HỆ THỐNG', 'TỔNG QUAN'):
                 app.preview_tab_selector._buttons_dict[name].invoke()
                 assert app._preview_active_tab == name

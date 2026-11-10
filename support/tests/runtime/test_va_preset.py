@@ -59,10 +59,10 @@ def test_preset_changes_only_agreed_allocation_e_and_signal_fields_and_backup_is
     assert saved == target and backup.read_bytes() == original
     assert current["watchlist"] == current["priority_symbols"] == ["MSN", "VIX", "VPB", "IDC", "HCM", "CTS", "QCG"]
     assert current["priority_alert_symbols"] == ["HCM", "CTS", "QCG"]
-    assert current["rule_parameters"]["buy_ema_fast"] == 2
+    assert current["rule_parameters"]["buy_ema_fast"] == 3
     assert current["rule_parameters"]["buy_ema_slow"] == 6
     assert current["rule_parameters"]["buy_window_enabled"] is True
-    assert current["rule_parameters"]["buy_window_start"] == "13:15"
+    assert current["rule_parameters"]["buy_window_start"] == "14:00"
     assert current["rule_parameters"]["take_profit_pct"] == 9
     assert current["rule_parameters"]["take_profit_sell_pct"] == 35
     assert current["sell_wait_policy"] == "RECHECK"
@@ -137,7 +137,7 @@ def test_va_e_exits_on_intraday_ema_cross_independently_of_rsi(workspace, rsi_va
 
 
 @pytest.mark.parametrize("mode", ["REAL", "PAPER"])
-def test_entry_preset_uses_same_2_6_pair_for_service_and_rule_from_1315(workspace, tmp_path, monkeypatch, mode):
+def test_entry_preset_uses_same_3_6_pair_for_service_and_rule_from_1400(workspace, tmp_path, monkeypatch, mode):
     from datetime import datetime, timedelta
     from support.tests.signals.test_session_ema_cross import MinuteBroker, daily_bars, portfolio, rule_context
     from viking_v2.rules.business import StaticRule, StaticRuleParameters, indicator_snapshot
@@ -147,7 +147,7 @@ def test_entry_preset_uses_same_2_6_pair_for_service_and_rule_from_1315(workspac
 
     settings = tool.prepared_settings("PARTNER")
     params = StaticRuleParameters.from_dict(settings.rule_parameters)
-    at = datetime(2026, 11, 4, 13, 14, tzinfo=VN_TZ)
+    at = datetime(2026, 11, 4, 13, 59, tzinfo=VN_TZ)
     state = RuleStateStore(tmp_path / "entry-rules.json")
     state.sync_ema_watchlist(["VIX"], mode, now=at)
     service = SessionCrossService(SessionPriceCache(tmp_path / "entry-prices.json", MinuteBroker()), state)
@@ -157,14 +157,14 @@ def test_entry_preset_uses_same_2_6_pair_for_service_and_rule_from_1315(workspac
         bars = daily_bars(now, price)
         marks = indicator_snapshot(bars, params.buy_ema_fast, params.buy_ema_slow, params.rsi_period)
         cross = service.observe("VIX", mode, bars, marks, params, now, "HOSE")
-    assert marks["buy_ema_fast_period"] == 2 and marks["buy_ema_slow_period"] == 6
+    assert marks["buy_ema_fast_period"] == 3 and marks["buy_ema_slow_period"] == 6
     assert cross["state"] == "SESSION_ACTIVE"
     context = {**rule_context(bars, marks, cross), "symbol": "VIX"}
     rule = StaticRule(params)
     decision = rule.evaluate(context, portfolio())
     assert decision.action == "BUY"
     _, filtered = apply_buy_filters(rule, decision, context, portfolio(), {}, observed_at=now, exchange="HOSE")
-    assert filtered.action == "BUY" and filtered.details["buy_window"]["start"] == "13:15"
+    assert filtered.action == "BUY" and filtered.details["buy_window"]["start"] == "14:00"
     _, early = apply_buy_filters(rule, decision, context, portfolio(), {},
                                  observed_at=now - timedelta(minutes=1), exchange="HOSE")
     assert early.action == "WAIT" and early.reason == "BUY_WINDOW_WAIT"
@@ -370,7 +370,7 @@ def test_signal_opt_in_changes_only_agreed_intervals_and_keeps_buy_guards(
         **current.telegram_cooldown_minutes, "blocked_buy": 60, "buy_lost": 60, "system": 30,
     }
     assert saved.rule_parameters["buy_window_enabled"] is True
-    assert saved.rule_parameters["buy_window_start"] == "13:15"
+    assert saved.rule_parameters["buy_window_start"] == "14:00"
     assert env.read_bytes() == env_before
     assert (root / "runtime_config.json").read_bytes() == b"existing runtime must stay identical"
 
