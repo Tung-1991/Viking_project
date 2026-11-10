@@ -63,7 +63,12 @@ def prepared_settings(account_id: str) -> config.AppSettings:
     raw = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
         raise ValueError("settings.json khong hop le; khong ghi de.")
-    current = config.AppSettings.from_dict(raw).to_dict()
+    return merge_preset(config.AppSettings.from_dict(raw))
+
+
+def merge_preset(settings: config.AppSettings) -> config.AppSettings:
+    """Merge the validated launcher preset without reading/writing an account."""
+    current = settings.to_dict()
     preset = json.loads(PRESET_PATH.read_text(encoding="utf-8-sig"))
     if (not isinstance(preset, dict) or set(preset) != PRESET_FIELDS
             or preset.get("priority_alert_symbols") != ["HCM", "CTS", "QCG"]

@@ -5,7 +5,13 @@ mô phỏng vốn, entry và exit. `config.VIKING_MODE=True` buộc PAPER trong 
 khóa gửi/sửa/hủy lệnh REAL và các request thay đổi trạng thái DNSE kể cả có token.
 Daemon không đọc danh mục REAL; UI không đối soát tài khoản REAL.
 
-Giữ thuật toán và preset; cập nhật code không tự nạp preset. RULE, bypass giao cắt,
+Giữ thuật toán và preset; cập nhật code không tự nạp đè workspace đã có. Workspace
+Viking mới dùng cùng preset và bộ merge đã kiểm tra của launcher, không dùng bộ
+default kỹ thuật khác trong khi RULE bị ẩn. Preset: ngân sách 60 triệu, MAX 4 mã,
+EMA BUY 2/6, giờ mua 13:15, VA quét trước X=2, TP +9% bán 35% GỐC,
+ARM +4,5% bán 35% GỐC, DYNAMIC ALERT giữ lãi 72%, E AUTO 100% phần còn lại.
+Ngân sách phân bổ và số dư PAPER là hai cấu hình riêng; preset không reset số dư PAPER.
+RULE, bypass giao cắt,
 OTP và sửa chiến lược bị ẩn/chặn trong UI. Các mục mô tả RULE/REAL dưới đây là ghi chú
 lõi kế thừa để bảo trì, không cấp khả năng giao dịch thật cho bản VIKING.
 Telegram giữ cơ chế gửi/chống trùng/retry, thêm nhãn VIKING và MÔ PHỎNG.

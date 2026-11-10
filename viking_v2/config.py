@@ -656,6 +656,11 @@ def load_settings(account_id: str | None = None) -> AppSettings:
     except (OSError, ValueError, TypeError):
         settings = AppSettings().normalize()
         if not path.exists():
+            if VIKING_MODE:
+                # A hidden RULE must not leave a new workspace on unrelated
+                # dataclass defaults. Reuse the exact validated launcher merge.
+                from support.tools.apply_va_preset import merge_preset
+                settings = merge_preset(settings)
             save_settings(settings, account_id)
         return settings
 

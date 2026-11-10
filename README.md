@@ -10,6 +10,8 @@ Mở `START_SYSTEM.bat`: 1 mở VIKING, 2 cập nhật repo VIKING, 3 nạp pres
 
 - Kết nối DNSE dùng API Key/Secret và tài khoản nguồn dữ liệu; không cần OTP/token giao dịch.
 - Kết nối Telegram và chọn danh sách mã trong KẾT NỐI. Không tự nạp preset khi cập nhật code.
+- Workspace Viking mới khởi tạo bằng preset MayinTien/Midas đã lưu, qua cùng bộ merge
+  của launcher. Workspace đã có giữ cấu hình; chọn mục 3 để nạp lại preset khi cần.
 - VIKING khóa giao dịch REAL tại tầng thực thi và API, kể cả có token/cấu hình REAL cũ.
 - PAPER là mô phỏng; giá vốn, khối lượng, phí và PnL không phải kết quả khớp tại NSI.
   Telegram có nhãn `VIKING · MÔ PHỎNG`. Danh mục PAPER giữ quản lý vốn/slot hiện có;

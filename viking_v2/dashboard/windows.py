@@ -1173,7 +1173,6 @@ class HistoryPopup:
         self.on_refresh = on_refresh
         self.on_import_fees = on_import_fees
         if indicator_normalizer is None:
-            from .. import config
             from ..services.account_layout import account_file
             root = trace_store.path.parent if trace_store else config.RUNTIME_ROOT
             indicator_normalizer = DNSEIndicatorNormalizer(account_file(root, "market_bars.json"))

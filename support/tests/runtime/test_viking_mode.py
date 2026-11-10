@@ -18,6 +18,52 @@ from viking_v2.trading.execution import ExecutionService
 from viking_v2.trading.orders import OrderQueue
 
 
+def test_new_viking_workspace_starts_with_the_launcher_preset(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ACCOUNTS_ROOT", tmp_path / "accounts")
+    settings = config.load_settings("NEW_VIKING")
+    assert settings.paper_mode is True
+    assert settings.watchlist == ["MSN", "VIX", "VPB", "IDC", "HCM", "CTS", "QCG"]
+    assert settings.priority_total_capital == 60_000_000
+    assert settings.priority_allocations["IDC"]["limit_vnd"] == 17_000_000
+    assert settings.rule_parameters["max_positions"] == 4
+    assert (settings.rule_parameters["buy_ema_fast"], settings.rule_parameters["buy_ema_slow"]) == (2, 6)
+    assert settings.rule_parameters["buy_window_start"] == "13:15"
+    assert settings.rule_parameters["buy_ema_va_lookback_enabled"] is True
+    assert settings.rule_parameters["buy_ema_cross_sessions"] == 2
+    assert settings.rule_parameters["dynamic_policy"] == "ALERT"
+    assert settings.rule_parameters["take_profit_pct"] == 9
+    assert settings.rule_parameters["take_profit_sell_pct"] == 35
+    assert settings.rule_parameters["indicator_exit_policy"] == "AUTO"
+    assert settings.rule_parameters["sell_signal_use_rsi"] is False
+    assert {"NORMAL", "IND_EXIT", "TP"} == set(settings.bot_em_modes)
+    before = (config.account_root("NEW_VIKING") / "settings.json").read_bytes()
+    assert config.load_settings("NEW_VIKING").to_dict() == settings.to_dict()
+    assert (config.account_root("NEW_VIKING") / "settings.json").read_bytes() == before
+
+
+def test_viking_keeps_existing_workspace_preferences(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ACCOUNTS_ROOT", tmp_path / "accounts")
+    settings = config.AppSettings(watchlist=["FPT"])
+    settings.rule_parameters.update(buy_ema_fast=5, buy_ema_slow=10)
+    path = config.save_settings(settings, "EXISTING")
+    before = path.read_bytes()
+    loaded = config.load_settings("EXISTING")
+    assert loaded.watchlist == ["FPT"]
+    assert loaded.rule_parameters["buy_ema_fast"] == 5
+    assert path.read_bytes() == before
+
+
+def test_invalid_initial_preset_does_not_create_a_default_workspace(tmp_path, monkeypatch):
+    from support.tools import apply_va_preset
+    monkeypatch.setattr(config, "ACCOUNTS_ROOT", tmp_path / "accounts")
+    preset = tmp_path / "invalid.json"
+    preset.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(apply_va_preset, "PRESET_PATH", preset)
+    with pytest.raises(ValueError, match="Preset"):
+        config.load_settings("INVALID")
+    assert not (config.account_root("INVALID") / "settings.json").exists()
+
+
 def test_viking_cannot_restore_live_mode_or_ui_bypass_from_old_settings():
     assert config.VIKING_MODE is True
     settings = config.AppSettings(paper_mode=False)
@@ -130,6 +176,23 @@ def test_viking_dashboard_is_paper_only_and_rule_is_inaccessible(tmp_path):
             app._rule_settings(); app._preload_rule_settings()
             assert app._rule_settings_popup is None
             assert app.cget('fg_color') == '#F4F7FB'
+            def luminance(color):
+                values = [int(color[i:i+2], 16) / 255 for i in (1, 3, 5)]
+                channels = [v / 12.92 if v <= 0.04045 else ((v + .055) / 1.055) ** 2.4 for v in values]
+                return sum(v * w for v, w in zip(channels, (.2126, .7152, .0722)))
+            def readable(selector):
+                for button in selector._buttons_dict.values():
+                    fg, bg = (luminance(button.cget(key)) for key in ('text_color', 'fg_color'))
+                    assert (max(fg, bg) + .05) / (min(fg, bg) + .05) >= 4.5
+                    assert button.cget('state') == 'normal'
+            for name in ('LỆNH', 'HỆ THỐNG', 'TỔNG QUAN'):
+                app.preview_tab_selector._buttons_dict[name].invoke()
+                assert app._preview_active_tab == name
+                readable(app.preview_tab_selector)
+            for name in ('Manual', 'Bot', 'PREVIEW'):
+                app.info_tab_selector._buttons_dict[name].invoke()
+                assert app.log_tabview.get() == name
+                readable(app.info_tab_selector)
             from viking_v2.connections.window import ConnectionPopup
             popup = ConnectionPopup(app, app.settings, 'PAPER', app.real, lambda: None)
             app.update_idletasks()

@@ -888,10 +888,11 @@ class DashboardPanelsMixin:
             width=240, height=28, dynamic_resizing=False,
             font=("Segoe UI", 11, "bold"),
             fg_color=COL_SURFACE_2,
-            selected_color="#2563A6",
-            selected_hover_color="#2E73BB",
-            unselected_color=COL_GRAY,
-            unselected_hover_color="#BFDBFE",
+            text_color=COL_TEXT,
+            selected_color="#BFDBFE",
+            selected_hover_color="#93C5FD",
+            unselected_color=COL_SURFACE_2,
+            unselected_hover_color=COL_GRAY,
             command=self._select_info_tab,
         )
         self.info_tab_selector.grid(row=0, column=3, padx=(8, 0))
@@ -1011,8 +1012,9 @@ class DashboardPanelsMixin:
         self.preview_tab_selector = ctk.CTkSegmentedButton(
             page_header, values=["TỔNG QUAN", "LỆNH", "HỆ THỐNG"], width=320, height=28,
             dynamic_resizing=False, font=("Segoe UI", 11, "bold"),
-            selected_color="#2563A6", selected_hover_color="#2E73BB",
-            unselected_color=COL_GRAY, unselected_hover_color="#BFDBFE",
+            text_color=COL_TEXT,
+            selected_color="#BFDBFE", selected_hover_color="#93C5FD",
+            unselected_color=COL_SURFACE_2, unselected_hover_color=COL_GRAY,
             command=self._select_preview_tab,
         )
         self.preview_tab_selector.grid(row=0, column=1 if selector_parent is not None else 0,
