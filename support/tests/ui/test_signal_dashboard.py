@@ -22,7 +22,8 @@ SIGNAL_PROBE = textwrap.dedent('''
     from viking_v2.rules.state import RuleStateStore
     from viking_v2.services.signal_tracking import SignalEngine
     from support.tests.signals.test_signal_tracking import step
-    from datetime import datetime
+    from datetime import datetime, timedelta
+    from viking_v2.rules.business import StaticRuleParameters, indicator_snapshot
     from viking_v2.trading.market import VN_TZ
     ctk.set_appearance_mode('Light')
     with tempfile.TemporaryDirectory(prefix='viking-signal-ui-') as directory:
@@ -32,19 +33,21 @@ SIGNAL_PROBE = textwrap.dedent('''
         from viking_v2.dashboard.window import VikingApp
         app = VikingApp(account_id='PAPER', start_services=False)
         try:
+            if os.getenv('VIKING_UI_GEOMETRY'): app.geometry(os.environ['VIKING_UI_GEOMETRY'])
             app.update_idletasks()
             assert app.title().startswith('VIKING')
             for attr in ('paper', 'execution', 'queue', 'strategy_planner', 'execute_button', 'rule_button', 'quantity'):
                 assert not hasattr(app, attr), attr
             app.signal_store.set_enabled(True)
-            settings = config.AppSettings.from_dict({'signal_mode':'REALTIME', 'bot_em_modes':['TP','IND_EXIT'],
-                'rule_parameters': {'buy_window_enabled':False, 'buy_confirmation_enabled':False,
+            settings = config.AppSettings.from_dict({**app.settings.to_dict(), 'signal_mode':'REALTIME', 'bot_em_modes':['TP','IND_EXIT'],
+                'rule_parameters': {**app.settings.rule_parameters, 'buy_window_enabled':False, 'buy_confirmation_enabled':False,
                     'buy_signal_require_ema_cross':False, 'buy_signal_use_rsi':False,
                     'sell_signal_use_rsi':False, 'whipsaw_enabled':False}})
             desk = SimpleNamespace(settings=settings, store=app.signal_store,
                 engine=SignalEngine(app.signal_store, RuleStateStore(app.bridge.root / 'signal_rules.json')),
                 now=datetime(2026,11,11,14,5,tzinfo=VN_TZ).timestamp())
-            for symbol in ('VPB','MSN','VIX','IDC'): step(desk, symbol=symbol)
+            for symbol, price in (('VPB',22.3),('MSN',70.5),('VIX',16.25),('IDC',40.1)):
+                step(desk, symbol=symbol, price=price)
             app._render_signals()
             keys = app.signal_tree.get_children()
             assert len(keys) == 4
@@ -59,6 +62,13 @@ SIGNAL_PROBE = textwrap.dedent('''
             app.filter.set('Đã EXIT'); app._render_signals()
             assert len(app.signal_tree.get_children()) == 2
             app.filter.set('Tất cả'); app._render_signals()
+            assert 'preview' in app.market_tree['columns']
+            assert {'preview','sl','tp','protect'}.issubset(app.signal_tree['columns'])
+            assert len(app.market_tree.get_children()) >= len(app.settings.watchlist)
+            assert set(app.preview_labels) == {'entry','indicators','whipsaw','exit'}
+            assert 'EMA BUY' in app.preview_labels['indicators'].cget('text')
+            assert 'RSI' in app.preview_labels['indicators'].cget('text')
+            assert app.scan_button.cget('text') in {'BOT ON','BOT OFF'}
             assert [app.menu.entrycget(i,'label') for i in range(app.menu.index('end')+1)] == [
                 'THEO DÕI / TIẾP TỤC','TẠM NGỪNG BÁO','EXIT — KẾT THÚC']
             app._open_connections(); app.update_idletasks()
@@ -67,6 +77,33 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert not (app.bridge.root / 'pending_orders.json').exists()
             assert not (app.bridge.root / 'paper_state.json').exists()
             if os.getenv('VIKING_UI_IMAGE'):
+                # Demonstration values exist only inside this isolated process.
+                # Nothing is written to the user's workspace or transmitted.
+                prices = {'MSN':70.5,'VIX':16.25,'VPB':22.3,'IDC':40.1,'HCM':25.1,'CTS':22.0,'QCG':14.3}
+                stamp = datetime.now(VN_TZ)
+                rows = lambda price: [dict(time=(stamp-timedelta(days=65-i)).date().isoformat(),
+                    open=price*(.9+i*.0015), high=price*(.91+i*.0015), low=price*(.89+i*.0015),
+                    close=price*(.9+i*.0015), volume=1000000+i*10000, closed=True) for i in range(65)]
+                app._market_cache = {'symbols':{s:rows(p) for s,p in prices.items()}}
+                app.signal_store.set_enabled(False)
+                app._status = {'heartbeat_at':time.time(),'daemon_status':'RUNNING','market_status':'OPEN',
+                    'bot_enabled':False,'ticks':{s:dict(symbol=s,price=p,reference=p*.995,high=p*1.01,
+                        low=p*.99,ceiling_price=p*1.07,floor_price=p*.93,volume=1250000,timestamp=time.time()) for s,p in prices.items()},
+                    'decisions':{}}
+                p = StaticRuleParameters.from_dict(app.settings.rule_parameters)
+                for symbol, history in app._market_cache['symbols'].items():
+                    marks = indicator_snapshot(history,p.buy_ema_fast,p.buy_ema_slow,p.rsi_period,
+                        sell_fast=p.sell_ema_fast,sell_slow=p.sell_ema_slow)
+                    app._status['decisions'][symbol] = {'symbol':symbol,'action':'WAIT','reason':'BUY_WINDOW_WAIT',
+                        'details':{'updated_at':time.time(),'execution_mode':'PAPER','indicators':marks,
+                            'ema_cross':{'state':'SESSION_ACTIVE','valid':True,'ready':True},
+                            'entry_checks':{'whipsaw_crossovers':0}}}
+                app.bridge.status_store.write(app._status)
+                app._selected_signal = None
+                app.symbol.set('VPB')
+                app.signal_tree.selection_remove(app.signal_tree.selection())
+                app._render_signals(); app._render_scan()
+                app.notice_label.configure(text='KIỂM THỬ OFFLINE · Dữ liệu minh họa trong runtime tạm, không gửi lệnh/Telegram')
                 app.update(); time.sleep(.2); app.update()
                 from PIL import ImageGrab
                 import ctypes
@@ -85,3 +122,22 @@ def test_signal_dashboard_controls_and_no_order_paths():
         text=True, encoding="utf-8", errors="replace", timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "VIKING_SIGNAL_UI_OK" in result.stdout
+
+
+def test_compact_window_keeps_preview_visible():
+    insertion = textwrap.dedent('''
+        app.deiconify(); app.update(); time.sleep(.2); app.update()
+        assert app.preview_frame.winfo_ismapped()
+        assert app.preview_frame.winfo_rooty()+app.preview_frame.winfo_height() <= app.winfo_rooty()+app.winfo_height()
+        assert app.market_tree.winfo_height() > 65
+        assert app.signal_tree.winfo_height() > 65
+        app._open_connections(); app.update_idletasks()
+    ''').strip()
+    marker = next(line for line in SIGNAL_PROBE.splitlines() if line.strip() == 'app._open_connections(); app.update_idletasks()')
+    indentation = marker[:len(marker)-len(marker.lstrip())]
+    script = SIGNAL_PROBE.replace(marker, textwrap.indent(insertion, indentation))
+    root = Path(__file__).resolve().parents[3]
+    result = subprocess.run([sys.executable, '-c', script], cwd=root,
+        env={**os.environ, 'PYTHONIOENCODING':'utf-8', 'VIKING_UI_GEOMETRY':'1200x760', 'VIKING_UI_IMAGE':''},
+        capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=45)
+    assert result.returncode == 0, result.stdout + result.stderr

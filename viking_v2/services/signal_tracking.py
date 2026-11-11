@@ -173,8 +173,7 @@ class SignalEngine:
             return None
         with self.store.database:
             raw = self.store.read()
-            if not raw["scan_enabled"]:
-                return None
+            enabled = raw["scan_enabled"]
             row = next((r for r in raw["signals"].values() if r["symbol"] == symbol and r["status"] != "CLOSED"), None)
             if row and now < row["observed_at"]:
                 return None
@@ -198,7 +197,7 @@ class SignalEngine:
                 require_cross=False)
             if buy or known:
                 level["valid"] = buy
-            if buy and not row and context.get("entry_allowed", True):
+            if enabled and buy and not row and context.get("entry_allowed", True):
                 cross = entry.details.get("ema_cross") or {}
                 occurrence = str(cross.get("cross_id") or f"LEVEL|{level['number']}")
                 key = identity(f"{symbol}|{occurrence}")
@@ -223,6 +222,8 @@ class SignalEngine:
                 observe_arm_repeat(marks, price=price, entry=row["entry_price"], arm_pct=rule.params.normal_arm_pct)
                 decision = rule.evaluate({**context, "signal_position": marks}, {}, signal_only=True)
                 details = decision.details
+                row["preview"] = {"entry": deepcopy(entry.details), "exit": deepcopy(details),
+                                  "exit_reason": decision.reason, "exit_event": decision.event}
                 if "indicator_exit_state" in details:
                     marks["indicator_exit_state"] = details["indicator_exit_state"]
                 if details.get("normal_should_arm"):
@@ -245,7 +246,7 @@ class SignalEngine:
                                   str(details.get("normal_event_count", 0) + 1) if kind in {"ARM", "DYN"} else "1")
                     event_id = identity(f"{row['id']}|{kind}|{occurrence}")
                     # Selected late: only current conditions may produce a new notice.
-                    if row["status"] == "FOLLOWING":
+                    if enabled and row["status"] == "FOLLOWING":
                         event_id = self.store.enqueue(raw, row, kind, occurrence, now,
                             pct=details.get("sell_share_pct", details.get("indicator_exit_sell_pct", 100)),
                             basis=details.get("sell_basis", details.get("indicator_exit_sell_basis", "REMAINING")))
@@ -269,9 +270,9 @@ class SignalEngine:
                             or (old_event["kind"] == "E" and details.get("indicator_exit_active"))
                             or (old_event["kind"] in {"ARM", "DYN"} and price <= old_event["price"] and price > row["entry_price"])):
                         row["live_event"] = previous_live
-                        if row["status"] == "FOLLOWING" and known_exit and old_event.get("retired") and not old_event.get("sent_at"):
+                        if enabled and row["status"] == "FOLLOWING" and known_exit and old_event.get("retired") and not old_event.get("sent_at"):
                             old_event.update(retired=False, observed_at=now, price=price)
-                        elif row["status"] == "FOLLOWING" and known_exit and not old_event.get("sent_at") and not old_event.get("lease"):
+                        elif enabled and row["status"] == "FOLLOWING" and known_exit and not old_event.get("sent_at") and not old_event.get("lease"):
                             old_event.update(observed_at=now, price=price)
             self.store.store.write(raw)
             return entry

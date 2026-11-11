@@ -11,6 +11,8 @@
 - `config.VIKING_MODE=True` là khả năng cố định của sản phẩm, không cho settings/env mở REAL.
   DNSE dùng dữ liệu; gửi/sửa/hủy lệnh thật và OTP/token phải bị chặn ở backend/API.
 - UI sáng, tên VIKING, bảng tín hiệu và menu chuột phải; không đặt lệnh hoặc sửa RULE.
+  Giữ preview chỉ đọc, số giá/chỉ báo, bảng mã có PREVIEW/EMA/RSI/WHIPSAW và các mốc exit.
+  Blackbox chỉ ẩn phần chỉnh setting; không được lược bỏ thông tin quan sát/preview.
   Telegram ghi TÍN HIỆU THAM CHIẾU, không coi tín hiệu là giao dịch NSI đã khớp.
 - Một agent mặc định. Chỉ dùng subagent hoặc Linear khi Kaiser yêu cầu cho VIKING.
 - Repo đích duy nhất `https://github.com/Tung-1991/Viking_project.git`, nhánh main.

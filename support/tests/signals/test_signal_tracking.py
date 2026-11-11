@@ -354,3 +354,20 @@ def test_invalid_prices_and_mismatched_strategy_evidence_are_ignored(desk):
     context["_signal_strategy"] = {"rule_parameters": {"buy_ema_fast": 99}}
     assert desk.engine.process(context, desk.settings, tick, now=desk.now) is None
     assert desk.store.records() == []
+
+
+def test_bot_off_still_computes_preview_but_cannot_create_or_deliver_signals(desk):
+    desk.store.set_enabled(False)
+    decision = step(desk)
+    assert decision.action == "BUY" and decision.details["indicators"]["buy_ema_fast"] > 0
+    assert desk.store.records() == [] and desk.store.read()["outbox"] == {}
+    desk.store.set_enabled(True)
+    step(desk)
+    key = follow(desk)
+    desk.store.set_enabled(False)
+    step(desk, price=11, sell=True)
+    row = desk.store.records()[0]
+    assert row["id"] == key and row["last_price"] == 11 and not row["last_exit"]
+    assert row["preview"]["exit"]
+    assert not [e for e in desk.store.read()["outbox"].values() if e["kind"] != "BUY"]
+    assert desk.store.claim(now=desk.now) is None

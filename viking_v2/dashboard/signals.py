@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import os
+import json
 import re
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from ..services.signal_tracking import SignalTrackingStore, STATUSES, deliver_si
 from ..trading.durable import AccountLease
 from ..trading.market import VN_TZ
 from .display import initial_geometry, manage_window_display
+from .signal_preview import preview, money, PHASES, REASONS, number
 
 
 class SignalApp(ctk.CTk):
@@ -51,11 +53,15 @@ class SignalApp(ctk.CTk):
         self._start_services_enabled = start_services
         self._connection_window = None
         self._status = {}
+        self._market_cache = {}
+        self._cache_mtime = None
+        self._preview_models = {}
+        self._selected_signal = None
         self.filter = tk.StringVar(value="Tất cả")
         self.symbol = tk.StringVar(value=next(iter(self.settings.watchlist), ""))
         self.title(window_title("TÍN HIỆU THAM CHIẾU"))
-        self.geometry(initial_geometry(self, 1480, 880))
-        self.minsize(1050, 640)
+        self.geometry(initial_geometry(self, 1650, 980))
+        self.minsize(1100, 730)
         self.configure(fg_color=self.BG)
         manage_window_display(self)
         self._build_signal_layout()
@@ -68,94 +74,13 @@ class SignalApp(ctk.CTk):
         return ctk.CTkLabel(parent, text=text, font=("Segoe UI", size), text_color=color or self.TEXT, **kwargs)
 
     def _button(self, parent, text, command, **kwargs):
+        height = kwargs.pop("height", 36)
         return ctk.CTkButton(parent, text=text, command=command, fg_color=self.BLUE,
-                            hover_color="#164A78", text_color="#FFFFFF", height=36, **kwargs)
+                            hover_color="#164A78", text_color="#FFFFFF", height=height, **kwargs)
 
     def _build_signal_layout(self):
-        self.grid_columnconfigure(1, weight=1)
-        self.grid_rowconfigure(0, weight=1)
-        left = ctk.CTkFrame(self, fg_color=self.SURFACE, width=290, corner_radius=0)
-        left.grid(row=0, column=0, sticky="nsew")
-        left.grid_propagate(False)
-        self._label(left, "VIKING", 32, self.BLUE, anchor="w").pack(fill="x", padx=22, pady=(24, 0))
-        self._label(left, "TRẠM TÍN HIỆU CKCS", 12, self.MUTED, anchor="w").pack(fill="x", padx=23)
-        self.session_label = self._label(left, "PHIÊN · CHỜ DỮ LIỆU", 12, self.MUTED, anchor="w")
-        self.session_label.pack(fill="x", padx=22, pady=(24, 5))
-        self.health_label = self._label(left, "DNSE · --\nTelegram · --", 12, self.MUTED, anchor="w", justify="left")
-        self.health_label.pack(fill="x", padx=22, pady=(0, 12))
-        self.scan_button = self._button(left, "BẬT QUÉT", self._toggle_scan)
-        self.scan_button.pack(fill="x", padx=20, pady=5)
-        self._button(left, "KẾT NỐI", self._open_connections).pack(fill="x", padx=20, pady=5)
-        self._label(left, "DANH SÁCH MÃ QUÉT", 13, self.MUTED, anchor="w").pack(fill="x", padx=22, pady=(22, 7))
-        self.watchlist_box = ctk.CTkTextbox(left, height=140, font=("Segoe UI", 14),
-                                          fg_color="#F1F5F9", text_color=self.TEXT, corner_radius=8, wrap="word")
-        self.watchlist_box.pack(fill="x", padx=20)
-        self.watchlist_box.insert("1.0", ", ".join(self.settings.watchlist))
-        self._button(left, "LƯU DANH SÁCH", self._save_watchlist).pack(fill="x", padx=20, pady=(8, 5))
-        self.symbol_picker = ctk.CTkOptionMenu(left, variable=self.symbol,
-            values=self.settings.watchlist or ["--"], fg_color="#E2E8F0", button_color=self.BLUE,
-            text_color=self.TEXT, command=lambda _: self._render_quote())
-        self.symbol_picker.pack(fill="x", padx=20, pady=(22, 5))
-        self.quote_label = self._label(left, "--", 30, self.BLUE)
-        self.quote_label.pack(fill="x", padx=20)
-        self.quote_time_label = self._label(left, "Giá tham chiếu", 11, self.MUTED)
-        self.quote_time_label.pack(fill="x", padx=20)
-        self._label(left, footer_text(git_revision()), 11, self.MUTED).pack(side="bottom", pady=14)
-
-        main = ctk.CTkFrame(self, fg_color="transparent")
-        main.grid(row=0, column=1, sticky="nsew", padx=22, pady=22)
-        main.grid_columnconfigure(0, weight=1)
-        main.grid_rowconfigure(3, weight=1)
-        self._label(main, "BẢNG TÍN HIỆU", 25, self.TEXT, anchor="w").grid(row=0, column=0, sticky="w")
-        self._label(main, "Chọn tín hiệu để theo dõi exit · EXIT kết thúc vòng theo dõi", 12,
-                    self.MUTED, anchor="w").grid(row=1, column=0, sticky="w", pady=(2, 16))
-        controls = ctk.CTkFrame(main, fg_color="transparent")
-        controls.grid(row=2, column=0, sticky="ew", pady=(0, 12))
-        self.filter_picker = ctk.CTkOptionMenu(controls, variable=self.filter,
-            values=["Tất cả", *STATUSES.values()], fg_color=self.BLUE,
-            command=lambda _: self._render_signals())
-        self.filter_picker.pack(side="left")
-        self.count_label = self._label(controls, "", 12, self.MUTED)
-        self.count_label.pack(side="right")
-        surface = ctk.CTkFrame(main, fg_color=self.SURFACE, corner_radius=10)
-        surface.grid(row=3, column=0, sticky="nsew")
-        surface.grid_rowconfigure(0, weight=1)
-        surface.grid_columnconfigure(0, weight=1)
-        style = ttk.Style(self)
-        style.theme_use("clam")
-        scale = ctk.ScalingTracker.get_widget_scaling(self)
-        style.configure("Signal.Treeview", background=self.SURFACE, fieldbackground=self.SURFACE,
-            foreground=self.TEXT, rowheight=round(38 * scale), font=("Segoe UI", round(11 * scale)), borderwidth=0)
-        style.configure("Signal.Treeview.Heading", background="#E8EEF5", foreground=self.TEXT,
-            font=("Segoe UI", round(10 * scale), "bold"), padding=(8, round(10 * scale)), relief="flat")
-        style.map("Signal.Treeview", background=[("selected", "#245D94")], foreground=[("selected", "#FFFFFF")])
-        columns = ("symbol", "id", "entry_at", "entry_price", "last_price", "change", "status", "last_exit")
-        self.signal_tree = ttk.Treeview(surface, columns=columns, show="headings", selectmode="extended", style="Signal.Treeview")
-        heading_font = tkfont.Font(self, family="Segoe UI", size=round(10 * scale), weight="bold")
-        for key, title, width in zip(columns,
-                ("MÃ", "ID", "THỜI ĐIỂM ENTRY", "GIÁ ENTRY", "GIÁ HIỆN TẠI", "BIẾN ĐỘNG", "TRẠNG THÁI", "EXIT GẦN NHẤT"),
-                (65, 85, 145, 100, 100, 90, 135, 100)):
-            self.signal_tree.heading(key, text=title)
-            minimum = heading_font.measure(title) + round(18 * scale)
-            self.signal_tree.column(key, width=max(round(width * scale), minimum), minwidth=minimum,
-                                    anchor="center", stretch=key in {"entry_at", "status"})
-        self.signal_tree.tag_configure("FOLLOWING", background="#EFF8F3")
-        self.signal_tree.tag_configure("PAUSED", background="#FFF7E6")
-        self.signal_tree.tag_configure("CLOSED", foreground="#7C8B9C")
-        self.signal_tree.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 0))
-        sy = ttk.Scrollbar(surface, orient="vertical", command=self.signal_tree.yview)
-        sy.grid(row=0, column=1, sticky="ns", pady=8)
-        sx = ttk.Scrollbar(surface, orient="horizontal", command=self.signal_tree.xview)
-        sx.grid(row=1, column=0, sticky="ew", padx=8)
-        self.signal_tree.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
-        self.signal_tree.bind("<Button-3>", self._context_menu)
-        self.signal_tree.bind("<Control-a>", self._select_all)
-        self.menu = tk.Menu(self, tearoff=False, bg="#FFFFFF", fg=self.TEXT, activebackground="#DCEAF7")
-        for label, action in (("THEO DÕI / TIẾP TỤC", "FOLLOW"), ("TẠM NGỪNG BÁO", "PAUSE"), ("EXIT — KẾT THÚC", "EXIT")):
-            self.menu.add_command(label=label, command=lambda a=action: self._transition(a))
-        self.notice_label = self._label(main, "Chuột phải để thao tác · Ctrl/Shift để chọn nhiều tín hiệu", 12, self.MUTED, anchor="w")
-        self.notice_label.grid(row=4, column=0, sticky="ew", pady=(12, 0))
-        self._render_signals()
+        from .signal_panels import build_layout
+        build_layout(self)
 
     def _select_all(self, _event=None):
         self.signal_tree.selection_set(self.signal_tree.get_children())
@@ -177,29 +102,128 @@ class SignalApp(ctk.CTk):
 
     def _render_signals(self):
         records = self.signal_store.records()
+        self._refresh_models(records)
         visible = [row for row in records if self.filter.get() in {"Tất cả", STATUSES[row["status"]]}]
         desired = {row["id"] for row in visible}
         for key in self.signal_tree.get_children():
             if key not in desired:
                 self.signal_tree.delete(key)
         for index, row in enumerate(visible):
-            values = (row["symbol"], row["id"][:8], datetime.fromtimestamp(row["entry_at"], VN_TZ).strftime("%d/%m %H:%M:%S"),
-                f"{row['entry_price'] * 1000:,.0f}", f"{row['last_price'] * 1000:,.0f}",
-                f"{(row['last_price'] / row['entry_price'] - 1) * 100:+.2f}%", STATUSES[row["status"]], row["last_exit"] or "—")
+            model = preview(row["symbol"], self.settings, self._status, self._market_cache, row)
+            state = model["preview"]
+            if row["status"] in {"FOLLOWING", "PAUSED"}:
+                reason = (row.get("preview") or {}).get("exit_reason")
+                state = REASONS.get(reason, model["exit_state"]) if model["live"] else "CHỜ GIÁ / GIÁ LƯU"
+            fields = {"symbol": row["symbol"], "id": row["id"][:8],
+                "entry_at": datetime.fromtimestamp(row["entry_at"], VN_TZ).strftime("%d/%m %H:%M"),
+                "entry_price": money(row["entry_price"]), "last_price": money(row["last_price"]),
+                "change": f"{(row['last_price'] / row['entry_price'] - 1) * 100:+.2f}%", "preview": state,
+                "sl": money(model["sl"]), "tp": money(model["tp"]), "protect": money(model["protect"]),
+                "status": STATUSES[row["status"]], "last_exit": row["last_exit"] or "—"}
+            values = tuple(fields[key] for key in self.signal_tree["columns"])
             if self.signal_tree.exists(row["id"]):
                 self.signal_tree.item(row["id"], values=values, tags=(row["status"],))
                 self.signal_tree.move(row["id"], "", index)
             else:
                 self.signal_tree.insert("", index, iid=row["id"], values=values, tags=(row["status"],))
         active = sum(row["status"] == "FOLLOWING" for row in records)
-        self.count_label.configure(text=f"{len(self.settings.watchlist)} mã quét  ·  {active} đang theo dõi  ·  {len(records)} tín hiệu")
+        self.count_label.configure(text=f"{len(self.settings.watchlist)} mã  ·  {active} theo dõi exit  ·  {len(records)} tín hiệu")
+        self._render_market_board()
+        self._render_quote()
+
+    def _refresh_models(self, records=None):
+        path = self.bridge.market_cache_path
+        try:
+            modified = path.stat().st_mtime_ns
+            if modified != self._cache_mtime:
+                value = json.loads(path.read_text(encoding="utf-8-sig"))
+                self._market_cache = value if isinstance(value, dict) else {}
+                self._cache_mtime = modified
+        except (OSError, ValueError):
+            pass
+        records = self.signal_store.records() if records is None else records
+        self._records = {row["id"]: row for row in records}
+        universe = list(dict.fromkeys([*self.settings.watchlist,
+            *[row["symbol"] for row in records if row["status"] != "CLOSED"]]))
+        selected = self._records.get(self._selected_signal)
+        models = {}
+        for symbol in universe:
+            record = next((row for row in records if row["symbol"] == symbol and row["status"] != "CLOSED"), None)
+            if selected and selected["symbol"] == symbol:
+                record = selected
+            models[symbol] = preview(symbol, self.settings, self._status, self._market_cache, record)
+        self._preview_models = models
+
+    def _render_market_board(self):
+        models = self._preview_models
+        for symbol in self.market_tree.get_children():
+            if symbol not in models:
+                self.market_tree.delete(symbol)
+        for index, (symbol, model) in enumerate(models.items()):
+            values = (symbol, money(model["price"]), f"{model['change']:+.2f}%" if model["change"] is not None else "--",
+                model["preview"], model["buy_ema"], model["sell_ema"], model["rsi"], model["whipsaw"])
+            tag = "BUY" if model["decision_fresh"] and model["preview"].startswith("ĐẠT BUY") else "cached" if not model["live"] else ""
+            if self.market_tree.exists(symbol):
+                self.market_tree.item(symbol, values=values, tags=(tag,))
+                self.market_tree.move(symbol, "", index)
+            else:
+                self.market_tree.insert("", index, iid=symbol, values=values, tags=(tag,))
+
+    def _select_market(self, _event=None):
+        selected = self.market_tree.selection()
+        if selected:
+            self.symbol.set(selected[0])
+            self._selected_signal = None
+            self._render_quote()
+
+    def _select_signal(self, _event=None):
+        selected = self.signal_tree.selection()
+        record = self._records.get(selected[0]) if selected else None
+        if record:
+            self._selected_signal = record["id"]
+            self.symbol.set(record["symbol"])
+            self._preview_models[record["symbol"]] = preview(record["symbol"], self.settings, self._status, self._market_cache, record)
+            self._render_quote()
+
+    def _select_symbol(self):
+        self._selected_signal = None
+        self._refresh_models()
+        self._render_quote()
 
     def _render_quote(self):
         symbol = self.symbol.get()
-        tick = (self._status.get("ticks") or {}).get(symbol) or (self._status.get("last_valid_ticks") or {}).get(symbol) or {}
-        price = tick.get("price", 0) or 0
-        self.quote_label.configure(text=f"{float(price) * 1000:,.0f}đ" if price else "--")
-        self.quote_time_label.configure(text="Giá lưu / ngoài phiên" if tick.get("frozen") or tick.get("stale") else "Giá thị trường · DNSE")
+        model = self._preview_models.get(symbol) or preview(symbol, self.settings, self._status, self._market_cache)
+        color = "#15803D" if (model["change"] or 0) > 0 else "#DC2626" if (model["change"] or 0) < 0 else self.BLUE
+        self.quote_label.configure(text=f"{money(model['price'])}đ" if model["price"] else "--", text_color=color)
+        self.change_label.configure(text=f"{model['change']:+.2f}% so với tham chiếu" if model["change"] is not None else "Chờ giá tham chiếu", text_color=color)
+        self.quote_time_label.configure(text=model["source"])
+        for key, label in self.quote_metrics.items():
+            value = model.get(key)
+            label.configure(text=f"{int(value):,}" if key == "volume" and number(value) is not None else money(value))
+        p = model["params"]
+        self.preview_source.configure(text=f"{symbol or '--'} · {model['source']} · {model['phase']}")
+        cross = model["cross_details"]
+        scope = f"{p.buy_ema_cross_mode} · {p.buy_ema_cross_sessions} phiên"
+        self.preview_labels["entry"].configure(text=(f"{model['preview']}\n{model['cross']}\n{scope}\n"
+            f"Giờ mua: {p.buy_window_start if p.buy_window_enabled else 'Cả phiên'}\n"
+            f"Nguồn: {'giá mới' if model['live'] else 'giá lưu / chờ kết nối'}"))
+        atr = f"{model['atr_pct']:.2f}%" if number(model["atr_pct"]) is not None else "--"
+        self.preview_labels["indicators"].configure(text=(f"EMA BUY {p.buy_ema_fast}/{p.buy_ema_slow}\n{model['buy_ema']}\n"
+            f"EMA SELL {p.sell_ema_fast}/{p.sell_ema_slow}\n{model['sell_ema']}\nRSI {p.rsi_period}: {model['rsi']}\nATR14: {atr}"))
+        confirmation = model["confirmation"]
+        confirm = f"{confirmation.get('minutes_held', 0):g}/{p.buy_confirmation_minutes} phút" if p.buy_confirmation_enabled else "OFF theo preset"
+        self.preview_labels["whipsaw"].configure(text=(f"WHIPSAW: {model['whipsaw']}\nCửa sổ: {p.whipsaw_x} phiên\n"
+            f"Bộ lọc: {'ON' if p.whipsaw_enabled else 'OFF theo preset'}\nXác nhận BUY: {confirm}\n"
+            f"RSI BUY: {'ON' if p.buy_signal_use_rsi else 'OFF'} · SELL: {'ON' if p.sell_signal_use_rsi else 'OFF'}"))
+        modes = model["settings"].bot_em_modes
+        reference = "Giá tín hiệu" if model["tracked"] else "Thử theo giá đang xem"
+        tp = f"TP +{p.take_profit_pct:g}%: {money(model['tp'])}" if "TP" in modes else "TP: OFF theo preset"
+        sl = f"SL: {money(model['sl'])}" if model["settings"].bot_sl_enabled else "SL: OFF theo preset"
+        protect = f"Bảo vệ: {money(model['protect'])}" if "NORMAL" in modes else "ARM/DYN: OFF theo preset"
+        e = f"EMA {p.sell_ema_fast}/{p.sell_ema_slow}" if "IND_EXIT" in modes else "OFF theo preset"
+        self.preview_labels["exit"].configure(text=(f"{reference}: {money(model['entry_price'])}\n{tp}\n{sl}\n"
+            f"ARM +{p.normal_arm_pct:g}%: {money(model['arm_price'])}\n{protect}\n"
+            f"DYN giữ lãi {p.normal_retention_pct:g}% · MFE {model['mfe']:.2f}%\nE EXIT: {e}"))
 
     def _toggle_scan(self):
         enabled = not self.signal_store.read()["scan_enabled"]
@@ -208,7 +232,8 @@ class SignalApp(ctk.CTk):
         self._render_scan()
 
     def _render_scan(self):
-        self.scan_button.configure(text="DỪNG QUÉT" if self.signal_store.read()["scan_enabled"] else "BẬT QUÉT")
+        enabled = self.signal_store.read()["scan_enabled"]
+        self.scan_button.configure(text="BOT ON" if enabled else "BOT OFF", fg_color="#187447" if enabled else self.BLUE)
 
     def _save_watchlist(self):
         symbols = list(dict.fromkeys(re.findall(r"[A-Z][A-Z0-9]{1,9}", self.watchlist_box.get("1.0", "end").upper())))
@@ -309,11 +334,13 @@ class SignalApp(ctk.CTk):
         self._render_scan()
         status = self._status
         healthy = time.time() - float(status.get("heartbeat_at", 0) or 0) < 10 and status.get("daemon_status") == "RUNNING"
-        self.session_label.configure(text=f"PHIÊN · {status.get('market_status', '--')}")
+        phase = status.get('market_status', 'OFFLINE')
+        self.session_label.configure(text=f"PHIÊN · {PHASES.get(phase, phase)}")
         token = os.getenv(self.settings.telegram_token_env, "")
         tele_ready = bool(self.settings.telegram_enabled and token and self.settings.telegram_chat_id)
         data_ready = healthy and status.get("market_status") not in {"NOT_CONFIGURED", "OFFLINE"}
-        self.health_label.configure(text=f"DNSE · {'Đang cập nhật' if data_ready else 'Chờ kết nối'}\nTelegram · {'Đã cấu hình' if tele_ready else 'Chưa bật / cấu hình'}")
+        dnse_state = "Đang cập nhật" if data_ready else "Chưa cấu hình API" if phase == "NOT_CONFIGURED" else "Chờ kết nối"
+        self.health_label.configure(text=f"DNSE · {dnse_state}\nTelegram · {'Đã cấu hình' if tele_ready else 'Chưa bật / cấu hình'}")
         if self._delivery_future is None or self._delivery_future.done():
             if tele_ready and self._start_services_enabled and self.signal_store.read()["scan_enabled"]:
                 self._delivery_future = self._delivery.submit(self._send_pending, token, self.settings.telegram_chat_id)

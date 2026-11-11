@@ -17,6 +17,10 @@ Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execu
   Không gửi exit hết điều kiện, chưa chọn theo dõi, tạm ngừng hoặc đã EXIT.
 - Restart giữ trạng thái. Không nhập lệnh PAPER hay gửi lại thông báo giao dịch cũ.
 - Rule chỉ ẩn UI; settings/preset còn cho bảo trì. Khóa REAL vẫn cố định ở backend/API.
+- Giữ UI theo dõi đầy đủ: bảng mã và các cột PREVIEW/EMA BUY/SELL/RSI/WHIPSAW,
+  bảng tín hiệu với SL/TP/bảo vệ, preview giao cắt/giờ mua/xác nhận/ATR/exit và số giá.
+  BOT OFF không làm mất preview: daemon vẫn tính quyết định chỉ đọc, không sinh tín hiệu/outbox.
+  Cache nến chỉ cung cấp số tham khảo, không được gắn nhãn BUY mới hoặc trộn sai cặp EMA.
 
 Regression: `signals/test_signal_tracking.py`, `runtime/test_viking_mode.py`.
 Các mục giao dịch bên dưới chỉ là lõi kế thừa, không phải luồng vận hành hiện tại.

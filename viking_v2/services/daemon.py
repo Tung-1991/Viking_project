@@ -661,7 +661,7 @@ def run(account_id: str | None = None) -> int:
                             if not tick:
                                 decisions.pop(symbol, None)
                             if tick:
-                                if not config.VIKING_MODE and (settings.priority_capital_enabled or settings.priority_symbols):
+                                if config.VIKING_MODE or settings.priority_capital_enabled or settings.priority_symbols:
                                     tick = tick_with_price_bound(tick, client.get_secdef(symbol))
                                 ticks[symbol] = tick
                                 if symbol_live:
@@ -777,8 +777,16 @@ def run(account_id: str | None = None) -> int:
                                     decision = signal_engine.process(context, global_settings, tick,
                                         now=cycle_decision_time.timestamp(), working_dates=working_dates)
                                     if decision:
+                                        closed_daily = [bar for bar in bars if isinstance(bar, dict) and bool(bar.get("closed", True))]
+                                        atr_value, atr_pct = average_true_range_snapshot(closed_daily)
+                                        if settings.signal_mode == "REALTIME" and settings.realtime_indicator_interval == "TICK":
+                                            decision.details["indicators"] = {**decision.details.get("indicators", {}),
+                                                "indicator_price": float(bars[-1].get("close", 0) or 0) if bars else 0,
+                                                "indicator_observed_at": cycle_decision_time.isoformat()}
                                         decision.details.update(updated_at=cycle_decision_time.isoformat(),
-                                            execution_mode="PAPER", candle_key=candle_key)
+                                            execution_mode="PAPER", candle_key=candle_key,
+                                            atr14_daily_value=atr_value, atr14_daily_pct=atr_pct,
+                                            signal_scan_enabled=signal_store.read()["scan_enabled"])
                                         decisions[symbol] = decision.to_dict()
                                     continue
                                 cycle_stage = "PORTFOLIO"

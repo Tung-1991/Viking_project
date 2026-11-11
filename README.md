@@ -3,7 +3,11 @@
 Trạm quét và theo dõi tín hiệu CKCS qua DNSE và Telegram. Blackbox entry/exit đọc
 settings/preset riêng, UI không mở tham số chiến lược. Không đặt lệnh REAL/PAPER.
 
-- Nhập/lưu danh sách mã rồi BẬT QUÉT: mã đạt BUY được báo Telegram ngay.
+- Nhập/lưu danh sách mã rồi bật BOT ON: mã đạt BUY được báo Telegram ngay.
+- BOT OFF chỉ dừng phát tín hiệu; dữ liệu giá và preview chỉ đọc vẫn cập nhật.
+- Bảng mã giữ PREVIEW, EMA BUY/SELL, RSI, WHIPSAW. Khối preview có giao cắt,
+  giờ mua, xác nhận, ATR và các mốc TP/SL/ARM/DYNAMIC theo cấu hình.
+  Giá/chỉ báo từ nến lưu được ghi rõ, không coi là tín hiệu mới.
 - Chuột phải THEO DÕI / TIẾP TỤC để nhận exit; hỗ trợ chọn nhiều dòng.
 - TẠM NGỪNG BÁO giữ ID, giá mốc và tiếp tục quan sát nền. EXIT kết thúc theo dõi.
 - Giá entry cố định lúc phát. Giá, biến động và tỷ lệ bán là tham chiếu;
