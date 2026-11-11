@@ -27,6 +27,11 @@ Thay đường dẫn nhóm bằng một file để chạy hẹp hơn, hoặc `su
 `run_offline.py` dùng runtime tạm, bỏ credentials và chặn kết nối mạng.
 Test REAL dùng broker giả; kết quả offline không thay nghiệm thu trên máy giao dịch.
 
+Viking tín hiệu: chạy `signals/test_signal_tracking.py` và `runtime/test_viking_mode.py`
+với khóa sản phẩm mặc định. Test lõi broker kế thừa dùng `legacy_kernel`, ví dụ
+thêm `-o usefixtures=legacy_kernel` khi chạy riêng nhóm protection/telegram/execution.
+Không áp dụng fixture này cho kiểm thử sản phẩm khóa REAL hoặc signal dashboard.
+
 Mở rộng module cùng chức năng đang có; chỉ tách khi chủ đề hoặc fixture khác rõ ràng.
 Giữ các ca khác đầu vào/trạng thái, dù cùng kiểm tra một phương thức. Khi gộp, cập nhật
 import helper, đường dẫn nguồn và đối chiếu danh sách ca để tránh mất kiểm thử.

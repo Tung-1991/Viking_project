@@ -1,4 +1,29 @@
-# VIKING MODE — khả năng sản phẩm
+# VIKING — sản phẩm tín hiệu
+
+Luồng vận hành: DNSE → rule kỹ thuật → sổ tín hiệu riêng → UI/Telegram.
+Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execution.
+
+- Quét toàn bộ watchlist; đạt BUY thì báo ngay. Chưa triển khai ưu tiên.
+- Entry/exit dùng công thức hiện có, bỏ chặn vốn/slot/khớp/PnL trong signal-only.
+  Giữ EMA/RSI, giao cắt, giờ mua, xác nhận và WHIPSAW. Không quantity/fill giả.
+- `signal_tracking.json` là document SQLite riêng chứa ID, giá/thời điểm entry,
+  snapshot rule, NEW/FOLLOWING/PAUSED/CLOSED, diễn biến giá, mốc exit và outbox.
+  `signal_rules.json` giữ quan sát chỉ báo/giao cắt riêng, không đổi ledger cũ.
+- NEW báo BUY nhưng không báo exit. FOLLOWING báo exit. PAUSED chỉ ngừng báo,
+  vẫn quan sát nền. EXIT kết thúc theo dõi, không giả định đã bán. Một mã một vòng mở.
+- Giá mốc cố định lúc phát; exit theo snapshot. TP/ARM/E là sự kiện đã quan sát,
+  không ghi khớp hoặc giảm số cổ. T+2 thực tế do team quản lý.
+- Telegram ghi TÍN HIỆU THAM CHIẾU; outbox/lease chống trùng theo ID và occurrence.
+  Không gửi exit hết điều kiện, chưa chọn theo dõi, tạm ngừng hoặc đã EXIT.
+- Restart giữ trạng thái. Không nhập lệnh PAPER hay gửi lại thông báo giao dịch cũ.
+- Rule chỉ ẩn UI; settings/preset còn cho bảo trì. Khóa REAL vẫn cố định ở backend/API.
+
+Regression: `signals/test_signal_tracking.py`, `runtime/test_viking_mode.py`.
+Các mục giao dịch bên dưới chỉ là lõi kế thừa, không phải luồng vận hành hiện tại.
+
+---
+
+# VIKING MODE — ghi chú phiên bản PAPER kế thừa
 
 Bản vận hành VIKING dùng DNSE lấy dữ liệu và Telegram phát tín hiệu; danh mục PAPER
 mô phỏng vốn, entry và exit. `config.VIKING_MODE=True` buộc PAPER trong settings/runtime,

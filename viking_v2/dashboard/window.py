@@ -220,3 +220,13 @@ class VikingApp(DashboardPanelsMixin, DashboardActionsMixin, DashboardTablesMixi
                 self._sync_left_scrollbar()
         finally:
             self._dashboard_resize_after = None
+
+
+# Keep the inherited dashboard available for core maintenance, but never mount
+# its order widgets/workers in the Viking signal product.
+TradingDashboard = VikingApp
+if config.VIKING_MODE:
+    from .signals import SignalApp
+
+    class VikingApp(SignalApp):
+        pass

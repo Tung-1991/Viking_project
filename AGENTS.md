@@ -3,12 +3,15 @@
 - Gọi người dùng là **thưa Kaiser** hoặc **thưa Ngài**; trả lời ngắn, có bằng chứng.
 - Chỉ sửa repo VIKING. Không sửa hoặc dùng chung runtime, .env, token, venv với repo khác.
 - Đọc README và `support/docs/VIKING.md` trước khi đổi nghiệp vụ; sửa EMA đọc thêm P2.md.
-- Giữ các patch và thuật toán hiện có: entry/exit, danh mục, vốn, PAPER, lịch phiên,
-  giao cắt, bảo vệ và Telegram. Không tự đổi preset hay tham số chiến lược.
+- Sản phẩm vận hành là kênh tín hiệu: quét watchlist, báo BUY, chọn theo dõi exit,
+  tạm ngừng báo và EXIT thủ công. Không ưu tiên, vốn/slot, khớp hay sổ sách trong luồng này.
+- Giữ công thức entry/exit, lịch phiên, giao cắt, bảo vệ và Telegram. Rule chỉ ẩn UI;
+  tham số vẫn ở settings/preset, không fix cứng. Mỗi tín hiệu giữ snapshot cấu hình.
+- Backend giao dịch/PAPER kế thừa giữ để bảo trì và kiểm thử lõi, không chạy trong app tín hiệu.
 - `config.VIKING_MODE=True` là khả năng cố định của sản phẩm, không cho settings/env mở REAL.
   DNSE dùng dữ liệu; gửi/sửa/hủy lệnh thật và OTP/token phải bị chặn ở backend/API.
-- UI sáng, tên VIKING, RULE và các đường sửa chiến lược bị ẩn/chặn. PAPER và Telegram
-  ghi rõ mô phỏng/tham chiếu, không coi tín hiệu là giao dịch NSI đã khớp.
+- UI sáng, tên VIKING, bảng tín hiệu và menu chuột phải; không đặt lệnh hoặc sửa RULE.
+  Telegram ghi TÍN HIỆU THAM CHIẾU, không coi tín hiệu là giao dịch NSI đã khớp.
 - Một agent mặc định. Chỉ dùng subagent hoặc Linear khi Kaiser yêu cầu cho VIKING.
 - Repo đích duy nhất `https://github.com/Tung-1991/Viking_project.git`, nhánh main.
   Không đẩy lịch sử Git nền nhập từ repo khác; không force-push. Mã từ nguồn mới người dùng

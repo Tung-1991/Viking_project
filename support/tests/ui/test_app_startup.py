@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory(prefix="money-hunter-startup-") as directory:
         paper_mode=os.environ.get("STARTUP_SMOKE_MODE", "PAPER") == "PAPER",
     ), "PAPER")
 
-    from viking_v2.dashboard.window import VikingApp
+    from viking_v2.dashboard.window import TradingDashboard as VikingApp
     from viking_v2.connections.dnse.client import DNSEClient
     from viking_v2.connections.window import ConnectionPopup
     from viking_v2.rules.window import RuleSettingsPopup

@@ -74,8 +74,8 @@ def test_native_p2_badge_is_always_present_and_msn_max_one_is_yellow(ui_root, mo
         original = deepcopy(details)
         view._render_ema_cross_preview(details)
         assert view.preview_rule_cross.cget("text") == "CHƯA CÓ MỐC CẮT"
-        assert view.preview_ema_entry_gate._viking_status_icon == ("×", "#EF4444")
-        assert view.preview_ema_entry_gate.cget("text_color") == "#EF4444"
+        assert view.preview_ema_entry_gate._viking_status_icon == ("×", "#DC2626")
+        assert view.preview_ema_entry_gate.cget("text_color") == "#DC2626"
         assert view.preview_rule_phase2_card.cget("fg_color") == COL_SURFACE_2
         assert view.preview_rule_phase2_card.cget("border_width") == 0
         assert details == original
@@ -85,8 +85,8 @@ def test_native_p2_badge_is_always_present_and_msn_max_one_is_yellow(ui_root, mo
         monkeypatch.setattr("viking_v2.dashboard.panels.market_now", lambda: now + timedelta(seconds=1))
         details.update(ema_cross=above, ema_cross_preview_closed=True)
         view._render_ema_cross_preview(details)
-        assert view.preview_ema_entry_gate._viking_status_icon == ("✓", "#22C55E")
-        assert view.preview_ema_entry_gate.cget("text_color") == "#22C55E"
+        assert view.preview_ema_entry_gate._viking_status_icon == ("✓", "#15803D")
+        assert view.preview_ema_entry_gate.cget("text_color") == "#15803D"
         assert view.preview_rule_phase2_card.cget("fg_color") == COL_SURFACE_2
         assert view.preview_rule_phase2_card.cget("border_width") == 0
         assert view.preview_ema_entry_gate.master.cget("bg_color") == COL_SURFACE_2
@@ -97,8 +97,8 @@ def test_native_p2_badge_is_always_present_and_msn_max_one_is_yellow(ui_root, mo
         view._render_ema_cross_preview(details)
         assert view.preview_ema_entry_gate.cget("text") == "EMA CẮT: ĐANG GIỮ"
         assert view.preview_rule_cross_counts.cget("text") == "200 CP · 0 LẦN CẮT"
-        assert view.preview_ema_entry_gate._viking_status_icon == ("=", "#F59E0B")
-        assert view.preview_ema_entry_gate.cget("text_color") == "#F59E0B"
+        assert view.preview_ema_entry_gate._viking_status_icon == ("=", "#B45309")
+        assert view.preview_ema_entry_gate.cget("text_color") == "#B45309"
         assert view.preview_rule_phase2_card.cget("fg_color") == COL_SURFACE_2
         assert view.preview_rule_phase2_card.cget("border_width") == 0
         assert view.preview_rule_cross_title.master.cget("bg_color") == COL_SURFACE_2
@@ -125,9 +125,9 @@ def test_native_p2_badge_is_always_present_and_msn_max_one_is_yellow(ui_root, mo
         view._render_ema_cross_preview(details)
         assert view.preview_rule_cross_counts.cget("text") == "200 CP · 2 LẦN CẮT"
         assert view.preview_rule_cross_detail.cget("text") == "19/10 14:00"
-        assert view.preview_rule_cross_detail._viking_status_icon == ("↓", "#EF4444")
+        assert view.preview_rule_cross_detail._viking_status_icon == ("↓", "#DC2626")
         assert view.preview_rule_cross_detail.cget("image").cget("size") == (20, 20)
-        assert view.preview_ema_entry_gate._viking_status_icon == ("=", "#F59E0B")
+        assert view.preview_ema_entry_gate._viking_status_icon == ("=", "#B45309")
         # Use the requested UI zero fallback without changing missing evidence.
         details["ema_cross"] = {}
         view._render_ema_cross_preview(details)

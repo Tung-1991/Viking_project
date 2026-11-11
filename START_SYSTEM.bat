@@ -11,7 +11,7 @@ echo              VIKING
 echo ========================================
 echo   1. Mo VIKING
 echo   2. Cap nhat Viking_project (private)
-echo   3. Nap preset mo phong VIKING
+echo   3. Nap preset VIKING
 echo   4. Cai dat / sua moi truong
 echo   5. Chan doan
 echo   0. Thoat

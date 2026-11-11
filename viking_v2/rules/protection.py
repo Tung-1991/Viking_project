@@ -44,6 +44,19 @@ def dynamic_floor_previous(position, retention_pct):
     return float(position.get("dynamic_trigger_price", 0.0) or 0.0)
 
 
+def observe_protect_floor(position, trigger_price, *, stage, retention_pct=None):
+    """Shared price-only floor persistence for trades and reference signals."""
+    trigger = max(0.0, float(trigger_price or 0))
+    if trigger <= 0:
+        return
+    prefix = "dynamic" if stage == "DYN" else "normal"
+    previous = (dynamic_floor_previous(position, retention_pct) if stage == "DYN" and retention_pct is not None
+                else float(position.get(prefix + "_trigger_price", 0) or 0))
+    if stage == "ARM" and (position.get("normal_protection_count") or position.get("normal_alert_count")):
+        previous = 0.0
+    position[prefix + "_trigger_price"] = max(0.0, previous, trigger)
+
+
 def sale_options(params, stage):
     dynamic = stage == "DYN"
     return (params.dynamic_sell_pct if dynamic else params.normal_sell_pct,

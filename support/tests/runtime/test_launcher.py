@@ -270,7 +270,7 @@ def test_batch_menu_routes_environment_update_start_and_preserves_logs():
     batch = (ROOT / "START_SYSTEM.bat").read_text(encoding="utf-8")
     menu = batch.split(":menu", 1)[1].split("choice /c 123450", 1)[0]
     assert "echo   1. Mo VIKING\n" in menu
-    assert "echo   3. Nap preset VA\n" in menu
+    assert "echo   3. Nap preset VIKING\n" in menu
     assert "echo   5. Chan doan\n" in menu
     assert all(detail not in menu for detail in ("MSN", "CTS", "HDB", "IDC", "P1 100", "E AUTO"))
     assert "choice /c 123450" in batch

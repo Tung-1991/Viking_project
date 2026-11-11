@@ -1334,17 +1334,8 @@ class RuleStateStore:
             if not isinstance(current, dict) or str(current.get("trade_id", "")) != trade_id:
                 return {}
             prefix = "dynamic" if stage == "DYN" else "normal"
-            from .protection import dynamic_floor_previous
-            previous_trigger = (dynamic_floor_previous(current, retention_pct) if stage == "DYN" and retention_pct is not None
-                                else float(current.get(prefix + "_trigger_price", 0.0) or 0.0))
-            if stage == "ARM" and (current.get("normal_protection_count") or current.get("normal_alert_count")):
-                # The new round may peak below the previous round. Its own
-                # observed high is monotonic; lifetime floors cannot leak in.
-                previous_trigger = 0.0
-            current[prefix + "_trigger_price"] = max(
-                max(0.0, previous_trigger),
-                trigger,
-            )
+            from .protection import observe_protect_floor
+            observe_protect_floor(current, trigger, stage=stage, retention_pct=retention_pct)
             current["normal_atr_pct"] = max(0.0, float(atr_pct or 0.0))
             current["normal_atr_multiplier"] = max(
                 0.0, float(atr_multiplier or 0.0),

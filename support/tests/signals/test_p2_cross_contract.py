@@ -424,7 +424,7 @@ def test_cold_machine_matches_daemon_rule_and_panel(ui_root, tmp_path, monkeypat
         assert details["indicators"]["rsi"] is not None
         view._render_ema_cross_preview(details)
         assert view.preview_ema_entry_gate._viking_status_icon == (
-            ("✓", "#22C55E") if buy_allowed else ("×", "#EF4444"))
+            ("✓", "#15803D") if buy_allowed else ("×", "#DC2626"))
         counts = view_counts({"ema_history_preview": scan}, now=NOW, prior_sessions=3, holidays=[])
         assert counts["up"] == scan["up"] and counts["down"] == scan["down"]
         assert view.preview_rule_cross_counts.cget("text") == f"0 CP · {scan['up'] + scan['down']} LẦN CẮT"

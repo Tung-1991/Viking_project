@@ -235,26 +235,33 @@ def run(account_id: str | None = None) -> int:
     worker_lease = AccountLease(bridge.root, "market-worker.lock")
     logger = setup_logging(bridge.log_dir, "daemon")
     # Every daemon process begins disarmed, even if a stale file said ON.
-    runtime = bridge.disarm()
+    runtime = bridge.read_config() if config.VIKING_MODE else bridge.disarm()
     client = DNSEClient(account_no=None if account_id in {None, "PAPER"} else account_id, log=logger)
     ws = DNSEMarketWS(client.api_key, client.api_secret)
     market = MarketDataService(client, ws)
     settings = load_settings(account_id)
     rule = StaticRule(StaticRuleParameters.from_dict(settings.rule_parameters))
-    rule_state = RuleStateStore(bridge.rule_state_path)
+    rule_state = RuleStateStore(bridge.root / "signal_rules.json" if config.VIKING_MODE else bridge.rule_state_path)
+    if config.VIKING_MODE:
+        from .signal_tracking import SignalTrackingStore, SignalEngine, strategy_snapshot
+        signal_store = SignalTrackingStore(bridge.root)
+        signal_engine = SignalEngine(signal_store, rule_state)
     from .account_layout import account_file
     session_prices = SessionPriceCache(account_file(bridge.root, "session_prices.json"), client)
     session_crosses = SessionCrossService(session_prices, rule_state)
     rule_state.discard_buy_candidates(recheck_current_conditions=not (
         rule.params.buy_signal_use_ema and rule.params.buy_signal_require_ema_cross
     ))
-    trades = TradeStateStore(bridge.trade_state_path)
-    queue = OrderQueue(bridge.pending_orders_path)
-    queue.discard_unsubmitted_bot_buys("Restart: bỏ BUY tự động chưa gửi")
-    portfolio_builder = PortfolioContextBuilder(
+    # The signal product must not even open/recover the inherited order ledger.
+    from types import SimpleNamespace
+    trades = SimpleNamespace(list_cycles=lambda: []) if config.VIKING_MODE else TradeStateStore(bridge.trade_state_path)
+    queue = SimpleNamespace(list_all=lambda: []) if config.VIKING_MODE else OrderQueue(bridge.pending_orders_path)
+    if not config.VIKING_MODE:
+        queue.discard_unsubmitted_bot_buys("Restart: bỏ BUY tự động chưa gửi")
+    portfolio_builder = None if config.VIKING_MODE else PortfolioContextBuilder(
         queue, trades, rule_state, buy_fee_rate=lambda: config.DEFAULT_BUY_FEE_PCT / 100.0,
     )
-    paper = PaperBroker(
+    paper = None if config.VIKING_MODE else PaperBroker(
         bridge.paper_state_path,
         initial_balance=settings.paper_initial_balance,
         tick_provider=market.get_tick,
@@ -308,11 +315,13 @@ def run(account_id: str | None = None) -> int:
 
     connected = client.connect()
     execution_mode = "PAPER" if runtime.paper_mode else "REAL"
-    symbols = list(dict.fromkeys(symbol for book in (execution_mode, "REAL" if execution_mode == "PAPER" else "PAPER")
-        for symbol in active_runtime_symbols(runtime.watchlist, settings.priority_symbols, trades.list_cycles(), queue.list_all(), book)))
+    symbols = (list(dict.fromkeys([*runtime.watchlist, *signal_store.symbols()])) if config.VIKING_MODE else
+        list(dict.fromkeys(symbol for book in (execution_mode, "REAL" if execution_mode == "PAPER" else "PAPER")
+        for symbol in active_runtime_symbols(runtime.watchlist, settings.priority_symbols, trades.list_cycles(), queue.list_all(), book))))
     if connected and symbols:
         market.start(symbols)
-    logger.info("%s daemon started; BOT is OFF.", APP_NAME)
+    logger.info("%s daemon started; %s", APP_NAME,
+                "signal scan state restored" if config.VIKING_MODE else "BOT is OFF")
     last_symbols: list[str] = []
     previous_runtime_status = bridge.read_status()
     ticks: dict[str, dict] = {symbol: {**tick, "stale": True} for symbol, tick in (previous_runtime_status.get("ticks") or {}).items() if isinstance(tick, dict)}
@@ -330,7 +339,7 @@ def run(account_id: str | None = None) -> int:
             heartbeat_at=time.time(),
             daemon_status="RUNNING",
             market_status=initial_phase if connected else "NOT_CONFIGURED",
-            bot_enabled=False,
+            bot_enabled=signal_store.read()["scan_enabled"] if config.VIKING_MODE else False,
             active_symbols=symbols,
             ticks=ticks,
             last_valid_ticks=last_valid_ticks,
@@ -377,6 +386,7 @@ def run(account_id: str | None = None) -> int:
             cycle_error_context: dict[str, str] = {}
             runtime = bridge.read_config()
             settings = load_settings(account_id)
+            global_settings = settings
             next_fingerprint = repr(settings.rule_parameters)
             if next_fingerprint != settings_fingerprint:
                 next_params = StaticRuleParameters.from_dict(settings.rule_parameters)
@@ -389,12 +399,15 @@ def run(account_id: str | None = None) -> int:
                 rule = StaticRule(next_params)
                 settings_fingerprint = next_fingerprint
             execution_mode = "PAPER" if runtime.paper_mode else "REAL"
-            priority_symbol_set = set(settings.priority_symbols)
+            priority_symbol_set = set() if config.VIKING_MODE else set(settings.priority_symbols)
             entry_symbols = set(runtime.watchlist) | priority_symbol_set
-            for tracking_book in ("REAL", "PAPER"):
+            for tracking_book in (("PAPER",) if config.VIKING_MODE else ("REAL", "PAPER")):
                 rule_state.sync_ema_watchlist(entry_symbols, tracking_book, now=datetime.now(VN_TZ))
-            symbols = list(dict.fromkeys(symbol for book in (execution_mode, "REAL" if execution_mode == "PAPER" else "PAPER")
-                for symbol in active_runtime_symbols(runtime.watchlist, settings.priority_symbols, trades.list_cycles(), queue.list_all(), book)))
+            symbols = (list(dict.fromkeys([*runtime.watchlist, *signal_store.symbols()])) if config.VIKING_MODE else
+                list(dict.fromkeys(symbol for book in (execution_mode, "REAL" if execution_mode == "PAPER" else "PAPER")
+                for symbol in active_runtime_symbols(runtime.watchlist, settings.priority_symbols, trades.list_cycles(), queue.list_all(), book))))
+            if config.VIKING_MODE:
+                rule = StaticRule(StaticRuleParameters.from_dict(settings.rule_parameters))
             active_symbol_set = set(symbols)
             decisions_by_mode = {"PAPER": {}, "REAL": {}}
             decisions = {
@@ -573,7 +586,9 @@ def run(account_id: str | None = None) -> int:
                         continue
                     decisions = decisions_by_mode[decision_mode]
                     try:
-                        if decision_mode == "PAPER":
+                        if config.VIKING_MODE:
+                            balance, positions = {}, []
+                        elif decision_mode == "PAPER":
                             balance = paper.get_balance()
                             positions = paper.get_positions()
                         else:
@@ -604,6 +619,9 @@ def run(account_id: str | None = None) -> int:
                     for symbol in symbols:
                         cycle_stage = "MARKET_DATA"
                         try:
+                            if config.VIKING_MODE:
+                                settings = signal_engine.settings_for(symbol, global_settings)
+                                rule = StaticRule(StaticRuleParameters.from_dict(settings.rule_parameters))
                             symbol_phase = symbol_phases.get(symbol, "UNKNOWN_EXCHANGE")
                             symbol_exchange = resolved_exchanges.get(symbol, "")
                             symbol_live = symbol_phase in {"ATO", "OPEN", "ATC"}
@@ -643,7 +661,7 @@ def run(account_id: str | None = None) -> int:
                             if not tick:
                                 decisions.pop(symbol, None)
                             if tick:
-                                if settings.priority_capital_enabled or settings.priority_symbols:
+                                if not config.VIKING_MODE and (settings.priority_capital_enabled or settings.priority_symbols):
                                     tick = tick_with_price_bound(tick, client.get_secdef(symbol))
                                 ticks[symbol] = tick
                                 if symbol_live:
@@ -657,8 +675,10 @@ def run(account_id: str | None = None) -> int:
                                 if bars:
                                     portfolio_tick["daily_close"] = float(bars[-1].get("close", 0.0) or 0.0)
                                     portfolio_tick["daily_bar_closed"] = bool(bars[-1].get("closed", False))
+                                if config.VIKING_MODE:
+                                    cycle_decision_time = datetime.now(VN_TZ)
                                 context = dict(tick)
-                                context["ema_cross_override"] = runtime.ema_cross_bypassed(symbol, decision_mode)
+                                context["ema_cross_override"] = False if config.VIKING_MODE else runtime.ema_cross_bypassed(symbol, decision_mode)
                                 context["market_phase"] = symbol_phase
                                 context["observation_time"] = cycle_decision_time.isoformat()
                                 context["max_observation_gap_seconds"] = MAX_DECISION_AGE
@@ -750,6 +770,17 @@ def run(account_id: str | None = None) -> int:
                                         "session": True, "state": "MARKET_CLOSED" if closed else "UNKNOWN",
                                         "valid": False, "ready": False,
                                     }
+                                if config.VIKING_MODE:
+                                    cycle_stage = "SIGNAL_TRACKING"
+                                    context["candle_key"] = candle_key
+                                    context["_signal_strategy"] = strategy_snapshot(settings)
+                                    decision = signal_engine.process(context, global_settings, tick,
+                                        now=cycle_decision_time.timestamp(), working_dates=working_dates)
+                                    if decision:
+                                        decision.details.update(updated_at=cycle_decision_time.isoformat(),
+                                            execution_mode="PAPER", candle_key=candle_key)
+                                        decisions[symbol] = decision.to_dict()
+                                    continue
                                 cycle_stage = "PORTFOLIO"
                                 fee_rate = config.PAPER_BUY_FEE_RATE if decision_mode == "PAPER" else None
                                 fee_reader = getattr(client, "get_stock_fee_rate", None)

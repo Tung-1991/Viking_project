@@ -1,0 +1,304 @@
+"""Price-reference signals. No accounts, quantities, orders or synthetic fills."""
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime
+import hashlib
+import math
+import time
+import uuid
+
+from ..config import AppSettings
+from ..rules.business import StaticRule, StaticRuleParameters, _signal_side_ready
+from ..rules.entry_filters import apply_buy_filters
+from ..rules.protection import observe_arm_repeat, observe_protect_floor
+from ..trading.durable import DurableJSONStore
+from ..trading.market import VN_TZ
+from ..trading.validation import MAX_DECISION_AGE, quote_is_fresh, timestamp_value
+
+
+STATUSES = {"NEW": "Mới", "FOLLOWING": "Đang theo dõi", "PAUSED": "Tạm ngừng", "CLOSED": "Đã EXIT"}
+
+
+def identity(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:24]
+
+
+def strategy_snapshot(settings):
+    return {"rule_parameters": StaticRuleParameters.from_dict(settings.rule_parameters).to_dict(),
+            "signal_mode": settings.signal_mode, "realtime_indicator_interval": settings.realtime_indicator_interval,
+            "bot_sl_enabled": settings.bot_sl_enabled, "bot_em_modes": list(settings.bot_em_modes)}
+
+
+class SignalTrackingStore:
+    def __init__(self, root):
+        self.store = DurableJSONStore(root / "signal_tracking.json", default={
+            "version": 1, "scan_enabled": False, "signals": {}, "seen": {}, "levels": {}, "outbox": {}})
+        self.database = self.store.database
+
+    def read(self):
+        return self.store.read()
+
+    def records(self):
+        return sorted(self.read()["signals"].values(), key=lambda row: row["entry_at"], reverse=True)
+
+    def open_for(self, symbol):
+        return next((row for row in self.records() if row["symbol"] == symbol and row["status"] != "CLOSED"), None)
+
+    def symbols(self):
+        return [row["symbol"] for row in self.records() if row["status"] != "CLOSED"]
+
+    def set_enabled(self, value):
+        with self.database:
+            raw = self.read()
+            raw["scan_enabled"] = bool(value)
+            self.store.write(raw)
+
+    def transition(self, ids, action, *, now=None):
+        """Atomic and idempotent across the UI and market worker."""
+        now = time.time() if now is None else now
+        with self.database:
+            raw = self.read()
+            for key in set(ids):
+                row = raw["signals"].get(key)
+                if not row or row["status"] == "CLOSED":
+                    continue
+                before = row["status"]
+                if action == "FOLLOW" and before in {"NEW", "PAUSED"}:
+                    row["status"] = "FOLLOWING"
+                elif action == "PAUSE" and before == "FOLLOWING":
+                    row["status"] = "PAUSED"
+                elif action == "EXIT":
+                    row["status"], row["closed_at"] = "CLOSED", now
+                if before != row["status"]:
+                    row["revision"] += 1
+                    for event in raw["outbox"].values():
+                        if event["signal_id"] == key and event["kind"] != "BUY" and not event.get("sent_at"):
+                            event["retired"] = True
+            self.store.write(raw)
+
+    @staticmethod
+    def enqueue(raw, row, kind, occurrence, now, *, pct=0, basis="REMAINING"):
+        key = identity(f"{row['id']}|{kind}|{occurrence}")
+        if key not in raw["outbox"]:
+            raw["outbox"][key] = {"id": key, "signal_id": row["id"], "kind": kind,
+                "occurrence": occurrence, "observed_at": now, "price": row["last_price"],
+                "pct": pct, "basis": basis, "retry_at": 0, "lease": "", "sent_at": 0}
+        elif kind != "BUY" and row["status"] == "FOLLOWING":
+            event = raw["outbox"][key]
+            if event.get("retired") and not event.get("sent_at"):
+                event.update(retired=False, observed_at=now, price=row["last_price"])
+            elif not event.get("sent_at") and not event.get("lease"):
+                event.update(observed_at=now, price=row["last_price"])
+        return key
+
+    @staticmethod
+    def eligible(event, row, now):
+        if not row or row["status"] == "CLOSED" or event.get("retired") or event.get("sent_at"):
+            return False
+        if now - row.get("observed_at", 0) > MAX_DECISION_AGE:
+            return False
+        if event["kind"] == "BUY":
+            return bool(row.get("buy_valid") and datetime.fromtimestamp(event["observed_at"], VN_TZ).date()
+                        == datetime.fromtimestamp(now, VN_TZ).date())
+        return (row["status"] == "FOLLOWING" and row.get("live_event") == event["id"]
+                and (event["kind"] != "E" or row.get("exit_evidence_known", False)))
+
+    def claim(self, *, now=None, destination=""):
+        now = time.time() if now is None else now
+        with self.database:
+            raw = self.read()
+            if not raw["scan_enabled"]:
+                return None
+            # Serialize senders, including two desktop processes/retries.
+            if any(item.get("lease") and item["retry_at"] > now for item in raw["outbox"].values()):
+                return None
+            for event in raw["outbox"].values():
+                row = raw["signals"].get(event["signal_id"])
+                if event["retry_at"] > now or not self.eligible(event, row, now):
+                    continue
+                event.update(lease=uuid.uuid4().hex, retry_at=now + 60, destination=destination)
+                self.store.write(raw)
+                return {**deepcopy(event), "record": deepcopy(row), "revision": row["revision"]}
+        return None
+
+    def valid_claim(self, claim, *, now=None):
+        now = time.time() if now is None else now
+        raw = self.read()
+        event = raw["outbox"].get(claim["id"])
+        row = raw["signals"].get(claim["signal_id"])
+        return bool(raw["scan_enabled"] and event and row and event.get("lease") == claim["lease"]
+                    and row["revision"] == claim["revision"] and self.eligible(event, row, now))
+
+    def finish(self, claim, *, success, message_id=None, now=None):
+        now = time.time() if now is None else now
+        with self.database:
+            raw = self.read()
+            event = raw["outbox"].get(claim["id"])
+            if not event or event.get("lease") != claim["lease"]:
+                return
+            event["lease"] = ""
+            if success:
+                event.update(sent_at=now, message_id=message_id)
+            else:
+                event["retry_at"] = now + 30
+            self.store.write(raw)
+
+
+class SignalEngine:
+    def __init__(self, store, rule_state):
+        self.store, self.rule_state = store, rule_state
+
+    def settings_for(self, symbol, settings):
+        row = self.store.open_for(symbol)
+        if not row:
+            return settings
+        return AppSettings.from_dict({**settings.to_dict(), **row["strategy"]})
+
+    def process(self, context, settings, tick, *, now=None, working_dates=None):
+        now = time.time() if now is None else now
+        symbol = str(context.get("symbol", "")).upper()
+        # Quotes, timestamps and session validation are independent of the UI heartbeat.
+        if (context.get("market_phase") not in {"ATO", "OPEN", "ATC"}
+                or not quote_is_fresh(tick, symbol, now=now) or tick.get("price_frozen")):
+            return None
+        try:
+            price = float(tick.get("price", 0))
+        except (ValueError, TypeError, OverflowError):
+            return None
+        if not math.isfinite(price) or price <= 0:
+            return None
+        observed = timestamp_value(context.get("observation_time"))
+        if observed and not -2 <= now - observed <= MAX_DECISION_AGE:
+            return None
+        with self.store.database:
+            raw = self.store.read()
+            if not raw["scan_enabled"]:
+                return None
+            row = next((r for r in raw["signals"].values() if r["symbol"] == symbol and r["status"] != "CLOSED"), None)
+            if row and now < row["observed_at"]:
+                return None
+            effective = AppSettings.from_dict({**settings.to_dict(), **row["strategy"]}) if row else settings
+            if context.get("_signal_strategy") and context["_signal_strategy"] != strategy_snapshot(effective):
+                return None  # FOLLOW/EXIT or config changed while indicators were being calculated.
+            rule = StaticRule(StaticRuleParameters.from_dict(effective.rule_parameters))
+            entry = rule.evaluate(context, {}, signal_only=True)
+            state, entry = apply_buy_filters(rule, entry, context, {},
+                self.rule_state.buy_confirmation(symbol, "SIGNAL"), observed_at=datetime.fromtimestamp(now, VN_TZ),
+                exchange=context.get("exchange", ""), working_dates=working_dates,
+                holidays=effective.trading_holidays, signal_only=True)
+            self.rule_state.save_buy_confirmation(symbol, "SIGNAL", state)
+            buy = entry.action == "BUY"
+            level = raw["levels"].setdefault(symbol, {"valid": False, "number": 0})
+            if buy and not level["valid"]:
+                level["number"] += 1
+            # Unknown indicators cannot manufacture a new edge after a data gap.
+            known = _signal_side_ready(entry.details.get("indicators"), context.get("previous_indicators"),
+                side="buy", use_ema=rule.params.buy_signal_use_ema, use_rsi=rule.params.buy_signal_use_rsi,
+                require_cross=False)
+            if buy or known:
+                level["valid"] = buy
+            if buy and not row and context.get("entry_allowed", True):
+                cross = entry.details.get("ema_cross") or {}
+                occurrence = str(cross.get("cross_id") or f"LEVEL|{level['number']}")
+                key = identity(f"{symbol}|{occurrence}")
+                if key not in raw["seen"]:
+                    price = float(tick["price"])
+                    row = {"id": key, "symbol": symbol, "entry_at": now, "entry_price": price,
+                        "last_price": price, "peak_price": price, "observed_at": now, "status": "NEW",
+                        "revision": 1, "strategy": strategy_snapshot(effective), "metrics": {},
+                        "reported": {}, "buy_valid": True, "last_exit": "", "live_event": ""}
+                    raw["signals"][key] = row
+                    raw["seen"][key] = now
+                    self.store.enqueue(raw, row, "BUY", occurrence, now)
+            if row:
+                price = float(tick["price"])
+                row.update(last_price=price, peak_price=max(row["peak_price"], price), observed_at=now, buy_valid=buy)
+                marks = row["metrics"]
+                marks.update(avg_price=row["entry_price"], current_price=price,
+                    peak_profit_pct=(row["peak_price"] / row["entry_price"] - 1) * 100,
+                    sl_enabled=effective.bot_sl_enabled, em_modes=list(effective.bot_em_modes),
+                    reported_tp=bool(row["reported"].get("TP")),
+                    reported_e_episode=row["reported"].get("E", 0), trade_id=row["id"])
+                observe_arm_repeat(marks, price=price, entry=row["entry_price"], arm_pct=rule.params.normal_arm_pct)
+                decision = rule.evaluate({**context, "signal_position": marks}, {}, signal_only=True)
+                details = decision.details
+                if "indicator_exit_state" in details:
+                    marks["indicator_exit_state"] = details["indicator_exit_state"]
+                if details.get("normal_should_arm"):
+                    marks["normal_armed"] = True
+                observe_protect_floor(marks, details.get("normal_trigger_price", 0),
+                    stage=details.get("protection_stage", "ARM"), retention_pct=details.get("normal_retention_pct"))
+                for name in ("normal_retention_pct", "normal_trail_basis"):
+                    if name in details:
+                        marks[name] = details[name]
+                kind = {"STOP_LOSS": "SL", "TAKE_PROFIT": "TP", "INDICATOR_EXIT": "E",
+                        "INDICATOR_EXIT_ALERT": "E", "PROTECT_ALERT": details.get("protection_stage", "ARM")}.get(decision.event)
+                if not kind and decision.event == "PRICE_PROTECTION":
+                    kind = details.get("protection_stage", "ARM")
+                known_exit = details.get("indicator_exit_condition_known") is not False
+                row["exit_evidence_known"] = known_exit
+                previous_live = row.get("live_event", "")
+                row["live_event"] = ""
+                if kind:
+                    occurrence = (str(details.get("indicator_exit_episode", 0)) if kind == "E" else
+                                  str(details.get("normal_event_count", 0) + 1) if kind in {"ARM", "DYN"} else "1")
+                    event_id = identity(f"{row['id']}|{kind}|{occurrence}")
+                    # Selected late: only current conditions may produce a new notice.
+                    if row["status"] == "FOLLOWING":
+                        event_id = self.store.enqueue(raw, row, kind, occurrence, now,
+                            pct=details.get("sell_share_pct", details.get("indicator_exit_sell_pct", 100)),
+                            basis=details.get("sell_basis", details.get("indicator_exit_sell_basis", "REMAINING")))
+                        row["last_exit"] = kind
+                        row["reported"][kind] = int(occurrence)
+                        if kind in {"ARM", "DYN"}:
+                            prefix = "normal" if kind == "ARM" else "dynamic"
+                            marks.update({prefix + "_alert_count": int(occurrence),
+                                prefix + "_last_alert_price": price,
+                                prefix + "_last_alert_peak_pct": details.get("normal_trigger_peak_pct", 0),
+                                prefix + "_last_trigger_level": details.get("normal_trigger_price", 0),
+                                prefix + "_repeat_rearmed": False})
+                            if kind == "ARM":
+                                marks["normal_alert_repeat_peak_price"] = 0.0
+                    row["live_event"] = event_id
+                elif previous_live:
+                    old_event = raw["outbox"].get(previous_live)
+                    # TP/E are latched in strategy state; retain an unsent notice
+                    # only while its original price/indicator condition remains true.
+                    if old_event and ((old_event["kind"] == "TP" and details.get("take_profit_active"))
+                            or (old_event["kind"] == "E" and details.get("indicator_exit_active"))
+                            or (old_event["kind"] in {"ARM", "DYN"} and price <= old_event["price"] and price > row["entry_price"])):
+                        row["live_event"] = previous_live
+                        if row["status"] == "FOLLOWING" and known_exit and old_event.get("retired") and not old_event.get("sent_at"):
+                            old_event.update(retired=False, observed_at=now, price=price)
+                        elif row["status"] == "FOLLOWING" and known_exit and not old_event.get("sent_at") and not old_event.get("lease"):
+                            old_event.update(observed_at=now, price=price)
+            self.store.store.write(raw)
+            return entry
+
+
+def signal_message(claim):
+    row = claim["record"]
+    stamp = datetime.fromtimestamp(claim["observed_at"], VN_TZ).strftime("%d/%m %H:%M:%S")
+    header = f"VIKING · TÍN HIỆU THAM CHIẾU\n{claim['kind']} · {row['symbol']} · #{row['id'][:8]}"
+    text = f"{header}\n{stamp}\nENTRY THAM CHIẾU {row['entry_price'] * 1000:,.0f}đ"
+    if claim["kind"] != "BUY":
+        basis = "lượng mua ban đầu" if claim["basis"] == "ORIGINAL" else "phần còn lại"
+        text += f"\nGIÁ TÍN HIỆU {claim['price'] * 1000:,.0f}đ\nMỨC THAM KHẢO {claim['pct']:g}% {basis}"
+    return text
+
+
+def deliver_signal(store, client, destination, *, now=None):
+    claim = store.claim(now=now, destination=destination)
+    if not claim:
+        return False
+    try:
+        if not store.valid_claim(claim, now=now):
+            store.finish(claim, success=False, now=now)
+            return False
+        result = client.send_message(destination, signal_message(claim))
+        store.finish(claim, success=True, message_id=(result or {}).get("message_id"), now=now)
+        return True
+    except Exception:
+        store.finish(claim, success=False, now=now)
+        raise

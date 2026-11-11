@@ -154,7 +154,7 @@ def test_viking_brand_preserves_message_lines_and_progress_receipts():
     assert service._viking_text(transport.edited[0]) == transport.edited[0]
 
 
-def test_viking_dashboard_is_paper_only_and_rule_is_inaccessible(tmp_path):
+def test_inherited_dashboard_remains_paper_only_and_rule_is_inaccessible(tmp_path):
     root = Path(__file__).resolve().parents[3]
     script = textwrap.dedent('''
         import os, socket, subprocess, tempfile
@@ -171,7 +171,7 @@ def test_viking_dashboard_is_paper_only_and_rule_is_inaccessible(tmp_path):
         from viking_v2 import config
         config.RUNTIME_ROOT = Path(os.environ['VIKING_UI_TMP'])
         config.ACCOUNTS_ROOT = config.RUNTIME_ROOT / 'accounts'
-        from viking_v2.dashboard.window import VikingApp
+        from viking_v2.dashboard.window import TradingDashboard as VikingApp
         for method in ('_start_services','_poll_runtime','_process_orders','_refresh_snapshots'):
             setattr(VikingApp, method, lambda self: None)
         app = VikingApp(account_id='PAPER')

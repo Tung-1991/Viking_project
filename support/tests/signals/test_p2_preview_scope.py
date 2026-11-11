@@ -122,7 +122,7 @@ def test_preview_separates_window_from_retained_cross_and_restores_view_switch(u
         assert view.preview_rule_cross_counts.cget("text") == "300 CP · 1 LẦN CẮT"
         assert "15/10" in view.preview_rule_cross_scope.cget("text")
         assert view._preview_ema_gate_evidence == active
-        assert view.preview_ema_entry_gate._viking_status_icon == ("=", "#F59E0B")
+        assert view.preview_ema_entry_gate._viking_status_icon == ("=", "#B45309")
         view.preview_ema_swap.invoke()  # Refresh keeps the selected view and consumed ID.
         assert view.preview_rule_cross_title.cget("text") == "TỔNG TỪ KHI THEO DÕI"
         assert view._preview_ema_gate_evidence == active
@@ -265,7 +265,7 @@ def test_history_view_cannot_enable_va_buy_or_erase_sessions_buy(ui_root, monkey
         view._render_ema_cross_preview(dict(ema_cross=raw))
         gate = deepcopy(view._preview_ema_gate_evidence)
         badge = view.preview_ema_entry_gate._viking_status_icon
-        assert badge == (("✓", "#22C55E") if rule_mode == "SESSIONS" else ("×", "#EF4444"))
+        assert badge == (("✓", "#15803D") if rule_mode == "SESSIONS" else ("×", "#DC2626"))
         assert view.preview_rule_cross_counts.cget("text") == "0 CP · 1 LẦN CẮT"
         view.preview_ema_view_swap.invoke()
         assert view.preview_rule_cross_counts.cget("text") == "0 CP · 0 LẦN CẮT"

@@ -1,9 +1,27 @@
 # VIKING
 
-Ứng dụng theo dõi tín hiệu CKCS qua dữ liệu DNSE và Telegram. Giữ bố cục quen thuộc,
-giao diện sáng, RULE nội bộ và danh mục PAPER để mô phỏng vốn/entry/exit.
+Trạm quét và theo dõi tín hiệu CKCS qua DNSE và Telegram. Blackbox entry/exit đọc
+settings/preset riêng, UI không mở tham số chiến lược. Không đặt lệnh REAL/PAPER.
 
-## Vận hành
+- Nhập/lưu danh sách mã rồi BẬT QUÉT: mã đạt BUY được báo Telegram ngay.
+- Chuột phải THEO DÕI / TIẾP TỤC để nhận exit; hỗ trợ chọn nhiều dòng.
+- TẠM NGỪNG BÁO giữ ID, giá mốc và tiếp tục quan sát nền. EXIT kết thúc theo dõi.
+- Giá entry cố định lúc phát. Giá, biến động và tỷ lệ bán là tham chiếu;
+  vốn, số cổ, giao dịch và sổ sách tại NSI do team tự quản lý.
+- Bỏ mã khỏi watchlist không dừng dữ liệu cho tín hiệu đang mở.
+- Restart giữ quét/theo dõi và chống trùng. Lần đầu sổ tín hiệu rỗng, quét OFF.
+- Settings workspace cũ được giữ. Preset Viking BUY 3/6 từ 14:00; chỉnh/nạp preset
+  qua công cụ bảo trì khi app dừng. Tín hiệu đang mở giữ snapshot cấu hình.
+- Chưa có ưu tiên. Không chuyển lệnh PAPER hay phát lại hàng đợi thông báo lệnh cũ.
+
+Repo duy nhất: `https://github.com/Tung-1991/Viking_project.git`. Không dùng chung
+runtime/.env/token/venv với Money Hunter/Midas. Backend giao dịch giữ để bảo trì.
+
+Kiểm tra sản phẩm: `support/tests/signals/test_signal_tracking.py` và
+`support/tests/runtime/test_viking_mode.py` qua runner offline. Các ghi chú PAPER
+bên dưới là phiên bản kế thừa, không phải luồng vận hành hiện tại.
+
+## Ghi chú phiên bản PAPER kế thừa
 
 Mở `START_SYSTEM.bat`: 1 mở VIKING, 2 cập nhật repo VIKING, 3 nạp preset mô phỏng,
 4 cài/kiểm tra môi trường riêng, 5 chẩn đoán. Khởi động với mô phỏng tự động OFF.

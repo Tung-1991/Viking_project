@@ -1,4 +1,14 @@
-# VIKING — lưu ý vận hành
+# VIKING — kênh tín hiệu
+
+Nhập/lưu danh sách mã, BẬT QUÉT. KẾT NỐI chỉ gồm DNSE dữ liệu và Telegram.
+Mã đạt BUY báo ngay; chuột phải THEO DÕI để nhận exit, TẠM NGỪNG BÁO để giữ
+trạng thái nhưng im thông báo, EXIT để kết thúc. Ctrl/Shift chọn nhiều tín hiệu.
+Giá mốc cố định lúc phát. Vốn, số cổ, giao dịch và sổ sách NSI do team tự quản lý.
+Không nhập khớp hoặc tiền. Chưa có ưu tiên. Rule ẩn UI và còn settings/preset.
+
+---
+
+# Phiên bản PAPER kế thừa — tài liệu bảo trì
 
 Chạy VIKING ở PAPER (mô phỏng); DNSE chỉ cấp dữ liệu, không gửi lệnh thật hoặc OTP.
 RULE nội bộ không mở trên UI. Telegram và số liệu danh mục đều là mô phỏng/tham chiếu,

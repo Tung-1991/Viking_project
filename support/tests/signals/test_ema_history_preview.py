@@ -213,7 +213,7 @@ def test_seven_prior_sessions_can_contain_only_a_down_cross(ui_root, monkeypatch
         assert view._preview_ema_gate_evidence["state"] == "WAIT_UP"
         assert not view._preview_ema_gate_evidence["valid"]
         assert view.preview_rule_cross_detail._viking_compact_detail_text == "06/10 09:16"
-        assert view.preview_rule_cross_detail._viking_status_icon == ("↓", "#EF4444")
+        assert view.preview_rule_cross_detail._viking_status_icon == ("↓", "#DC2626")
         assert "0 lên + 1 xuống" in view._ema_cross_hint()
         assert int(view.preview_ema_entry_gate.master.grid_info()["column"]) == 2
         phase = view.preview_rule_cross.master
@@ -296,7 +296,7 @@ def test_three_session_expiry_can_remember_the_previous_fridays_up_cross(ui_root
         view.preview_ema_swap.invoke()
         assert view.preview_rule_cross_title.cget("text") == "3 PHIÊN GẦN NHẤT"
         assert view._preview_ema_gate_evidence == active_gate
-        assert view.preview_ema_entry_gate._viking_status_icon == ("×", "#EF4444")
+        assert view.preview_ema_entry_gate._viking_status_icon == ("×", "#DC2626")
         assert raw == before and not view._preview_ema_gate_evidence["valid"]
     finally:
         top.destroy()
@@ -348,7 +348,7 @@ def test_alternate_view_does_not_seed_the_active_va_rule_or_turn_its_badge_green
         assert {key: view._preview_ema_gate_evidence.get(key) for key in ("state", "valid", "used", "cross_id")} == {
             key: active_gate.get(key) for key in ("state", "valid", "used", "cross_id")}
         assert not view._preview_ema_gate_evidence["valid"]
-        assert view.preview_ema_entry_gate._viking_status_icon == ("×", "#EF4444")
+        assert view.preview_ema_entry_gate._viking_status_icon == ("×", "#DC2626")
         assert view.preview_ema_entry_gate.cget("text") == "EMA CẮT: CHỜ XUỐNG"
         assert view.preview_rule_cross_detail.cget("text") == "13/10 09:17"
         assert "Theo dõi từ 13/10 09:00" in view._ema_cross_hint()
@@ -420,7 +420,7 @@ def test_default_view_downloads_configured_window_without_changing_active_gate(u
         assert view.preview_rule_cross_counts.cget("text") == "0 CP · 6 LẦN CẮT"
         assert view.preview_rule_cross_detail.cget("text") == "13/10 09:17"
         assert view._preview_ema_gate_evidence["used"]
-        assert view.preview_ema_entry_gate._viking_status_icon == ("=", "#F59E0B")
+        assert view.preview_ema_entry_gate._viking_status_icon == ("=", "#B45309")
         if rule_mode == "VA":
             assert view._preview_ema_gate_evidence["cross_id"] == "CONSUMED-LIVE"
         assert (raw, view.settings.to_dict()) == before

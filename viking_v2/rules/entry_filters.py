@@ -21,6 +21,7 @@ def apply_buy_filters(
     exchange: str,
     working_dates: Iterable[str] | None = None,
     holidays: Iterable[str] | None = None,
+    signal_only: bool = False,
 ) -> tuple[dict[str, Any], StrategyDecision]:
     params = rule.params
     position = portfolio.get("position") or {}
@@ -134,7 +135,8 @@ def apply_buy_filters(
         if status != "CONFIRMED":
             return {}, decision
     # Re-evaluate all entry guards at the actual release/confirmation time.
-    approved = rule.evaluate({**context, "confirmed_buy": True}, portfolio)
+    approved = rule.evaluate({**context, "confirmed_buy": True}, portfolio,
+                            **({"signal_only": True} if signal_only else {}))
     for key in ("buy_window", "buy_confirmation"):
         if key in details:
             approved.details[key] = details[key]

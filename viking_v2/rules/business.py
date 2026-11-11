@@ -1016,12 +1016,13 @@ class StaticRule:
     def __init__(self, params: StaticRuleParameters | None = None):
         self.params = params or StaticRuleParameters()
 
-    def evaluate(self, market_context: dict[str, Any], portfolio_state: dict[str, Any]) -> StrategyDecision:
+    def evaluate(self, market_context: dict[str, Any], portfolio_state: dict[str, Any],
+                 *, signal_only: bool = False) -> StrategyDecision:
         context = market_context or {}
         if context.get("ema_cross_override") is True:
             # Exactly the existing RULE option, scoped by the caller to one book/symbol.
             decision = StaticRule(replace(self.params, buy_signal_require_ema_cross=False)).evaluate(
-                {**context, "ema_cross_override": False}, portfolio_state)
+                {**context, "ema_cross_override": False}, portfolio_state, signal_only=signal_only)
             decision.details["ema_cross_override"] = True
             return decision
         portfolio = portfolio_state or {}
@@ -1071,7 +1072,10 @@ class StaticRule:
             )
             market_details["confirmation_pending"] = False
         position = portfolio.get("position") if isinstance(portfolio.get("position"), dict) else {}
+        if signal_only:
+            position = context.get("signal_position") or {}
         quantity = max(0, int(position.get("quantity", portfolio.get("position_quantity", 0)) or 0))
+        positioned = bool(position) if signal_only else quantity > 0
         supplied_indicators = context.get("indicator_snapshot")
         indicators = (
             dict(supplied_indicators)
@@ -1109,7 +1113,7 @@ class StaticRule:
             signal = crossover_signal_from_snapshots(
                 indicators,
                 previous_indicators,
-                prefer="SELL" if quantity > 0 else "BUY",
+                prefer="SELL" if positioned else "BUY",
                 buy_use_ema=self.params.buy_signal_use_ema,
                 buy_use_rsi=self.params.buy_signal_use_rsi,
                 buy_signal_require_ema_cross=self.params.buy_signal_require_ema_cross and not session_mode,
@@ -1125,7 +1129,7 @@ class StaticRule:
                 self.params.rsi_period,
                 sell_fast=self.params.sell_ema_fast,
                 sell_slow=self.params.sell_ema_slow,
-                prefer="SELL" if quantity > 0 else "BUY",
+                prefer="SELL" if positioned else "BUY",
                 buy_use_ema=self.params.buy_signal_use_ema,
                 buy_use_rsi=self.params.buy_signal_use_rsi,
                 buy_signal_require_ema_cross=self.params.buy_signal_require_ema_cross and not session_mode,
@@ -1134,7 +1138,7 @@ class StaticRule:
                 sell_signal_require_ema_cross=self.params.sell_signal_require_ema_cross,
             )
         confirmed_entry = bool(context.get("confirmed_buy")) and indicators.get("signal_ready") is not False
-        if quantity <= 0 and confirmed_entry:
+        if not positioned and confirmed_entry:
             signal = "BUY"
         if session_mode and signal == "BUY" and not (
             cross_evidence.get("state") == "SESSION_ACTIVE" and cross_evidence.get("valid")
@@ -1211,13 +1215,16 @@ class StaticRule:
             details["corporate_action"] = dict(corporate_action)
             details["corporate_action_warning"] = bool(portfolio.get("corporate_action_warning", False))
 
-        if quantity > 0:
+        if positioned:
             if position.get("managed_by_app") is False and position.get("managed_by_bot") is False:
                 return StrategyDecision(
                     "WAIT", symbol, "MANUAL_OR_EXTERNAL_POSITION", signal=signal,
                     market_state=market_state, details=details, scope="POSITION_MANAGEMENT",
                 )
-            exit_decision = self._evaluate_position(symbol, market_state, signal, bars, position, details)
+            exit_decision = self._evaluate_position(symbol, market_state, signal, bars, position, details,
+                                                    signal_only=signal_only)
+            if signal_only:
+                return exit_decision
             bot_alert = position.get("bot_trade_enabled") is False
             if exit_decision.action == "SELL" and (bot_alert or position.get("auto_sell_enabled") is False):
                 exit_decision.details.update(auto_sell_paused=True, held_exit_reason=exit_decision.reason)
@@ -1274,19 +1281,19 @@ class StaticRule:
             return StrategyDecision("WAIT", symbol, "CORPORATE_ACTION_BLOCK", signal=signal, market_state=market_state, details=details)
         if market_state not in EXPOSURE_DEFAULTS:
             return StrategyDecision("WAIT", symbol, "MARKET_STATE_UNKNOWN", signal=signal, market_state=market_state, details=details)
-        if bool(portfolio.get("pending_buy")):
+        if not signal_only and bool(portfolio.get("pending_buy")):
             return StrategyDecision("WAIT", symbol, "BUY_ALREADY_PENDING", signal=signal, market_state=market_state, details=details)
-        if not bool(portfolio.get("entry_orders_available", True)):
+        if not signal_only and not bool(portfolio.get("entry_orders_available", True)):
             return StrategyDecision("WAIT", symbol, "MAX_SYMBOL_ORDERS", signal=signal, market_state=market_state, details=details)
-        if bool(portfolio.get("loss_blocked")) or int(portfolio.get("loss_streak", 0) or 0) >= self.params.loss_lock_count:
+        if not signal_only and (bool(portfolio.get("loss_blocked")) or int(portfolio.get("loss_streak", 0) or 0) >= self.params.loss_lock_count):
             return StrategyDecision("WAIT", symbol, "LOCKED_AFTER_LOSSES", signal=signal, market_state=market_state, details=details)
         details["whipsaw_crossovers"] = crosses
         if self.params.whipsaw_enabled and crosses >= self.params.whipsaw_n:
             return StrategyDecision("WAIT", symbol, "WHIPSAW_LOCK", signal=signal, market_state=market_state, details=details)
-        if not bool(portfolio.get("entry_slot_available",
+        if not signal_only and not bool(portfolio.get("entry_slot_available",
                                    int(portfolio.get("open_positions", 0) or 0) < self.params.max_positions)):
             return StrategyDecision("WAIT", symbol, "MAX_POSITIONS", signal=signal, market_state=market_state, details=details)
-        if float(portfolio.get("available_capital", 0.0) or 0.0) <= 0:
+        if not signal_only and float(portfolio.get("available_capital", 0.0) or 0.0) <= 0:
             return StrategyDecision("WAIT", symbol, "NO_AVAILABLE_CAPITAL", signal=signal, market_state=market_state, details=details)
         return StrategyDecision(
             "BUY",
@@ -1299,6 +1306,13 @@ class StaticRule:
             details=details,
         )
 
+    def _exit_was_reported(self, position, state, signal_only):
+        if signal_only:
+            reported = int(position.get("reported_e_episode", 0) or 0)
+            return bool(reported and (not self.params.indicator_exit_repeat_enabled or reported >= state["episode"]))
+        from .indicator_exit import exit_already_filled
+        return exit_already_filled(state, repeat=self.params.indicator_exit_repeat_enabled)
+
     def _evaluate_position(
         self,
         symbol: str,
@@ -1307,6 +1321,7 @@ class StaticRule:
         bars: list[dict[str, Any]],
         position: dict[str, Any],
         details: dict[str, Any],
+        *, signal_only: bool = False,
     ) -> StrategyDecision:
         from ..trading.position_controls import normalize_exit_overrides
         overrides = normalize_exit_overrides(position.get("exit_rule_overrides"))
@@ -1314,7 +1329,8 @@ class StaticRule:
         if changes:
             effective = StaticRule(replace(self.params, **changes))
             return effective._evaluate_position(symbol, market_state, signal, bars,
-                {**position, "exit_rule_overrides": {"normal_arm_enabled": overrides.get("normal_arm_enabled", True)}}, details)
+                {**position, "exit_rule_overrides": {"normal_arm_enabled": overrides.get("normal_arm_enabled", True)}}, details,
+                signal_only=signal_only)
         entry = float(position.get("avg_price", 0.0) or 0.0)
         current = float(position.get("current_price", closes(bars)[-1] if closes(bars) else 0.0) or 0.0)
         current_profit = ((current / entry) - 1.0) * 100.0 if entry > 0 and current > 0 else 0.0
@@ -1390,6 +1406,8 @@ class StaticRule:
         else:
             target_hit = False
         tp_done = bool(position.get("take_profit_done") or "TAKE_PROFIT" in (position.get("exit_events") or []))
+        if signal_only:
+            tp_done = bool(position.get("reported_tp"))
         details.update(take_profit_active=target_hit, take_profit_done=tp_done,
                        take_profit_sell_pct=self.params.take_profit_sell_pct)
 
@@ -1444,7 +1462,7 @@ class StaticRule:
             )
             if indicator_policy == "ALERT":
                 indicator_alert = True
-            elif not exit_already_filled(e_state, repeat=self.params.indicator_exit_repeat_enabled):
+            elif not self._exit_was_reported(position, e_state, signal_only):
                 details.update(sell_share_pct=self.params.indicator_exit_sell_pct,
                                sell_basis=self.params.indicator_exit_sell_basis)
                 return StrategyDecision(
@@ -1492,6 +1510,8 @@ class StaticRule:
             )
             stage = "ARM" if protection_peak + 1e-9 >= self.params.normal_arm_pct else "DYN"
             policy = policy_for_stage(self.params, stage)
+            if signal_only:
+                policy = "ALERT"  # Observed occurrences, never execution/fill counters.
             prefix = "normal" if stage == "ARM" else "dynamic"
             share, basis, repeat = sale_options(self.params, stage)
             repeat = bool(repeat and share < 100)
