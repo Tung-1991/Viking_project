@@ -1,22 +1,17 @@
 # VIKING
 
-Trạm quét và theo dõi tín hiệu CKCS qua DNSE và Telegram. Blackbox entry/exit đọc
-settings/preset riêng, UI không mở tham số chiến lược. Không đặt lệnh REAL/PAPER.
+Trạm quét và theo dõi tín hiệu CKCS. KẾT NỐI nhận API Key/Secret DNSE để lấy dữ liệu
+và bot token/chat ID để gửi Telegram. Bật BOT ON để phát tín hiệu tham chiếu.
 
-- Nhập/lưu danh sách mã rồi bật BOT ON: mã đạt BUY được báo Telegram ngay.
-- BOT OFF chỉ dừng phát tín hiệu; dữ liệu giá và preview chỉ đọc vẫn cập nhật.
-- Bảng mã giữ PREVIEW, EMA BUY/SELL, RSI, WHIPSAW. Khối preview có giao cắt,
-  giờ mua, xác nhận, ATR và các mốc TP/SL/ARM/DYNAMIC theo cấu hình.
-  Giá/chỉ báo từ nến lưu được ghi rõ, không coi là tín hiệu mới.
-- Chuột phải THEO DÕI / TIẾP TỤC để nhận exit; hỗ trợ chọn nhiều dòng.
-- TẠM NGỪNG BÁO giữ ID, giá mốc và tiếp tục quan sát nền. EXIT kết thúc theo dõi.
-- Giá entry cố định lúc phát. Giá, biến động và tỷ lệ bán là tham chiếu;
-  vốn, số cổ, giao dịch và sổ sách tại NSI do team tự quản lý.
-- Bỏ mã khỏi watchlist không dừng dữ liệu cho tín hiệu đang mở.
-- Restart giữ quét/theo dõi và chống trùng. Lần đầu sổ tín hiệu rỗng, quét OFF.
-- Settings workspace cũ được giữ. Preset Viking BUY 3/6 từ 14:00; chỉnh/nạp preset
-  qua công cụ bảo trì khi app dừng. Tín hiệu đang mở giữ snapshot cấu hình.
-- Chưa có ưu tiên. Không chuyển lệnh PAPER hay phát lại hàng đợi thông báo lệnh cũ.
+- Lọc VN100 theo biến động khối lượng trung bình. Mặc định so **20 phiên đã đóng**
+  gần nhất với **20 phiên liền trước**, lấy cả hai chiều từ **20%** trở lên.
+- Mã qua bộ lọc được xét BUY khi có giao cắt EMA nhanh lên chậm, mặc định **3/6**,
+  từ **14:00** trong phiên. RSI tắt. Bảng giá giữ EMA, RSI, WHIPSAW và preview giao cắt.
+- Chuột phải **THEO DÕI** để nhận EXIT khi giảm **4%** từ ENTRY hoặc EMA nhanh nằm
+  dưới EMA chậm. Có thể **TẠM NGỪNG BÁO**, tiếp tục hoặc **EXIT** thủ công.
+- **THAM SỐ TÍN HIỆU** chỉnh số phiên, ngưỡng volume, cặp EMA dùng chung, giờ BUY và SL.
+  Tín hiệu đang mở giữ snapshot lúc phát và tiếp tục được theo dõi khi mã rời bộ lọc.
+- BOT OFF vẫn cập nhật dữ liệu và preview. Restart giữ trạng thái và chống trùng.
 
 Repo duy nhất: `https://github.com/Tung-1991/Viking_project.git`. Không dùng chung
 runtime/.env/token/venv với Money Hunter/Midas. Backend giao dịch giữ để bảo trì.

@@ -388,6 +388,36 @@ def priority_slot_symbols(symbols: Any, alerts: Any, private: bool, allocations:
             and (not private or priority_buy_limit(rows.get(symbol, {})) > 0)]
 
 
+@dataclass(frozen=True)
+class VikingSignalParameters:
+    volume_sessions: int = 20
+    volume_pct: float = 20.0
+    ema_fast: int = 3
+    ema_slow: int = 6
+    buy_start: str = "14:00"
+    sl_pct: float = 4.0
+
+    @classmethod
+    def parse(cls, values: dict) -> "VikingSignalParameters":
+        from .trading.market import validate_buy_window
+
+        defaults = asdict(cls())
+        raw = {key: values.get(key, default) for key, default in defaults.items()}
+        result = cls(int(str(raw["volume_sessions"])), float(raw["volume_pct"]),
+                     int(str(raw["ema_fast"])), int(str(raw["ema_slow"])),
+                     str(raw["buy_start"]).strip(), float(raw["sl_pct"]))
+        if not 1 <= result.volume_sessions <= 100:
+            raise ValueError("Số phiên so volume phải từ 1 đến 100.")
+        if not math.isfinite(result.volume_pct) or result.volume_pct <= 0:
+            raise ValueError("Ngưỡng volume phải lớn hơn 0%.")
+        if not 1 <= result.ema_fast < result.ema_slow <= 200:
+            raise ValueError("EMA nhanh phải nhỏ hơn EMA chậm, tối đa 200 phiên.")
+        validate_buy_window(result.buy_start, "14:45")
+        if not 0 < result.sl_pct < 100:
+            raise ValueError("SL phải lớn hơn 0% và nhỏ hơn 100%.")
+        return result
+
+
 @dataclass(slots=True)
 class AppSettings:
     watchlist: list[str] = field(default_factory=_watchlist_from_env)
@@ -454,6 +484,7 @@ class AppSettings:
     signal_trace_start: str = "14:00"
     signal_trace_end: str = "14:30"
     rule_parameters: dict[str, Any] = field(default_factory=default_rule_parameters)
+    viking_signal: dict[str, Any] = field(default_factory=lambda: asdict(VikingSignalParameters()))
     corporate_actions: list[dict[str, Any]] = field(default_factory=list)
     custom_holidays: list[str] = field(default_factory=list)
 
@@ -463,6 +494,10 @@ class AppSettings:
         return sorted(set(DEFAULT_VN_TRADING_HOLIDAYS).union(self.custom_holidays))
 
     def normalize(self) -> "AppSettings":
+        try:
+            self.viking_signal = asdict(VikingSignalParameters.parse(self.viking_signal or {}))
+        except (AttributeError, TypeError, ValueError):
+            self.viking_signal = asdict(VikingSignalParameters())
         self.watchlist = list(
             dict.fromkeys(str(item).strip().upper() for item in self.watchlist if str(item).strip())
         )

@@ -64,13 +64,25 @@ SIGNAL_PROBE = textwrap.dedent('''
             app.filter.set('Tất cả'); app._render_signals()
             assert 'preview' in app.market_tree['columns']
             assert {'preview','sl','tp','protect'}.issubset(app.signal_tree['columns'])
-            assert len(app.market_tree.get_children()) >= len(app.settings.watchlist)
+            app._status['signal_volume'] = {'candidates': {'FPT': 25, 'CTS': -20}}
+            app._render_signals()
+            assert {'FPT','CTS'}.issubset(app.market_tree.get_children())
+            assert app.market_tree.set('FPT', 'volume_change') == '+25.0%'
+            assert app.market_tree.set('CTS', 'volume_change') == '-20.0%'
             assert set(app.preview_labels) == {'entry','indicators','whipsaw','exit'}
             assert 'EMA BUY' in app.preview_labels['indicators'].cget('text')
             assert 'RSI' in app.preview_labels['indicators'].cget('text')
             assert app.scan_button.cget('text') in {'BOT ON','BOT OFF'}
             assert [app.menu.entrycget(i,'label') for i in range(app.menu.index('end')+1)] == [
                 'THEO DÕI / TIẾP TỤC','TẠM NGỪNG BÁO','EXIT — KẾT THÚC']
+            app._open_signal_settings(); app.update_idletasks()
+            controls = app._settings_window.winfo_children()
+            entries = [item for item in controls if isinstance(item, ctk.CTkEntry)]
+            for entry, value in zip(entries, ('15', '25', '4', '8', '13:45', '5')):
+                entry.delete(0, 'end'); entry.insert(0, value)
+            next(item for item in controls if isinstance(item, ctk.CTkButton)).invoke()
+            assert config.load_settings(app.account_id).viking_signal == dict(
+                volume_sessions=15, volume_pct=25, ema_fast=4, ema_slow=8, buy_start='13:45', sl_pct=5)
             app._open_connections(); app.update_idletasks()
             assert app._connection_window.winfo_exists()
             app._connection_window.destroy()

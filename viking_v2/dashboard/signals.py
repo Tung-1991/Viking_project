@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import datetime
 import os
 import json
-import re
 import subprocess
 import sys
 import time
@@ -15,12 +15,12 @@ from tkinter import ttk, font as tkfont
 import customtkinter as ctk
 
 from .. import config
-from ..branding import window_title, footer_text, git_revision
-from ..config import load_settings, save_settings
+from ..branding import window_title
+from ..config import VikingSignalParameters, load_settings, save_settings
 from ..connections.telegram import TelegramClient
 from ..models import RuntimeConfig
 from ..services.runtime import RuntimeBridge, setup_logging, capture_process_output
-from ..services.signal_tracking import SignalTrackingStore, STATUSES, deliver_signal
+from ..services.signal_tracking import SignalTrackingStore, STATUSES, deliver_signal, viking_strategy
 from ..trading.durable import AccountLease
 from ..trading.market import VN_TZ
 from .display import initial_geometry, manage_window_display
@@ -44,7 +44,7 @@ class SignalApp(ctk.CTk):
         self._account_lease = AccountLease(self.bridge.root)
         self.signal_store = SignalTrackingStore(self.bridge.root)
         self.logger = setup_logging(self.bridge.log_dir, "ui")
-        self.bridge.write_config(RuntimeConfig(self.settings.watchlist, True, self.signal_store.read()["scan_enabled"]))
+        self.bridge.write_config(RuntimeConfig([], True, self.signal_store.read()["scan_enabled"]))
         self.daemon_process = None
         self._daemon_output_thread = None
         self._delivery = ThreadPoolExecutor(max_workers=1, thread_name_prefix="viking-signal-telegram")
@@ -52,13 +52,14 @@ class SignalApp(ctk.CTk):
         self._restart_at = 0
         self._start_services_enabled = start_services
         self._connection_window = None
+        self._settings_window = None
         self._status = {}
         self._market_cache = {}
         self._cache_mtime = None
         self._preview_models = {}
         self._selected_signal = None
         self.filter = tk.StringVar(value="Tất cả")
-        self.symbol = tk.StringVar(value=next(iter(self.settings.watchlist), ""))
+        self.symbol = tk.StringVar()
         self.title(window_title("TÍN HIỆU THAM CHIẾU"))
         self.geometry(initial_geometry(self, 1650, 980))
         self.minsize(1100, 730)
@@ -109,7 +110,9 @@ class SignalApp(ctk.CTk):
             if key not in desired:
                 self.signal_tree.delete(key)
         for index, row in enumerate(visible):
-            model = preview(row["symbol"], self.settings, self._status, self._market_cache, row)
+            model = self._preview_models.get(row["symbol"])
+            if not model or model.get("signal_id") != row["id"]:
+                model = preview(row["symbol"], self.settings, self._status, self._market_cache, row)
             state = model["preview"]
             if row["status"] in {"FOLLOWING", "PAUSED"}:
                 reason = (row.get("preview") or {}).get("exit_reason")
@@ -127,7 +130,7 @@ class SignalApp(ctk.CTk):
             else:
                 self.signal_tree.insert("", index, iid=row["id"], values=values, tags=(row["status"],))
         active = sum(row["status"] == "FOLLOWING" for row in records)
-        self.count_label.configure(text=f"{len(self.settings.watchlist)} mã  ·  {active} theo dõi exit  ·  {len(records)} tín hiệu")
+        self.count_label.configure(text=f"{len(self._candidate_volume())} mã đạt volume · {active} theo dõi EXIT · {len(records)} tín hiệu")
         self._render_market_board()
         self._render_quote()
 
@@ -143,25 +146,38 @@ class SignalApp(ctk.CTk):
             pass
         records = self.signal_store.records() if records is None else records
         self._records = {row["id"]: row for row in records}
-        universe = list(dict.fromkeys([*self.settings.watchlist,
-            *[row["symbol"] for row in records if row["status"] != "CLOSED"]]))
+        open_by_symbol = {row["symbol"]: row for row in records if row["status"] != "CLOSED"}
+        candidates = self._candidate_volume()
+        universe = list(dict.fromkeys([*sorted(candidates, key=lambda symbol: -abs(candidates[symbol])), *open_by_symbol]))
         selected = self._records.get(self._selected_signal)
+        if selected and selected["symbol"] not in universe:
+            universe.append(selected["symbol"])
+        values = universe or ["--"]
+        if self.symbol_picker.cget("values") != values:
+            self.symbol_picker.configure(values=values)
+        if self.symbol.get() not in values:
+            self.symbol.set(values[0])
+        effective = viking_strategy(self.settings)
         models = {}
         for symbol in universe:
-            record = next((row for row in records if row["symbol"] == symbol and row["status"] != "CLOSED"), None)
-            if selected and selected["symbol"] == symbol:
-                record = selected
-            models[symbol] = preview(symbol, self.settings, self._status, self._market_cache, record)
+            record = selected if selected and selected["symbol"] == symbol else open_by_symbol.get(symbol)
+            models[symbol] = preview(symbol, effective, self._status, self._market_cache, record)
+            models[symbol]["signal_id"] = record["id"] if record else None
         self._preview_models = models
+
+    def _candidate_volume(self):
+        return (self._status.get("signal_volume") or {}).get("candidates") or {}
 
     def _render_market_board(self):
         models = self._preview_models
+        candidates = self._candidate_volume()
         for symbol in self.market_tree.get_children():
             if symbol not in models:
                 self.market_tree.delete(symbol)
         for index, (symbol, model) in enumerate(models.items()):
+            volume = f"{candidates[symbol]:+.1f}%" if symbol in candidates else "—"
             values = (symbol, money(model["price"]), f"{model['change']:+.2f}%" if model["change"] is not None else "--",
-                model["preview"], model["buy_ema"], model["sell_ema"], model["rsi"], model["whipsaw"])
+                volume, model["preview"], model["buy_ema"], model["sell_ema"], model["rsi"], model["whipsaw"])
             tag = "BUY" if model["decision_fresh"] and model["preview"].startswith("ĐẠT BUY") else "cached" if not model["live"] else ""
             if self.market_tree.exists(symbol):
                 self.market_tree.item(symbol, values=values, tags=(tag,))
@@ -192,7 +208,7 @@ class SignalApp(ctk.CTk):
 
     def _render_quote(self):
         symbol = self.symbol.get()
-        model = self._preview_models.get(symbol) or preview(symbol, self.settings, self._status, self._market_cache)
+        model = self._preview_models.get(symbol) or preview(symbol, viking_strategy(self.settings), self._status, self._market_cache)
         color = "#15803D" if (model["change"] or 0) > 0 else "#DC2626" if (model["change"] or 0) < 0 else self.BLUE
         self.quote_label.configure(text=f"{money(model['price'])}đ" if model["price"] else "--", text_color=color)
         self.change_label.configure(text=f"{model['change']:+.2f}% so với tham chiếu" if model["change"] is not None else "Chờ giá tham chiếu", text_color=color)
@@ -202,7 +218,6 @@ class SignalApp(ctk.CTk):
             label.configure(text=f"{int(value):,}" if key == "volume" and number(value) is not None else money(value))
         p = model["params"]
         self.preview_source.configure(text=f"{symbol or '--'} · {model['source']} · {model['phase']}")
-        cross = model["cross_details"]
         scope = f"{p.buy_ema_cross_mode} · {p.buy_ema_cross_sessions} phiên"
         self.preview_labels["entry"].configure(text=(f"{model['preview']}\n{model['cross']}\n{scope}\n"
             f"Giờ mua: {p.buy_window_start if p.buy_window_enabled else 'Cả phiên'}\n"
@@ -217,36 +232,65 @@ class SignalApp(ctk.CTk):
             f"RSI BUY: {'ON' if p.buy_signal_use_rsi else 'OFF'} · SELL: {'ON' if p.sell_signal_use_rsi else 'OFF'}"))
         modes = model["settings"].bot_em_modes
         reference = "Giá tín hiệu" if model["tracked"] else "Thử theo giá đang xem"
-        tp = f"TP +{p.take_profit_pct:g}%: {money(model['tp'])}" if "TP" in modes else "TP: OFF theo preset"
-        sl = f"SL: {money(model['sl'])}" if model["settings"].bot_sl_enabled else "SL: OFF theo preset"
-        protect = f"Bảo vệ: {money(model['protect'])}" if "NORMAL" in modes else "ARM/DYN: OFF theo preset"
-        e = f"EMA {p.sell_ema_fast}/{p.sell_ema_slow}" if "IND_EXIT" in modes else "OFF theo preset"
-        self.preview_labels["exit"].configure(text=(f"{reference}: {money(model['entry_price'])}\n{tp}\n{sl}\n"
-            f"ARM +{p.normal_arm_pct:g}%: {money(model['arm_price'])}\n{protect}\n"
-            f"DYN giữ lãi {p.normal_retention_pct:g}% · MFE {model['mfe']:.2f}%\nE EXIT: {e}"))
+        exit_lines = [f"{reference}: {money(model['entry_price'])}"]
+        if model["settings"].bot_sl_enabled:
+            exit_lines.append(f"SL {model['sl_pct']:g}%: {money(model['sl'])}")
+        if "IND_EXIT" in modes:
+            exit_lines.append(f"EXIT khi EMA {p.sell_ema_fast} < EMA {p.sell_ema_slow}")
+        if "TP" in modes:
+            exit_lines.append(f"TP +{p.take_profit_pct:g}%: {money(model['tp'])}")
+        if "NORMAL" in modes:
+            exit_lines.extend([f"ARM +{p.normal_arm_pct:g}%: {money(model['arm_price'])}",
+                               f"Bảo vệ: {money(model['protect'])} · MFE {model['mfe']:.2f}%"])
+        self.preview_labels["exit"].configure(text="\n".join(exit_lines))
 
     def _toggle_scan(self):
         enabled = not self.signal_store.read()["scan_enabled"]
         self.signal_store.set_enabled(enabled)
-        self.bridge.write_config(RuntimeConfig(self.settings.watchlist, True, enabled))
+        self.bridge.write_config(RuntimeConfig([], True, enabled))
         self._render_scan()
 
     def _render_scan(self):
         enabled = self.signal_store.read()["scan_enabled"]
         self.scan_button.configure(text="BOT ON" if enabled else "BOT OFF", fg_color="#187447" if enabled else self.BLUE)
 
-    def _save_watchlist(self):
-        symbols = list(dict.fromkeys(re.findall(r"[A-Z][A-Z0-9]{1,9}", self.watchlist_box.get("1.0", "end").upper())))
-        settings = load_settings(self.account_id)
-        settings.watchlist = symbols
-        save_settings(settings, self.account_id)
-        self.settings = settings
-        self.bridge.write_config(RuntimeConfig(symbols, True, self.signal_store.read()["scan_enabled"]))
-        self.symbol_picker.configure(values=symbols or ["--"])
-        if self.symbol.get() not in symbols:
-            self.symbol.set(next(iter(symbols), "--"))
-        self.notice_label.configure(text=f"Đã lưu {len(symbols)} mã. Tín hiệu đang mở tiếp tục được theo dõi.")
-        self._render_signals()
+    def _open_signal_settings(self):
+        if self._settings_window and self._settings_window.winfo_exists():
+            self._settings_window.lift()
+            return
+        top = self._settings_window = ctk.CTkToplevel(self)
+        top.title(window_title("THAM SỐ TÍN HIỆU"))
+        top.geometry("405x345")
+        top.configure(fg_color=self.BG)
+        top.grid_columnconfigure(1, weight=1)
+        values = load_settings(self.account_id).viking_signal
+        fields = {}
+        for row, (key, label) in enumerate((
+            ("volume_sessions", "Số phiên mỗi nhóm volume"), ("volume_pct", "Ngưỡng tăng/giảm volume (%)"),
+            ("ema_fast", "EMA nhanh"), ("ema_slow", "EMA chậm"),
+            ("buy_start", "Giờ bắt đầu BUY (HH:MM)"), ("sl_pct", "Cắt lỗ từ giá ENTRY (%)"),
+        )):
+            self._label(top, label, 12).grid(row=row, column=0, sticky="w", padx=16, pady=5)
+            field = fields[key] = ctk.CTkEntry(top, width=100)
+            field.insert(0, str(values[key]))
+            field.grid(row=row, column=1, sticky="ew", padx=(0, 16), pady=5)
+        error = self._label(top, "", 11, "#B91C1C", wraplength=365)
+        error.grid(row=6, column=0, columnspan=2, padx=16)
+
+        def save():
+            try:
+                parsed = VikingSignalParameters.parse({key: field.get() for key, field in fields.items()})
+                settings = load_settings(self.account_id)
+                settings.viking_signal = asdict(parsed)
+                save_settings(settings, self.account_id)
+            except (ValueError, OSError) as exc:
+                error.configure(text=str(exc))
+                return
+            self.settings = settings
+            top.destroy()
+            self._render_signals()
+
+        self._button(top, "LƯU THAM SỐ", save).grid(row=7, column=0, columnspan=2, sticky="ew", padx=16, pady=7)
 
     def _open_connections(self):
         if self._connection_window and self._connection_window.winfo_exists():
@@ -341,6 +385,11 @@ class SignalApp(ctk.CTk):
         data_ready = healthy and status.get("market_status") not in {"NOT_CONFIGURED", "OFFLINE"}
         dnse_state = "Đang cập nhật" if data_ready else "Chưa cấu hình API" if phase == "NOT_CONFIGURED" else "Chờ kết nối"
         self.health_label.configure(text=f"DNSE · {dnse_state}\nTelegram · {'Đã cấu hình' if tele_ready else 'Chưa bật / cấu hình'}")
+        volume = status.get("signal_volume") or {}
+        params = self.settings.viking_signal
+        progress = (f"{volume.get('checked', 0)}/{volume.get('total', 100)} mã có kết quả · {volume['session']}"
+                    if volume.get("session") else "Chờ đủ nến ngày DNSE")
+        self.volume_label.configure(text=f"±{params['volume_pct']:g}% · {params['volume_sessions']} phiên mỗi nhóm\n{progress}")
         if self._delivery_future is None or self._delivery_future.done():
             if tele_ready and self._start_services_enabled and self.signal_store.read()["scan_enabled"]:
                 self._delivery_future = self._delivery.submit(self._send_pending, token, self.settings.telegram_chat_id)

@@ -144,7 +144,7 @@ class DNSEClient:
         }
 
     def connect(self) -> bool:
-        self.connected = bool(self.api_key and self.api_secret and self.account_no)
+        self.connected = self.configured()
         return self.connected
 
     def close(self) -> None:
@@ -152,7 +152,8 @@ class DNSEClient:
         self.session.close()
 
     def configured(self) -> bool:
-        return bool(self.api_key and self.api_secret and self.account_no)
+        # Quotes, OHLC and the exchange calendar are signed with the API keys.
+        return bool(self.api_key and self.api_secret and (config.VIKING_MODE or self.account_no))
 
     def has_trading_token(self) -> bool:
         if config.VIKING_MODE:

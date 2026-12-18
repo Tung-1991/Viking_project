@@ -67,7 +67,7 @@ def build_layout(app):
 
     quote = section(app, left, "GIÁ / THÔNG TIN MÃ")
     quote.pack(fill="x", padx=8, pady=5)
-    app.symbol_picker = ctk.CTkOptionMenu(quote, variable=app.symbol, values=app.settings.watchlist or ["--"],
+    app.symbol_picker = ctk.CTkOptionMenu(quote, variable=app.symbol, values=["--"],
         fg_color="#E7EFF8", button_color=app.BLUE, text_color=app.TEXT,
         command=lambda _: app._select_symbol())
     app.symbol_picker.pack(fill="x", padx=10, pady=(0, 5))
@@ -93,13 +93,11 @@ def build_layout(app):
         value.pack(pady=(0, 4))
         app.quote_metrics[key] = value
 
-    watch = section(app, left, "DANH SÁCH THEO DÕI")
+    watch = section(app, left, "LỌC VOLUME VN100")
     watch.pack(fill="x", padx=8, pady=5)
-    app.watchlist_box = ctk.CTkTextbox(watch, height=65, font=("Segoe UI", 12), wrap="word",
-                                    fg_color="#F1F5FA", text_color=app.TEXT)
-    app.watchlist_box.pack(fill="x", padx=8, pady=3)
-    app.watchlist_box.insert("1.0", ", ".join(app.settings.watchlist))
-    app._button(watch, "LƯU DANH SÁCH", app._save_watchlist, height=30).pack(fill="x", padx=8, pady=(2, 8))
+    app.volume_label = app._label(watch, "Chờ đủ nến ngày DNSE", 11, app.MUTED, justify="left", anchor="w")
+    app.volume_label.pack(fill="x", padx=12, pady=(0, 5))
+    app._button(watch, "THAM SỐ TÍN HIỆU", app._open_signal_settings, height=30).pack(fill="x", padx=8, pady=(2, 8))
     app._label(left, footer_text(git_revision()), 10, app.MUTED).pack(fill="x", pady=9)
 
     main = app.right = ctk.CTkFrame(app, fg_color="transparent")
@@ -124,7 +122,7 @@ def build_layout(app):
     board = section(app, main, "BẢNG MÃ · PREVIEW ENTRY / EXIT")
     board.grid(row=1, column=0, sticky="nsew", pady=(0, 7))
     app.market_tree = tree(app, board, (("symbol", "MÃ", 52), ("price", "GIÁ", 72), ("change", "+/- %", 65),
-        ("preview", "PREVIEW", 145), ("buy_ema", "EMA BUY", 135), ("sell_ema", "EMA SELL", 135),
+        ("volume_change", "VOL +/-", 75), ("preview", "PREVIEW", 145), ("buy_ema", "EMA BUY", 135), ("sell_ema", "EMA SELL", 135),
         ("rsi", "RSI", 105), ("whipsaw", "WHIPSAW", 80)), height=6)
     app.market_tree.bind("<<TreeviewSelect>>", app._select_market)
 
@@ -156,7 +154,7 @@ def build_layout(app):
     cards.pack(fill="x", padx=6, pady=(0, 7))
     app.preview_labels = {}
     for index, (key, title) in enumerate((("entry", "ENTRY / GIAO CẮT"), ("indicators", "EMA / RSI / ATR"),
-                                        ("whipsaw", "WHIPSAW / XÁC NHẬN"), ("exit", "TP / SL / BẢO VỆ"))):
+                                        ("whipsaw", "WHIPSAW / XÁC NHẬN"), ("exit", "ĐIỀU KIỆN EXIT"))):
         cards.grid_columnconfigure(index, weight=1, uniform="previews")
         card = ctk.CTkFrame(cards, fg_color="#F1F5FA", corner_radius=7)
         card.grid(row=0, column=index, sticky="nsew", padx=3)
@@ -168,7 +166,7 @@ def build_layout(app):
         for label in app.preview_labels.values():
             label.configure(wraplength=max(100, int(label.winfo_width() / scale) - 8))
     cards.bind("<Configure>", wrap_previews)
-    app.notice_label = app._label(main, "Preview chỉ đọc · Rule và preset được giữ nguyên · Không đặt lệnh", 10,
+    app.notice_label = app._label(main, "Tín hiệu tham chiếu qua Telegram", 10,
                                   app.MUTED, anchor="w")
     app.notice_label.grid(row=4, column=0, sticky="ew", pady=(3, 0))
     app._render_signals()

@@ -1373,8 +1373,8 @@ class StaticRule:
                 if sl_mode == "PERCENT" and sl_value
                 else self.params.reentry_sl_pct if position.get("is_reentry") else self.params.initial_sl_pct
             )
-            stop_hit = current_profit <= float(sl_pct)
             sl_price = entry * (1.0 + float(sl_pct) / 100.0) if entry > 0 else 0.0
+            stop_hit = current > 0 and sl_price > 0 and current <= sl_price + 1e-9
             details.update(sl_mode="PERCENT", sl_value=float(sl_pct), sl_price=sl_price)
         if sl_enabled and stop_hit:
             return StrategyDecision(

@@ -163,7 +163,7 @@ def preview(symbol, settings, status, cache=None, record=None, *, now=None):
         "atr": atr, "atr_pct": atr_pct, "cross": cross_text, "cross_details": cross,
         "whipsaw": f"{count}/{params.whipsaw_n}" if count is not None else f"--/{params.whipsaw_n}",
         "window": details.get("buy_window") or {}, "confirmation": details.get("buy_confirmation") or {},
-        "entry_price": entry_price, "sl": sl, "tp": tp, "protect": protect,
+        "entry_price": entry_price, "sl": sl, "sl_pct": sl_pct, "tp": tp, "protect": protect,
         "arm_price": entry_price * (1 + params.normal_arm_pct / 100) if entry_price else None,
         "mfe": mfe, "exit_state": exit_details.get("normal_state", "Chờ diễn biến giá"),
         "tracked": record is not None, "exit_active": exit_details.get("indicator_exit_active"),

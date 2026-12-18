@@ -240,10 +240,15 @@ def run(account_id: str | None = None) -> int:
     ws = DNSEMarketWS(client.api_key, client.api_secret)
     market = MarketDataService(client, ws)
     settings = load_settings(account_id)
+    if config.VIKING_MODE:
+        from .signal_tracking import SignalTrackingStore, SignalEngine, strategy_snapshot, viking_strategy
+        from .signal_volume import SignalVolumeFilter, closed_sessions
+        settings = viking_strategy(settings)
+        scanner_client = DNSEClient(log=logger)
+        volume_filter = SignalVolumeFilter(bridge.root / "signal_volume_vn100.json", MarketDataService(scanner_client, None))
     rule = StaticRule(StaticRuleParameters.from_dict(settings.rule_parameters))
     rule_state = RuleStateStore(bridge.root / "signal_rules.json" if config.VIKING_MODE else bridge.rule_state_path)
     if config.VIKING_MODE:
-        from .signal_tracking import SignalTrackingStore, SignalEngine, strategy_snapshot
         signal_store = SignalTrackingStore(bridge.root)
         signal_engine = SignalEngine(signal_store, rule_state)
     from .account_layout import account_file
@@ -315,7 +320,7 @@ def run(account_id: str | None = None) -> int:
 
     connected = client.connect()
     execution_mode = "PAPER" if runtime.paper_mode else "REAL"
-    symbols = (list(dict.fromkeys([*runtime.watchlist, *signal_store.symbols()])) if config.VIKING_MODE else
+    symbols = (signal_store.symbols() if config.VIKING_MODE else
         list(dict.fromkeys(symbol for book in (execution_mode, "REAL" if execution_mode == "PAPER" else "PAPER")
         for symbol in active_runtime_symbols(runtime.watchlist, settings.priority_symbols, trades.list_cycles(), queue.list_all(), book))))
     if connected and symbols:
@@ -376,6 +381,8 @@ def run(account_id: str | None = None) -> int:
     exchange_retry_after: dict[str, float] = {}
     last_vnindex_refresh = 0.0
     last_symbol_history_refresh = 0.0
+    signal_history_refresh: dict[str, float] = {}
+    signal_volume: dict = {}
     settings_fingerprint = ""
     market_history_key = ""
     exit_code = 0
@@ -386,6 +393,8 @@ def run(account_id: str | None = None) -> int:
             cycle_error_context: dict[str, str] = {}
             runtime = bridge.read_config()
             settings = load_settings(account_id)
+            if config.VIKING_MODE:
+                settings = viking_strategy(settings)
             global_settings = settings
             next_fingerprint = repr(settings.rule_parameters)
             if next_fingerprint != settings_fingerprint:
@@ -400,28 +409,12 @@ def run(account_id: str | None = None) -> int:
                 settings_fingerprint = next_fingerprint
             execution_mode = "PAPER" if runtime.paper_mode else "REAL"
             priority_symbol_set = set() if config.VIKING_MODE else set(settings.priority_symbols)
-            entry_symbols = set(runtime.watchlist) | priority_symbol_set
-            for tracking_book in (("PAPER",) if config.VIKING_MODE else ("REAL", "PAPER")):
-                rule_state.sync_ema_watchlist(entry_symbols, tracking_book, now=datetime.now(VN_TZ))
-            symbols = (list(dict.fromkeys([*runtime.watchlist, *signal_store.symbols()])) if config.VIKING_MODE else
-                list(dict.fromkeys(symbol for book in (execution_mode, "REAL" if execution_mode == "PAPER" else "PAPER")
-                for symbol in active_runtime_symbols(runtime.watchlist, settings.priority_symbols, trades.list_cycles(), queue.list_all(), book))))
-            if config.VIKING_MODE:
-                rule = StaticRule(StaticRuleParameters.from_dict(settings.rule_parameters))
-            active_symbol_set = set(symbols)
-            decisions_by_mode = {"PAPER": {}, "REAL": {}}
-            decisions = {
-                symbol: value for symbol, value in decisions.items()
-                if symbol in active_symbol_set
-            }
-            if symbols != last_symbols:
-                market.set_symbols(symbols)
-                if connected:
-                    market.start(symbols)
-                last_symbols = list(symbols)
             raw_working_dates = client.get_working_dates() if connected else []
+            calendar_changed = False
             if raw_working_dates:
-                cached_working_dates = [str(value)[:10] for value in raw_working_dates]
+                available_dates = [str(value)[:10] for value in raw_working_dates]
+                calendar_changed = available_dates != cached_working_dates
+                cached_working_dates = available_dates
             blocked_dates = set(settings.trading_holidays)
             working_dates = [
                 value for value in raw_working_dates
@@ -432,6 +425,40 @@ def run(account_id: str | None = None) -> int:
                     value for value in cached_working_dates
                     if str(value)[:10] not in blocked_dates
                 ]
+            now_market = datetime.now(VN_TZ)
+            loaded_histories = {}
+            anchor_updated = False
+            if config.VIKING_MODE:
+                if connected and loop_started_at - last_vnindex_refresh >= 60.0:
+                    anchor_bars = market.get_daily_bars("VNINDEX", count=260, force=True, exchange="HOSE")
+                    if anchor_bars and anchor_bars != vnindex_bars:
+                        vnindex_bars = anchor_bars
+                        anchor_updated = True
+                    last_vnindex_refresh = loop_started_at
+                dates = closed_sessions(vnindex_bars, now_market, working_dates, blocked_dates,
+                                        2 * settings.viking_signal["volume_sessions"])
+                signal_volume, loaded_histories = volume_filter.poll(dates, settings.viking_signal["volume_pct"],
+                                                                     loop_started_at)
+                entry_symbols = set(signal_volume["candidates"])
+                symbols = list(dict.fromkeys([*signal_volume["candidates"], *signal_store.symbols()]))
+                # Track admission independently of daily volume changes so a repeated cross keeps its ID.
+                rule_state.sync_ema_watchlist(volume_filter.symbols, "PAPER", now=now_market)
+                bars_by_symbol.update(loaded_histories)
+                signal_history_refresh.update(dict.fromkeys(loaded_histories, loop_started_at))
+                cached_exchanges.update(dict.fromkeys(entry_symbols, "HOSE"))
+            else:
+                entry_symbols = set(runtime.watchlist) | priority_symbol_set
+                for tracking_book in ("REAL", "PAPER"):
+                    rule_state.sync_ema_watchlist(entry_symbols, tracking_book, now=now_market)
+                symbols = list(dict.fromkeys(symbol for book in (execution_mode, "REAL" if execution_mode == "PAPER" else "PAPER")
+                    for symbol in active_runtime_symbols(runtime.watchlist, settings.priority_symbols, trades.list_cycles(), queue.list_all(), book)))
+            decisions_by_mode = {"PAPER": {}, "REAL": {}}
+            decisions = {symbol: decisions[symbol] for symbol in symbols if symbol in decisions}
+            if symbols != last_symbols:
+                market.set_symbols(symbols)
+                if connected:
+                    market.start(symbols)
+                last_symbols = list(symbols)
             exchange_cache_changed = False
             resolved_exchanges = dict(cached_exchanges)
             if connected and not working_dates:
@@ -440,7 +467,6 @@ def run(account_id: str | None = None) -> int:
                 phase = "CALENDAR_UNKNOWN"
                 symbol_phases = {symbol: phase for symbol in symbols}
             else:
-                now_market = datetime.now(VN_TZ)
                 for symbol in symbols:
                     if cached_exchanges.get(symbol):
                         continue
@@ -471,6 +497,8 @@ def run(account_id: str | None = None) -> int:
                 }
                 active = [value for value in symbol_phases.values() if value in {"ATO", "OPEN", "ATC"}]
                 phase = active[0] if active else next(iter(symbol_phases.values()), "CLOSED")
+                if config.VIKING_MODE and not symbols:
+                    phase = market_phase(now_market, working_dates=working_dates, holidays=blocked_dates, exchange="HOSE")[0]
             if latest_status and phase == "CALENDAR_UNKNOWN" and latest_status.market_status != phase:
                 logger.warning("Trading calendar unavailable; no usable DNSE/cached calendar. New submissions remain blocked.")
             elif latest_status and working_dates and latest_status.market_status in {"CALENDAR_LOADING", "CALENDAR_UNKNOWN"}:
@@ -502,9 +530,9 @@ def run(account_id: str | None = None) -> int:
                     ))
                 live_phase = any(value in {"ATO", "OPEN", "ATC"} for value in symbol_phases.values())
                 now_ts = time.time()
-                cache_changed = exchange_cache_changed
+                cache_changed = exchange_cache_changed or bool(loaded_histories) or anchor_updated or calendar_changed
                 vnindex_refresh_after = 30.0 if live_phase else 1800.0
-                if not vnindex_bars or now_ts - last_vnindex_refresh >= vnindex_refresh_after:
+                if not config.VIKING_MODE and (not vnindex_bars or now_ts - last_vnindex_refresh >= vnindex_refresh_after):
                     vnindex_bars = market.get_daily_bars("VNINDEX", count=260, exchange="HOSE")
                     last_vnindex_refresh = now_ts
                     cache_changed = True
@@ -513,7 +541,16 @@ def run(account_id: str | None = None) -> int:
                     bool(missing_symbols)
                     or now_ts - last_symbol_history_refresh >= 1800.0
                 )
-                if refresh_symbol_history:
+                if config.VIKING_MODE:
+                    target = next((symbol for symbol in symbols
+                                   if now_ts - signal_history_refresh.get(symbol, 0) >= 1800), None)
+                    if target:
+                        bars = market.get_daily_bars(target, count=260, exchange=cached_exchanges.get(target, ""))
+                        if bars:
+                            bars_by_symbol[target] = bars
+                            cache_changed = True
+                        signal_history_refresh[target] = now_ts if bars else now_ts - 1740
+                elif refresh_symbol_history:
                     targets = symbols if now_ts - last_symbol_history_refresh >= 1800.0 else missing_symbols
                     for symbol in targets:
                         bars_by_symbol[symbol] = market.get_daily_bars(
@@ -773,6 +810,7 @@ def run(account_id: str | None = None) -> int:
                                 if config.VIKING_MODE:
                                     cycle_stage = "SIGNAL_TRACKING"
                                     context["candle_key"] = candle_key
+                                    context["precomputed_market"] = {"candidate": raw_market_state, "details": _market_details}
                                     context["_signal_strategy"] = strategy_snapshot(settings)
                                     decision = signal_engine.process(context, global_settings, tick,
                                         now=cycle_decision_time.timestamp(), working_dates=working_dates)
@@ -1063,6 +1101,7 @@ def run(account_id: str | None = None) -> int:
                     error=cycle_error,
                     cycle_error_context=cycle_error_context,
                     working_dates=working_dates,
+                    signal_volume=signal_volume,
                     symbol_exchanges={symbol: resolved_exchanges.get(symbol, "") for symbol in symbols},
                     symbol_phases=symbol_phases,
                 )
@@ -1077,6 +1116,9 @@ def run(account_id: str | None = None) -> int:
         heartbeat_stop.set()
         heartbeat_thread.join(timeout=max(1.0, config.HEARTBEAT_SECONDS + 0.5))
         market.stop()
+        if config.VIKING_MODE:
+            volume_filter.stop.set()
+            scanner_client.close()
         client.close()
         publish_status(
             RuntimeStatus(

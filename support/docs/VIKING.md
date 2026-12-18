@@ -1,22 +1,27 @@
 # VIKING — sản phẩm tín hiệu
 
-Luồng vận hành: DNSE → rule kỹ thuật → sổ tín hiệu riêng → UI/Telegram.
+Luồng vận hành: DNSE → lọc volume VN100 → giao cắt EMA → sổ tín hiệu → UI/Telegram.
 Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execution.
 
-- Quét toàn bộ watchlist; đạt BUY thì báo ngay. Chưa triển khai ưu tiên.
-- Entry/exit dùng công thức hiện có, bỏ chặn vốn/slot/khớp/PnL trong signal-only.
-  Giữ EMA/RSI, giao cắt, giờ mua, xác nhận và WHIPSAW. Không quantity/fill giả.
+- Phase 1 dùng rổ VN100 lưu trong repo và chạy nền theo phiên HOSE đã đóng. So hai
+  nhóm liền nhau, mặc định 20 phiên mỗi nhóm, chọn cả hai chiều từ ±20%. Mã thiếu
+  dữ liệu trong một phiên của hai nhóm được thử lại, chưa được cấp BUY.
+- Phase 2 dùng EMA nến ngày cập nhật theo giá trong phiên và bằng chứng giao cắt
+  P2/VA, mặc định 3/6 từ 14:00. RSI, WHIPSAW và xác nhận bổ sung chỉ hiện để quan sát.
+  Tín hiệu mới thoát theo SL −4% hoặc EMA nhanh dưới EMA chậm, dùng cùng cặp EMA.
+  Các tham số được lưu trong `viking_signal`. Mỗi tín hiệu giữ snapshot lúc phát.
 - `signal_tracking.json` là document SQLite riêng chứa ID, giá/thời điểm entry,
   snapshot rule, NEW/FOLLOWING/PAUSED/CLOSED, diễn biến giá, mốc exit và outbox.
   `signal_rules.json` giữ quan sát chỉ báo/giao cắt riêng, không đổi ledger cũ.
 - NEW báo BUY nhưng không báo exit. FOLLOWING báo exit. PAUSED chỉ ngừng báo,
   vẫn quan sát nền. EXIT kết thúc theo dõi, không giả định đã bán. Một mã một vòng mở.
-- Giá mốc cố định lúc phát; exit theo snapshot. TP/ARM/E là sự kiện đã quan sát,
-  không ghi khớp hoặc giảm số cổ. T+2 thực tế do team quản lý.
+- Giá mốc cố định lúc phát. Tín hiệu mở vẫn được theo dõi khi mã rời bộ lọc VN100.
+  Tín hiệu cũ giữ các mốc exit trong snapshot của chúng.
 - Telegram ghi TÍN HIỆU THAM CHIẾU; outbox/lease chống trùng theo ID và occurrence.
   Không gửi exit hết điều kiện, chưa chọn theo dõi, tạm ngừng hoặc đã EXIT.
 - Restart giữ trạng thái. Không nhập lệnh PAPER hay gửi lại thông báo giao dịch cũ.
-- Rule chỉ ẩn UI; settings/preset còn cho bảo trì. Khóa REAL vẫn cố định ở backend/API.
+- Nút THAM SỐ TÍN HIỆU chỉnh số phiên, ngưỡng volume, cặp EMA, giờ BUY và SL.
+  Khóa REAL vẫn cố định ở backend/API.
 - Giữ UI theo dõi đầy đủ: bảng mã và các cột PREVIEW/EMA BUY/SELL/RSI/WHIPSAW,
   bảng tín hiệu với SL/TP/bảo vệ, preview giao cắt/giờ mua/xác nhận/ATR/exit và số giá.
   BOT OFF không làm mất preview: daemon vẫn tính quyết định chỉ đọc, không sinh tín hiệu/outbox.

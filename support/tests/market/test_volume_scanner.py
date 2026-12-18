@@ -144,6 +144,38 @@ def test_vn100_universe_has_one_hundred_unique_symbols() -> None:
     assert VN100_SYMBOLS_BY_MARKET_CAP[:3] == ("VIC", "VHM", "VCB")
 
 
+def test_signal_screen_uses_two_closed_twenty_session_blocks_and_reuses_results(tmp_path):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from viking_v2.services.signal_volume import SignalVolumeFilter, closed_sessions
+    from viking_v2.trading.market import VN_TZ
+
+    now = datetime(2026, 11, 11, 14, 0, tzinfo=VN_TZ)
+    dates = tuple((now.date() - timedelta(days=day)).isoformat() for day in range(40, 0, -1))
+    rows = [dict(time=day, closed=True, volume=100) for day in dates]
+    rows.append(dict(time=now.date().isoformat(), closed=False, volume=1e9))
+    assert closed_sessions(rows, now, [dates[-1], now.date().isoformat()], [], 40) == dates
+    assert closed_sessions(rows, now.replace(hour=15), [now.date().isoformat()], [], 40) == ()
+
+    def load(symbol, **_kwargs):
+        ratio = {"UP": 1.2, "DOWN": 0.8, "FLAT": 1.19, "MISSING": 2.0}[symbol]
+        history = [{**row, "volume": 100 * ratio} if 20 <= i < 40 else row for i, row in enumerate(rows)]
+        return history[1:] if symbol == "MISSING" else history
+
+    market = SimpleNamespace(get_daily_bars=load)
+    path = tmp_path / "signal_volume.json"
+    scanner = SignalVolumeFilter(path, market, symbols=("UP", "DOWN", "FLAT", "MISSING"))
+    timestamp = now.timestamp()
+    scanner.poll(dates, 20, timestamp)
+    scanner.thread.join(timeout=3)
+    status, histories = scanner.poll(dates, 20, timestamp + 1)
+    assert status["candidates"] == {"UP": 20.0, "DOWN": -20.0}
+    assert status["checked"] == 3 and set(histories) == {"UP", "DOWN"}
+    assert scanner.poll(dates, 21, timestamp + 2)[0]["candidates"] == {}
+    assert SignalVolumeFilter(path, market, symbols=("UP", "DOWN", "FLAT")).poll(dates, 19, timestamp)[0]["candidates"] == {
+        "UP": 20.0, "DOWN": -20.0, "FLAT": 19.0}
+
+
 def test_export_writes_numeric_excel_to_exports_directory(tmp_path) -> None:
     row, _reason = evaluate_volume_change("FPT", _bars([100] * 5 + [125] * 5), 5)
     assert row is not None

@@ -88,6 +88,29 @@ def test_viking_cannot_restore_live_mode_or_ui_bypass_from_old_settings():
     assert runtime.to_dict()["paper_mode"] is True
 
 
+def test_viking_market_data_uses_keys_without_an_account_or_otp(monkeypatch):
+    client = DNSEClient(api_key="test", api_secret="test", account_no="")
+    calls = []
+
+    class Response:
+        status_code = 200
+        headers = {}
+
+        @staticmethod
+        def json():
+            return {"workingDates": ["2026-11-11"]}
+
+    def request(method, url, **kwargs):
+        calls.append((method, url, kwargs["headers"]))
+        return Response()
+
+    monkeypatch.setattr(client.session, "request", request)
+    assert client.get_working_dates() == ["2026-11-11"]
+    method, url, headers = calls.pop()
+    assert method == "GET" and url.endswith("/market/working-dates")
+    assert headers["X-API-Key"] == "test" and "trading-token" not in headers
+
+
 @pytest.mark.parametrize("operation", ["place", "replace", "cancel"])
 def test_viking_rejects_live_operations_even_with_a_valid_token(monkeypatch, operation):
     client = DNSEClient(api_key="test", api_secret="test", account_no="test")

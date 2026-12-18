@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import math
 from pathlib import Path
 import re
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
 
 from .. import config
+from ..trading.validation import timestamp_value
 
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -96,12 +98,12 @@ def evaluate_volume_change(
 ) -> tuple[VolumeScanRow | None, str]:
     """Compare two adjacent blocks of completed daily volume bars."""
     sessions = int(sessions)
-    if sessions not in {5, 10}:
-        raise ValueError("Chu kỳ chỉ hỗ trợ 5 hoặc 10 phiên.")
+    if sessions < 1:
+        raise ValueError("Chu kỳ phải có ít nhất một phiên.")
 
     closed = sorted(
         (dict(row) for row in bars if isinstance(row, dict) and bool(row.get("closed", False))),
-        key=lambda row: float(row.get("time", 0.0) or 0.0),
+        key=lambda row: timestamp_value(row.get("time")),
     )
     required = sessions * 2
     if len(closed) < required:
@@ -113,7 +115,7 @@ def evaluate_volume_change(
             volume = float(row.get("volume"))
         except (TypeError, ValueError):
             return None, "INSUFFICIENT_DATA"
-        if volume < 0:
+        if not math.isfinite(volume) or volume < 0:
             return None, "INSUFFICIENT_DATA"
         volumes.append(volume)
 

@@ -9,7 +9,7 @@ import pytest
 from viking_v2 import config
 from viking_v2.rules.business import StaticRule, StaticRuleParameters
 from viking_v2.rules.state import RuleStateStore
-from viking_v2.services.signal_tracking import SignalTrackingStore, SignalEngine, deliver_signal
+from viking_v2.services.signal_tracking import SignalTrackingStore, SignalEngine, deliver_signal, viking_strategy
 from viking_v2.trading.market import VN_TZ
 
 
@@ -309,17 +309,64 @@ def test_delivery_uses_reference_message_and_never_order_or_fill_language(desk):
 def test_signal_daemon_does_not_construct_financial_services(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "VIKING_MODE", True)
     from viking_v2.services import daemon
+    from viking_v2.services.signal_volume import SignalVolumeFilter
     from support.tests.signals.test_indicator_startup import _run_two_daemon_cycles
     def forbidden(*args, **kwargs):
         raise AssertionError("Signal daemon opened a financial service")
     for name in ("PaperBroker", "PortfolioContextBuilder", "TradeStateStore", "OrderQueue"):
         monkeypatch.setattr(daemon, name, forbidden)
+    candidates = {"MSN": 20.0, "CTS": -21.0, "HDB": 24.0}
+    monkeypatch.setattr(SignalVolumeFilter, "poll", lambda *_: ({"candidates": candidates}, {}))
     store = SignalTrackingStore(tmp_path / "accounts" / "COLD_START")
     store.set_enabled(True)
+    fake_desk = SimpleNamespace(settings=config.AppSettings.from_dict({"rule_parameters": {
+        "buy_signal_require_ema_cross": False, "buy_signal_use_rsi": False, "buy_window_enabled": False}}),
+        engine=SignalEngine(store, RuleStateStore(tmp_path / "seed.json")),
+        now=datetime(2026, 11, 11, 14, 5, tzinfo=VN_TZ).timestamp())
+    step(fake_desk, symbol="IDC")
     statuses, _ = _run_two_daemon_cycles(monkeypatch, tmp_path, mode="PAPER")
     completed = [row for row in statuses if row["daemon_status"] == "RUNNING" and row["decisions"]]
     assert completed and not any(row["error"] for row in completed)
     assert set(completed[-1]["decisions"]) == {"MSN", "CTS", "HDB", "IDC"}
+    assert completed[-1]["signal_volume"]["candidates"] == candidates
+
+
+@pytest.mark.parametrize("price,sell,expected", [(9.60, False, "SL"), (10.30, True, "E")])
+def test_vn100_signal_requires_eligible_ema_cross_and_preserves_exit_snapshot(desk, price, sell, expected):
+    desk.settings = viking_strategy(desk.settings)
+    original = desk.settings
+    p = StaticRuleParameters.from_dict(original.rule_parameters)
+    assert (p.buy_ema_fast, p.buy_ema_slow, p.sell_ema_fast, p.sell_ema_slow) == (3, 6, 3, 6)
+    assert not p.buy_signal_use_rsi and not p.sell_signal_use_rsi
+    assert original.bot_em_modes == ["IND_EXIT"]
+
+    def observe(*, allowed=True, cross=True, current=10.0, falling=False):
+        context, tick = sample(desk, price=current, buy=not falling, sell=falling)
+        context["indicator_snapshot"]["rsi"] = 5.0
+        context["entry_allowed"] = allowed
+        context["session_ema_cross"] = {"session": True, "ready": True, "valid": cross,
+            "state": "SESSION_ACTIVE" if cross else "WAIT_CROSS", "cross_id": "VN100-EMA" if cross else ""}
+        result = desk.engine.process(context, desk.settings, tick, now=desk.now, working_dates=["2026-11-11"])
+        desk.now += 1
+        return result
+
+    desk.now = datetime(2026, 11, 11, 13, 59, 55, tzinfo=VN_TZ).timestamp()
+    assert observe().action == "WAIT"
+    desk.now = datetime(2026, 11, 11, 14, 0, tzinfo=VN_TZ).timestamp()
+    assert observe(allowed=False, cross=False).action == "WAIT"
+    assert observe(cross=False).action == "WAIT"
+    assert desk.store.records() == []
+    assert observe().action == "BUY"
+    assert desk.store.records()[0]["strategy"]["viking_signal"]["volume_sessions"] == 20
+    follow(desk)
+    # The symbol can leave the volume screen and still get its original SL/EMA exit.
+    desk.settings.viking_signal = {**original.viking_signal, "sl_pct": 10, "ema_fast": 4}
+    desk.settings = viking_strategy(desk.settings)
+    observe(allowed=False, current=11.0)
+    observe(allowed=False, current=9.61)
+    observe(allowed=False, current=price, falling=sell)
+    assert [event["kind"] for event in desk.store.read()["outbox"].values()] == ["BUY", expected]
+    assert desk.store.records()[0]["last_exit"] == expected
 
 
 @pytest.mark.parametrize("price,event", [(9, "SL"), (11, "TP")])

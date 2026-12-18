@@ -1,12 +1,13 @@
 # VIKING — kênh tín hiệu
 
-Nhập/lưu danh sách mã, bật BOT ON. KẾT NỐI chỉ gồm DNSE dữ liệu và Telegram.
-BOT OFF chỉ dừng phát tín hiệu, preview vẫn có dữ liệu. Chọn mã trên bảng để xem
-EMA BUY/SELL, RSI, WHIPSAW, ATR và các mốc exit; nến lưu được ghi rõ là tham khảo.
-Mã đạt BUY báo ngay; chuột phải THEO DÕI để nhận exit, TẠM NGỪNG BÁO để giữ
-trạng thái nhưng im thông báo, EXIT để kết thúc. Ctrl/Shift chọn nhiều tín hiệu.
-Giá mốc cố định lúc phát. Vốn, số cổ, giao dịch và sổ sách NSI do team tự quản lý.
-Không nhập khớp hoặc tiền. Chưa có ưu tiên. Rule ẩn UI và còn settings/preset.
+Trong KẾT NỐI, nhập API Key/Secret DNSE, bot token và chat ID. Thêm bot vào group
+Telegram với quyền nhắn tin. Bật BOT ON để phát tín hiệu. BOT OFF vẫn cập nhật preview.
+
+THAM SỐ TÍN HIỆU có mặc định volume ±20%, so 20 phiên đã đóng gần nhất với 20 phiên
+liền trước. Mã qua bộ lọc được xét BUY theo giao cắt EMA 3/6 từ 14:00, RSI tắt.
+Chuột phải THEO DÕI để nhận EXIT theo SL −4% từ giá ENTRY hoặc EMA nhanh dưới EMA chậm.
+TẠM NGỪNG BÁO giữ trạng thái và ngừng thông báo EXIT. EXIT kết thúc theo dõi.
+Ctrl/Shift chọn nhiều tín hiệu. Bảng mã có cột VOL +/− và preview chỉ báo.
 
 ---
 

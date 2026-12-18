@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 import hashlib
 import math
@@ -27,7 +28,28 @@ def identity(value):
 def strategy_snapshot(settings):
     return {"rule_parameters": StaticRuleParameters.from_dict(settings.rule_parameters).to_dict(),
             "signal_mode": settings.signal_mode, "realtime_indicator_interval": settings.realtime_indicator_interval,
-            "bot_sl_enabled": settings.bot_sl_enabled, "bot_em_modes": list(settings.bot_em_modes)}
+            "bot_sl_enabled": settings.bot_sl_enabled, "bot_em_modes": list(settings.bot_em_modes),
+            "viking_signal": dict(settings.viking_signal)}
+
+
+def viking_strategy(settings):
+    """Apply the signal desk settings before creating a new signal snapshot."""
+    params = settings.viking_signal
+    return replace(settings, signal_mode="REALTIME", realtime_indicator_interval="TICK",
+        bot_sl_enabled=True, bot_em_modes=["IND_EXIT"], market_phase_override_enabled=True,
+        market_phase_override="ACCUMULATION", market_phase_override_exposure_pct=100.0,
+        rule_parameters={**settings.rule_parameters,
+            "buy_ema_fast": params["ema_fast"], "buy_ema_slow": params["ema_slow"],
+            "sell_ema_fast": params["ema_fast"], "sell_ema_slow": params["ema_slow"],
+            "buy_signal_use_ema": True, "buy_signal_use_rsi": False,
+            "buy_signal_require_ema_cross": True, "buy_signal_session_cross_enabled": True,
+            "buy_ema_cross_mode": "VA", "buy_ema_va_lookback_enabled": True, "buy_ema_cross_sessions": 2,
+            "buy_window_enabled": True, "buy_window_start": params["buy_start"],
+            "buy_volume_enabled": False, "buy_confirmation_enabled": False, "whipsaw_enabled": False,
+            "sell_signal_use_ema": True, "sell_signal_use_rsi": False, "sell_signal_require_ema_cross": False,
+            "initial_sl_pct": -params["sl_pct"], "indicator_exit_policy": "AUTO",
+            "indicator_exit_sell_pct": 100.0, "indicator_exit_sell_basis": "REMAINING",
+            "indicator_exit_repeat_enabled": False})
 
 
 class SignalTrackingStore:
@@ -188,15 +210,18 @@ class SignalEngine:
                 holidays=effective.trading_holidays, signal_only=True)
             self.rule_state.save_buy_confirmation(symbol, "SIGNAL", state)
             buy = entry.action == "BUY"
-            level = raw["levels"].setdefault(symbol, {"valid": False, "number": 0})
+            level = raw["levels"].get(symbol, {"valid": False, "number": 0})
+            level_changed = False
             if buy and not level["valid"]:
                 level["number"] += 1
             # Unknown indicators cannot manufacture a new edge after a data gap.
             known = _signal_side_ready(entry.details.get("indicators"), context.get("previous_indicators"),
                 side="buy", use_ema=rule.params.buy_signal_use_ema, use_rsi=rule.params.buy_signal_use_rsi,
                 require_cross=False)
-            if buy or known:
+            if (buy or known) and level["valid"] != buy:
                 level["valid"] = buy
+                raw["levels"][symbol] = level
+                level_changed = True
             if enabled and buy and not row and context.get("entry_allowed", True):
                 cross = entry.details.get("ema_cross") or {}
                 occurrence = str(cross.get("cross_id") or f"LEVEL|{level['number']}")
@@ -274,7 +299,8 @@ class SignalEngine:
                             old_event.update(retired=False, observed_at=now, price=price)
                         elif enabled and row["status"] == "FOLLOWING" and known_exit and not old_event.get("sent_at") and not old_event.get("lease"):
                             old_event.update(observed_at=now, price=price)
-            self.store.store.write(raw)
+            if row or level_changed:
+                self.store.store.write(raw)
             return entry
 
 
