@@ -393,7 +393,11 @@ def action_for_symbol(
 class MarketDataService:
     def __init__(self, client: DNSEClient, ws: DNSEMarketWS | None = None):
         self.client = client
-        self.ws = ws or DNSEMarketWS(client.api_key, client.api_secret)
+        if ws is None:
+            from ..connections.dnse.websocket import DNSEMarketWS
+
+            ws = DNSEMarketWS(client.api_key, client.api_secret)
+        self.ws = ws
         self._rest_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._rest_retry_after: dict[str, float] = {}
         self._bars_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}

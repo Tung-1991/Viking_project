@@ -39,9 +39,10 @@ class WS:
         return {}
 
 
-def test_daily_bars_normalize_parallel_dnse_arrays_and_cache():
+@pytest.mark.parametrize("ws", [WS(), None])
+def test_daily_bars_normalize_parallel_dnse_arrays_and_cache(ws):
     client = Client()
-    service = MarketDataService(client, WS())
+    service = MarketDataService(client, ws)
     first = service.get_daily_bars("fpt")
     second = service.get_daily_bars("FPT")
     assert first[0]["open"] == 100
