@@ -36,12 +36,12 @@ def viking_strategy(settings):
     """Apply the signal desk settings before creating a new signal snapshot."""
     params = settings.viking_signal
     return replace(settings, signal_mode="REALTIME", realtime_indicator_interval="TICK",
-        bot_sl_enabled=True, bot_em_modes=["IND_EXIT"], market_phase_override_enabled=True,
+        bot_sl_enabled=True, bot_em_modes=["NORMAL", "IND_EXIT"], market_phase_override_enabled=True,
         market_phase_override="ACCUMULATION", market_phase_override_exposure_pct=100.0,
         rule_parameters={**settings.rule_parameters,
             "buy_ema_fast": params["ema_fast"], "buy_ema_slow": params["ema_slow"],
             "sell_ema_fast": params["ema_fast"], "sell_ema_slow": params["ema_slow"],
-            "buy_signal_use_ema": True, "buy_signal_use_rsi": False,
+            "buy_signal_use_ema": True, "buy_signal_use_rsi": params["buy_rsi_enabled"],
             "buy_signal_require_ema_cross": True, "buy_signal_session_cross_enabled": True,
             "buy_ema_cross_mode": "VA", "buy_ema_va_lookback_enabled": True, "buy_ema_cross_sessions": 2,
             "buy_window_enabled": True, "buy_window_start": params["buy_start"],
@@ -49,7 +49,11 @@ def viking_strategy(settings):
             "sell_signal_use_ema": True, "sell_signal_use_rsi": False, "sell_signal_require_ema_cross": False,
             "initial_sl_pct": -params["sl_pct"], "indicator_exit_policy": "AUTO",
             "indicator_exit_sell_pct": 100.0, "indicator_exit_sell_basis": "REMAINING",
-            "indicator_exit_repeat_enabled": False})
+            "indicator_exit_repeat_enabled": False,
+            "normal_dynamic_enabled": True, "normal_retention_enabled": True,
+            "normal_retention_pct": params["dynamic_retention_pct"],
+            "normal_retention_until_pct": params["arm_pct"], "normal_arm_pct": params["arm_pct"],
+            "normal_giveback_pct": params["protect_step_pct"], "dynamic_repeat_enabled": True})
 
 
 class SignalTrackingStore:
@@ -59,10 +63,11 @@ class SignalTrackingStore:
         self.database = self.store.database
 
     def read(self):
-        return self.store.read()
+        return self.store.read_snapshot()
 
-    def records(self):
-        return sorted(self.read()["signals"].values(), key=lambda row: row["entry_at"], reverse=True)
+    def records(self, snapshot=None):
+        raw = self.read() if snapshot is None else snapshot
+        return sorted(raw["signals"].values(), key=lambda row: row["entry_at"], reverse=True)
 
     def open_for(self, symbol):
         return next((row for row in self.records() if row["symbol"] == symbol and row["status"] != "CLOSED"), None)
@@ -307,9 +312,12 @@ class SignalEngine:
 def signal_message(claim):
     row = claim["record"]
     stamp = datetime.fromtimestamp(claim["observed_at"], VN_TZ).strftime("%d/%m %H:%M:%S")
-    header = f"VIKING · TÍN HIỆU THAM CHIẾU\n{claim['kind']} · {row['symbol']} · #{row['id'][:8]}"
+    kind = claim["kind"]
+    label = "DYNAMIC" if kind == "DYN" else kind
+    occurrence = f" · LƯỢT {claim['occurrence']}" if kind in {"DYN", "ARM"} else ""
+    header = f"VIKING · TÍN HIỆU THAM CHIẾU\n{label} · {row['symbol']} · #{row['id'][:8]}{occurrence}"
     text = f"{header}\n{stamp}\nENTRY THAM CHIẾU {row['entry_price'] * 1000:,.0f}đ"
-    if claim["kind"] != "BUY":
+    if kind != "BUY":
         basis = "lượng mua ban đầu" if claim["basis"] == "ORIGINAL" else "phần còn lại"
         text += f"\nGIÁ TÍN HIỆU {claim['price'] * 1000:,.0f}đ\nMỨC THAM KHẢO {claim['pct']:g}% {basis}"
     return text

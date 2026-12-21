@@ -396,6 +396,10 @@ class VikingSignalParameters:
     ema_slow: int = 6
     buy_start: str = "14:00"
     sl_pct: float = 4.0
+    buy_rsi_enabled: bool = False
+    dynamic_retention_pct: float = 72.0
+    protect_step_pct: float = 2.8
+    arm_pct: float = 4.5
 
     @classmethod
     def parse(cls, values: dict) -> "VikingSignalParameters":
@@ -403,9 +407,12 @@ class VikingSignalParameters:
 
         defaults = asdict(cls())
         raw = {key: values.get(key, default) for key, default in defaults.items()}
-        result = cls(int(str(raw["volume_sessions"])), float(raw["volume_pct"]),
-                     int(str(raw["ema_fast"])), int(str(raw["ema_slow"])),
-                     str(raw["buy_start"]).strip(), float(raw["sl_pct"]))
+        result = cls(volume_sessions=int(str(raw["volume_sessions"])), volume_pct=float(raw["volume_pct"]),
+                     ema_fast=int(str(raw["ema_fast"])), ema_slow=int(str(raw["ema_slow"])),
+                     buy_start=str(raw["buy_start"]).strip(), sl_pct=float(raw["sl_pct"]),
+                     buy_rsi_enabled=raw["buy_rsi_enabled"] is True,
+                     dynamic_retention_pct=float(raw["dynamic_retention_pct"]),
+                     protect_step_pct=float(raw["protect_step_pct"]), arm_pct=float(raw["arm_pct"]))
         if not 1 <= result.volume_sessions <= 100:
             raise ValueError("Số phiên so volume phải từ 1 đến 100.")
         if not math.isfinite(result.volume_pct) or result.volume_pct <= 0:
@@ -415,6 +422,12 @@ class VikingSignalParameters:
         validate_buy_window(result.buy_start, "14:45")
         if not 0 < result.sl_pct < 100:
             raise ValueError("SL phải lớn hơn 0% và nhỏ hơn 100%.")
+        if not 0 < result.dynamic_retention_pct <= 100:
+            raise ValueError("Tỷ lệ giữ lãi DYNAMIC phải lớn hơn 0% và không quá 100%.")
+        if not 0 < result.protect_step_pct < 100:
+            raise ValueError("Bước lùi bảo vệ phải lớn hơn 0% và nhỏ hơn 100%.")
+        if not math.isfinite(result.arm_pct) or result.arm_pct <= 0:
+            raise ValueError("Ngưỡng ARM phải lớn hơn 0%.")
         return result
 
 

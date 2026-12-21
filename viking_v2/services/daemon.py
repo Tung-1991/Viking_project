@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import signal
+import sys
 import threading
 import time
 from datetime import datetime
@@ -230,7 +232,7 @@ def active_runtime_symbols(
     return values
 
 
-def run(account_id: str | None = None) -> int:
+def run(account_id: str | None = None, *, parent_pipe: bool = False) -> int:
     bridge = RuntimeBridge(account_id)
     worker_lease = AccountLease(bridge.root, "market-worker.lock")
     logger = setup_logging(bridge.log_dir, "daemon")
@@ -313,6 +315,18 @@ def run(account_id: str | None = None) -> int:
     def stop(_signum=None, _frame=None):
         nonlocal running
         running = False
+
+    if parent_pipe:
+        def watch_parent():
+            try:
+                # Avoid buffered stdin locks at interpreter shutdown.
+                if sys.stdin is not None:
+                    os.read(sys.stdin.fileno(), 1)
+            except (OSError, ValueError):
+                pass
+            stop()
+
+        threading.Thread(target=watch_parent, name="viking-daemon-parent", daemon=True).start()
 
     signal.signal(signal.SIGINT, stop)
     if hasattr(signal, "SIGTERM"):
@@ -1142,8 +1156,9 @@ def run(account_id: str | None = None) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"{APP_NAME} static-rule daemon")
     parser.add_argument("--account", default=config.active_account_id())
+    parser.add_argument("--parent-pipe", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    return run(args.account)
+    return run(args.account, parent_pipe=args.parent_pipe)
 
 
 if __name__ == "__main__":

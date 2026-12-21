@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 
@@ -109,6 +110,43 @@ def test_viking_market_data_uses_keys_without_an_account_or_otp(monkeypatch):
     method, url, headers = calls.pop()
     assert method == "GET" and url.endswith("/market/working-dates")
     assert headers["X-API-Key"] == "test" and "trading-token" not in headers
+
+
+def test_viking_daemon_stops_when_ui_closes_its_input_pipe(tmp_path):
+    code = textwrap.dedent("""
+        import os, socket, sys
+        from pathlib import Path
+        import dotenv
+        dotenv.load_dotenv = lambda *args, **kwargs: False
+        for key in list(os.environ):
+            if key.startswith(('DNSE_', 'TELE_', 'TELEGRAM_')):
+                os.environ.pop(key)
+        def blocked(*args, **kwargs):
+            raise AssertionError('Unexpected network')
+        socket.socket.connect = socket.socket.connect_ex = socket.create_connection = blocked
+        from viking_v2 import config
+        from viking_v2.services.daemon import run
+        config.RUNTIME_ROOT = Path(sys.argv[1])
+        config.ACCOUNTS_ROOT = config.RUNTIME_ROOT / 'accounts'
+        raise SystemExit(run('PAPER', parent_pipe=True))
+    """)
+    child = subprocess.Popen([sys.executable, "-X", "utf8", "-c", code, str(tmp_path)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    status = tmp_path / "accounts" / "PAPER" / "state" / "runtime_status.json"
+    try:
+        deadline = time.monotonic() + 10
+        while not status.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert status.exists() and json.loads(status.read_text(encoding="utf-8"))["daemon_status"] == "RUNNING"
+        child.stdin.close()
+        assert child.wait(timeout=10) == 0, child.stdout.read().decode("utf-8", errors="replace")
+        assert json.loads(status.read_text(encoding="utf-8"))["daemon_status"] == "STOPPED"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        child.stdin.close()
+        child.stdout.close()
 
 
 @pytest.mark.parametrize("operation", ["place", "replace", "cancel"])

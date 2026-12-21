@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,8 @@ def desk(tmp_path, monkeypatch):
     return SimpleNamespace(settings=settings, store=store, engine=engine, now=now, root=tmp_path)
 
 
-def sample(desk, *, symbol="VPB", price=10, buy=True, sell=False, ready=True, **marks):
+def sample(desk, *, symbol="VPB", price=10, buy=True, sell=False, ready=True,
+           cross_id=None, closed_bars=(), **marks):
     indicators = dict(sample_count=100, signal_ready=ready, buy_ema_fast=11 if buy else 9,
         buy_ema_slow=10, sell_ema_fast=9 if sell else 11, sell_ema_slow=10,
         buy_ema_fast_period=3, buy_ema_slow_period=6, sell_ema_fast_period=3, sell_ema_slow_period=6,
@@ -37,7 +39,11 @@ def sample(desk, *, symbol="VPB", price=10, buy=True, sell=False, ready=True, **
     context = dict(symbol=symbol, market_phase="OPEN", exchange="HOSE", signal_mode="REALTIME",
         indicator_snapshot=indicators, previous_indicators=indicators,
         confirmed_market_state="UPTREND", entry_allowed=True,
-        bars=[dict(time="2026-11-11", close=price, high=price, low=price, open=price, volume=100000, closed=False)])
+        bars=[*closed_bars, dict(time="2026-11-11", close=price, high=price, low=price, open=price,
+                                 volume=100000, closed=False)])
+    if cross_id:
+        context["session_ema_cross"] = {"session": True, "ready": True, "valid": True,
+                                        "state": "SESSION_ACTIVE", "cross_id": cross_id}
     tick = dict(symbol=symbol, price=price, timestamp=desk.now, boardId="G1", source="WS")
     return context, tick
 
@@ -53,6 +59,19 @@ def follow(desk):
     key = desk.store.records()[0]["id"]
     desk.store.transition([key], "FOLLOW", now=desk.now)
     return key
+
+
+def test_signal_preview_reads_committed_snapshot_while_another_writer_holds_lock(desk):
+    step(desk)
+    writer = sqlite3.connect(desk.store.database.path, isolation_level=None)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE documents SET payload = ? WHERE name = ?", ('{}', 'signal_tracking.json'))
+        snapshot = desk.store.read()
+        assert snapshot["scan_enabled"] and len(desk.store.records(snapshot)) == 1
+    finally:
+        writer.rollback()
+        writer.close()
 
 
 def test_fifty_symbols_use_one_blackbox_four_buys_only_selected_exits(desk):
@@ -338,7 +357,7 @@ def test_vn100_signal_requires_eligible_ema_cross_and_preserves_exit_snapshot(de
     p = StaticRuleParameters.from_dict(original.rule_parameters)
     assert (p.buy_ema_fast, p.buy_ema_slow, p.sell_ema_fast, p.sell_ema_slow) == (3, 6, 3, 6)
     assert not p.buy_signal_use_rsi and not p.sell_signal_use_rsi
-    assert original.bot_em_modes == ["IND_EXIT"]
+    assert original.bot_em_modes == ["NORMAL", "IND_EXIT"]
 
     def observe(*, allowed=True, cross=True, current=10.0, falling=False):
         context, tick = sample(desk, price=current, buy=not falling, sell=falling)
@@ -369,6 +388,21 @@ def test_vn100_signal_requires_eligible_ema_cross_and_preserves_exit_snapshot(de
     assert desk.store.records()[0]["last_exit"] == expected
 
 
+def test_buy_rsi_switch_requires_rising_rsi_alongside_valid_ema_cross(desk):
+    desk.settings.viking_signal["buy_rsi_enabled"] = True
+    desk.settings = viking_strategy(desk.settings)
+    for rsi, action in ((49, "WAIT"), (51, "BUY")):
+        context, tick = sample(desk)
+        context["indicator_snapshot"]["rsi"] = rsi
+        context["session_ema_cross"] = {"session": True, "ready": True, "valid": True,
+                                        "state": "SESSION_ACTIVE", "cross_id": "RSI-SWITCH-EMA"}
+        decision = desk.engine.process(context, desk.settings, tick, now=desk.now, working_dates=["2026-11-11"])
+        assert decision.action == action
+        desk.now += 1
+    rule = desk.store.records()[0]["strategy"]["rule_parameters"]
+    assert rule["buy_signal_use_rsi"] and not rule["sell_signal_use_rsi"]
+
+
 @pytest.mark.parametrize("price,event", [(9, "SL"), (11, "TP")])
 def test_price_exits_still_work_when_ema_bucket_is_initializing(desk, price, event):
     step(desk)
@@ -392,6 +426,81 @@ def test_dynamic_floor_remains_monotonic_across_restart(desk):
     desk.engine = SignalEngine(SignalTrackingStore(desk.root), RuleStateStore(desk.root / "signal_rules.json"))
     step(desk, price=10.6)
     assert desk.store.records()[0]["metrics"]["dynamic_trigger_price"] >= floor
+
+
+def test_viking_dynamic_alert_repeats_after_two_point_eight_percent_and_yields_to_arm(desk):
+    desk.settings = viking_strategy(desk.settings)
+    closed_bars = [dict(time=f"2026-10-{day:02}", close=10, high=10.10, low=9.90, closed=True)
+                   for day in range(1, 16)]
+
+    def observe(price):
+        return step(desk, price=price, cross_id="VN100-DYNAMIC", closed_bars=closed_bars)
+
+    sent = []
+    client = SimpleNamespace(send_message=lambda chat, message: sent.append(message))
+    assert observe(10).action == "BUY"
+    assert deliver_signal(desk.store, client, "offline", now=desk.now)
+    observe(10.44)
+    first_price = 10.315
+    observe(first_price)
+    assert len(desk.store.read()["outbox"]) == 1  # NEW only reports BUY.
+    key = follow(desk)
+    observe(first_price)
+    row = desk.store.open_for("VPB")
+    assert row["metrics"]["dynamic_trigger_price"] == pytest.approx(10 + (10.44 - 10) * .72)
+    assert row["last_exit"] == "DYN"
+    assert deliver_signal(desk.store, client, "offline", now=desk.now)
+    assert "TÍN HIỆU THAM CHIẾU" in sent[-1] and "DYNAMIC · VPB" in sent[-1] and "LƯỢT 1" in sent[-1]
+
+    desk.store = SignalTrackingStore(desk.root)
+    desk.engine = SignalEngine(desk.store, RuleStateStore(desk.root / "signal_rules.json"))
+    desk.settings.viking_signal.update(dynamic_retention_pct=65, protect_step_pct=3.1, arm_pct=9)
+    desk.settings = viking_strategy(desk.settings)
+    observe(10.40)
+    repeat_price = first_price * .972
+    observe(repeat_price + .001)
+    row = desk.store.open_for("VPB")
+    assert row["preview"]["exit"]["normal_next_trigger_price"] == pytest.approx(repeat_price)
+    assert row["reported"] == {"DYN": 1}
+
+    desk.store.transition([key], "PAUSE", now=desk.now)
+    observe(repeat_price)
+    assert desk.store.open_for("VPB")["reported"] == {"DYN": 1}
+    desk.store.transition([key], "FOLLOW", now=desk.now)
+    observe(repeat_price)
+    raw = desk.store.read()
+    second_alert = next(event for event in raw["outbox"].values()
+                        if event["kind"] == "DYN" and event["occurrence"] == "2")
+    assert desk.store.eligible(second_alert, raw["signals"][key], desk.now)
+
+    observe(10.45)
+    row = desk.store.open_for("VPB")
+    assert row["preview"]["exit"]["protection_stage"] == "ARM"
+    assert row["metrics"]["normal_armed"]
+    assert not desk.store.eligible(second_alert, row, desk.now)
+    observe(10.25)  # Below the old DYNAMIC floor, above the ARM floor.
+    assert desk.store.open_for("VPB")["reported"] == {"DYN": 2}
+    observe(10.17)
+    assert desk.store.open_for("VPB")["reported"] == {"DYN": 2, "ARM": 1}
+    assert deliver_signal(desk.store, client, "offline", now=desk.now)
+    assert "ARM · VPB" in sent[-1] and "LƯỢT 1" in sent[-1]
+    assert not deliver_signal(desk.store, client, "offline", now=desk.now)
+
+
+def test_existing_signal_keeps_its_exit_modes_after_dynamic_is_enabled(desk):
+    desk.settings = viking_strategy(desk.settings)
+    desk.settings.bot_em_modes = ["IND_EXIT"]
+    step(desk, cross_id="OLD-SIGNAL")
+    follow(desk)
+    desk.settings = viking_strategy(desk.settings)
+    step(desk, price=11)
+    step(desk, price=10.5)
+    row = desk.store.open_for("VPB")
+    assert row["strategy"]["bot_em_modes"] == ["IND_EXIT"]
+    assert not row["last_exit"] and "protection_stage" not in row["preview"]["exit"]
+    step(desk, price=9.6)
+    assert row["id"] == desk.store.open_for("VPB")["id"]
+    assert [e["kind"] for e in desk.store.read()["outbox"].values()] == ["BUY", "SL"]
 
 
 def test_invalid_prices_and_mismatched_strategy_evidence_are_ignored(desk):

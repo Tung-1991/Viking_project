@@ -41,6 +41,23 @@ def tree(app, parent, columns, *, height):
     return widget
 
 
+def sync_rows(widget, rows):
+    """Keep row identity and only repaint cells or ordering that changed."""
+    order = widget.get_children()
+    for key in order:
+        if key not in rows:
+            widget.delete(key)
+    for key, (values, tags) in rows.items():
+        if not widget.exists(key):
+            widget.insert("", "end", iid=key, values=values, tags=tags)
+            continue
+        previous = widget.item(key)
+        if tuple(map(str, previous["values"])) != values or tuple(previous["tags"]) != tags:
+            widget.item(key, values=values, tags=tags)
+    if widget.get_children() != tuple(rows):
+        widget.set_children("", *rows)
+
+
 def build_layout(app):
     app.grid_columnconfigure(0, weight=0)
     app.grid_columnconfigure(1, weight=1)
@@ -62,8 +79,8 @@ def build_layout(app):
     app.scan_button = app._button(toolbar, "BOT OFF", app._toggle_scan, width=135)
     app.scan_button.pack(side="left", fill="x", expand=True, padx=(0, 5))
     app._button(toolbar, "KẾT NỐI", app._open_connections, width=135).pack(side="left", fill="x", expand=True)
-    app._label(left, "BOT ON/OFF: bật/tắt phát tín hiệu. Preview vẫn cập nhật.", 10,
-                app.MUTED, anchor="w", wraplength=295).pack(fill="x", padx=12, pady=(5, 6))
+    app._label(left, "BOT ON · báo BUY và EXIT đang theo dõi\nBOT OFF · dừng báo, vẫn cập nhật giá", 10,
+                app.MUTED, anchor="w", justify="left", wraplength=295).pack(fill="x", padx=12, pady=(5, 6))
 
     quote = section(app, left, "GIÁ / THÔNG TIN MÃ")
     quote.pack(fill="x", padx=8, pady=5)

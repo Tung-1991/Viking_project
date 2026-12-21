@@ -10,7 +10,6 @@ import subprocess
 import sys
 import time
 import tkinter as tk
-from tkinter import ttk, font as tkfont
 
 import customtkinter as ctk
 
@@ -24,6 +23,7 @@ from ..services.signal_tracking import SignalTrackingStore, STATUSES, deliver_si
 from ..trading.durable import AccountLease
 from ..trading.market import VN_TZ
 from .display import initial_geometry, manage_window_display
+from .signal_panels import sync_rows
 from .signal_preview import preview, money, PHASES, REASONS, number
 
 
@@ -50,9 +50,11 @@ class SignalApp(ctk.CTk):
         self._delivery = ThreadPoolExecutor(max_workers=1, thread_name_prefix="viking-signal-telegram")
         self._delivery_future = None
         self._restart_at = 0
+        self._poll_fault = None
         self._start_services_enabled = start_services
         self._connection_window = None
         self._settings_window = None
+        self._active_popup = None
         self._status = {}
         self._market_cache = {}
         self._cache_mtime = None
@@ -66,6 +68,8 @@ class SignalApp(ctk.CTk):
         self.configure(fg_color=self.BG)
         manage_window_display(self)
         self._build_signal_layout()
+        self.bind("<ButtonPress-1>", self._hide_popup, add="+")
+        self.bind("<ButtonPress-3>", self._hide_popup, add="+")
         self.protocol("WM_DELETE_WINDOW", self.close)
         if start_services:
             self.after(150, self._start_daemon)
@@ -91,6 +95,7 @@ class SignalApp(ctk.CTk):
         key = self.signal_tree.identify_row(event.y)
         if not key:
             return "break"
+        self._hide_popup()
         if key not in self.signal_tree.selection():
             self.signal_tree.selection_set(key)
         self.menu.tk_popup(event.x_root, event.y_root)
@@ -101,15 +106,12 @@ class SignalApp(ctk.CTk):
         self.signal_store.transition(self.signal_tree.selection(), action)
         self._render_signals()
 
-    def _render_signals(self):
-        records = self.signal_store.records()
+    def _render_signals(self, records=None):
+        records = self.signal_store.records() if records is None else records
         self._refresh_models(records)
         visible = [row for row in records if self.filter.get() in {"Tất cả", STATUSES[row["status"]]}]
-        desired = {row["id"] for row in visible}
-        for key in self.signal_tree.get_children():
-            if key not in desired:
-                self.signal_tree.delete(key)
-        for index, row in enumerate(visible):
+        rows = {}
+        for row in visible:
             model = self._preview_models.get(row["symbol"])
             if not model or model.get("signal_id") != row["id"]:
                 model = preview(row["symbol"], self.settings, self._status, self._market_cache, row)
@@ -122,13 +124,11 @@ class SignalApp(ctk.CTk):
                 "entry_price": money(row["entry_price"]), "last_price": money(row["last_price"]),
                 "change": f"{(row['last_price'] / row['entry_price'] - 1) * 100:+.2f}%", "preview": state,
                 "sl": money(model["sl"]), "tp": money(model["tp"]), "protect": money(model["protect"]),
-                "status": STATUSES[row["status"]], "last_exit": row["last_exit"] or "—"}
+                "status": STATUSES[row["status"]],
+                "last_exit": "DYNAMIC" if row["last_exit"] == "DYN" else row["last_exit"] or "—"}
             values = tuple(fields[key] for key in self.signal_tree["columns"])
-            if self.signal_tree.exists(row["id"]):
-                self.signal_tree.item(row["id"], values=values, tags=(row["status"],))
-                self.signal_tree.move(row["id"], "", index)
-            else:
-                self.signal_tree.insert("", index, iid=row["id"], values=values, tags=(row["status"],))
+            rows[row["id"]] = values, (row["status"],)
+        sync_rows(self.signal_tree, rows)
         active = sum(row["status"] == "FOLLOWING" for row in records)
         self.count_label.configure(text=f"{len(self._candidate_volume())} mã đạt volume · {active} theo dõi EXIT · {len(records)} tín hiệu")
         self._render_market_board()
@@ -148,11 +148,12 @@ class SignalApp(ctk.CTk):
         self._records = {row["id"]: row for row in records}
         open_by_symbol = {row["symbol"]: row for row in records if row["status"] != "CLOSED"}
         candidates = self._candidate_volume()
-        universe = list(dict.fromkeys([*sorted(candidates, key=lambda symbol: -abs(candidates[symbol])), *open_by_symbol]))
+        universe = list(dict.fromkeys([*sorted(candidates, key=lambda symbol: (-abs(candidates[symbol]), symbol)),
+                                       *open_by_symbol]))
         selected = self._records.get(self._selected_signal)
-        if selected and selected["symbol"] not in universe:
-            universe.append(selected["symbol"])
         values = universe or ["--"]
+        if selected and selected["symbol"] not in values:
+            values = [*values, selected["symbol"]]
         if self.symbol_picker.cget("values") != values:
             self.symbol_picker.configure(values=values)
         if self.symbol.get() not in values:
@@ -160,7 +161,7 @@ class SignalApp(ctk.CTk):
         effective = viking_strategy(self.settings)
         models = {}
         for symbol in universe:
-            record = selected if selected and selected["symbol"] == symbol else open_by_symbol.get(symbol)
+            record = open_by_symbol.get(symbol)
             models[symbol] = preview(symbol, effective, self._status, self._market_cache, record)
             models[symbol]["signal_id"] = record["id"] if record else None
         self._preview_models = models
@@ -171,19 +172,14 @@ class SignalApp(ctk.CTk):
     def _render_market_board(self):
         models = self._preview_models
         candidates = self._candidate_volume()
-        for symbol in self.market_tree.get_children():
-            if symbol not in models:
-                self.market_tree.delete(symbol)
-        for index, (symbol, model) in enumerate(models.items()):
+        rows = {}
+        for symbol, model in models.items():
             volume = f"{candidates[symbol]:+.1f}%" if symbol in candidates else "—"
             values = (symbol, money(model["price"]), f"{model['change']:+.2f}%" if model["change"] is not None else "--",
                 volume, model["preview"], model["buy_ema"], model["sell_ema"], model["rsi"], model["whipsaw"])
             tag = "BUY" if model["decision_fresh"] and model["preview"].startswith("ĐẠT BUY") else "cached" if not model["live"] else ""
-            if self.market_tree.exists(symbol):
-                self.market_tree.item(symbol, values=values, tags=(tag,))
-                self.market_tree.move(symbol, "", index)
-            else:
-                self.market_tree.insert("", index, iid=symbol, values=values, tags=(tag,))
+            rows[symbol] = values, (tag,) if tag else ()
+        sync_rows(self.market_tree, rows)
 
     def _select_market(self, _event=None):
         selected = self.market_tree.selection()
@@ -198,17 +194,18 @@ class SignalApp(ctk.CTk):
         if record:
             self._selected_signal = record["id"]
             self.symbol.set(record["symbol"])
-            self._preview_models[record["symbol"]] = preview(record["symbol"], self.settings, self._status, self._market_cache, record)
             self._render_quote()
 
     def _select_symbol(self):
         self._selected_signal = None
-        self._refresh_models()
         self._render_quote()
 
     def _render_quote(self):
         symbol = self.symbol.get()
-        model = self._preview_models.get(symbol) or preview(symbol, viking_strategy(self.settings), self._status, self._market_cache)
+        record = self._records.get(self._selected_signal)
+        model = self._preview_models.get(symbol)
+        if model is None or (record and model.get("signal_id") != record["id"]):
+            model = preview(symbol, viking_strategy(self.settings), self._status, self._market_cache, record)
         color = "#15803D" if (model["change"] or 0) > 0 else "#DC2626" if (model["change"] or 0) < 0 else self.BLUE
         self.quote_label.configure(text=f"{money(model['price'])}đ" if model["price"] else "--", text_color=color)
         self.change_label.configure(text=f"{model['change']:+.2f}% so với tham chiếu" if model["change"] is not None else "Chờ giá tham chiếu", text_color=color)
@@ -240,8 +237,9 @@ class SignalApp(ctk.CTk):
         if "TP" in modes:
             exit_lines.append(f"TP +{p.take_profit_pct:g}%: {money(model['tp'])}")
         if "NORMAL" in modes:
+            stage = "ARM" if model["mfe"] + 1e-9 >= p.normal_arm_pct else "DYNAMIC"
             exit_lines.extend([f"ARM +{p.normal_arm_pct:g}%: {money(model['arm_price'])}",
-                               f"Bảo vệ: {money(model['protect'])} · MFE {model['mfe']:.2f}%"])
+                               f"{stage}: {money(model['protect'])} · MFE {model['mfe']:.2f}%"])
         self.preview_labels["exit"].configure(text="\n".join(exit_lines))
 
     def _toggle_scan(self):
@@ -250,18 +248,59 @@ class SignalApp(ctk.CTk):
         self.bridge.write_config(RuntimeConfig([], True, enabled))
         self._render_scan()
 
-    def _render_scan(self):
-        enabled = self.signal_store.read()["scan_enabled"]
-        self.scan_button.configure(text="BOT ON" if enabled else "BOT OFF", fg_color="#187447" if enabled else self.BLUE)
+    def _render_scan(self, enabled=None):
+        if enabled is None:
+            enabled = self.signal_store.read()["scan_enabled"]
+        label = "BOT ON" if enabled else "BOT OFF"
+        if self.scan_button.cget("text") != label:
+            self.scan_button.configure(text=label, fg_color="#187447" if enabled else self.BLUE)
+
+    def _hide_popup(self, _event=None):
+        top, self._active_popup = self._active_popup, None
+        if top is not None and top.winfo_exists():
+            top.withdraw()
+
+    def _new_popup(self, title, geometry):
+        from .windows import _window
+
+        top = _window(self, window_title(title), geometry)
+        top.withdraw()
+        top.transient(self)
+        top.configure(fg_color=self.BG)
+        top.protocol("WM_DELETE_WINDOW", self._hide_popup)
+        top.bind("<Escape>", lambda _event: self._hide_popup() or "break")
+
+        def check_focus():
+            if self._active_popup is top:
+                focus = top.focus_get()
+                if focus is None or focus.winfo_toplevel() is not top:
+                    self._hide_popup()
+
+        def forget(event):
+            if event.widget is top and self._active_popup is top:
+                self._active_popup = None
+
+        top.bind("<FocusOut>", lambda _event: top.after_idle(check_focus), add="+")
+        top.bind("<Destroy>", forget, add="+")
+        return top
+
+    def _show_popup(self, top):
+        def show():
+            if self._active_popup is not top:
+                self._hide_popup()
+            self._active_popup = top
+            top.deiconify()
+            top.lift(self)
+            (top.focus_lastfor() or top).focus_force()
+
+        # Let the opener's button press finish before arming click-away.
+        top.after_idle(show)
 
     def _open_signal_settings(self):
         if self._settings_window and self._settings_window.winfo_exists():
-            self._settings_window.lift()
+            self._show_popup(self._settings_window)
             return
-        top = self._settings_window = ctk.CTkToplevel(self)
-        top.title(window_title("THAM SỐ TÍN HIỆU"))
-        top.geometry("405x345")
-        top.configure(fg_color=self.BG)
+        top = self._settings_window = self._new_popup("THAM SỐ TÍN HIỆU", "405x380")
         top.grid_columnconfigure(1, weight=1)
         values = load_settings(self.account_id).viking_signal
         fields = {}
@@ -274,13 +313,17 @@ class SignalApp(ctk.CTk):
             field = fields[key] = ctk.CTkEntry(top, width=100)
             field.insert(0, str(values[key]))
             field.grid(row=row, column=1, sticky="ew", padx=(0, 16), pady=5)
+        buy_rsi = tk.BooleanVar(master=top, value=values["buy_rsi_enabled"])
+        ctk.CTkCheckBox(top, text="Dùng RSI khi xét BUY", variable=buy_rsi, text_color=self.TEXT).grid(
+            row=6, column=0, columnspan=2, sticky="w", padx=16, pady=5)
         error = self._label(top, "", 11, "#B91C1C", wraplength=365)
-        error.grid(row=6, column=0, columnspan=2, padx=16)
+        error.grid(row=7, column=0, columnspan=2, padx=16)
 
         def save():
             try:
-                parsed = VikingSignalParameters.parse({key: field.get() for key, field in fields.items()})
                 settings = load_settings(self.account_id)
+                parsed = VikingSignalParameters.parse({**settings.viking_signal,
+                    **{key: field.get() for key, field in fields.items()}, "buy_rsi_enabled": buy_rsi.get()})
                 settings.viking_signal = asdict(parsed)
                 save_settings(settings, self.account_id)
             except (ValueError, OSError) as exc:
@@ -290,16 +333,14 @@ class SignalApp(ctk.CTk):
             top.destroy()
             self._render_signals()
 
-        self._button(top, "LƯU THAM SỐ", save).grid(row=7, column=0, columnspan=2, sticky="ew", padx=16, pady=7)
+        self._button(top, "LƯU THAM SỐ", save).grid(row=8, column=0, columnspan=2, sticky="ew", padx=16, pady=7)
+        self._show_popup(top)
 
     def _open_connections(self):
         if self._connection_window and self._connection_window.winfo_exists():
-            self._connection_window.lift()
+            self._show_popup(self._connection_window)
             return
-        top = self._connection_window = ctk.CTkToplevel(self)
-        top.title(window_title("KẾT NỐI DỮ LIỆU / TELEGRAM"))
-        top.geometry("560x410")
-        top.configure(fg_color=self.BG)
+        top = self._connection_window = self._new_popup("KẾT NỐI DỮ LIỆU / TELEGRAM", "560x410")
         fields = {}
         for title, key, value, secret in (
             ("DNSE API Key", "DNSE_API_KEY", os.getenv("DNSE_API_KEY", ""), True),
@@ -314,36 +355,53 @@ class SignalApp(ctk.CTk):
         telegram_on = tk.BooleanVar(value=self.settings.telegram_enabled)
         ctk.CTkCheckBox(top, text="Bật thông báo Telegram", variable=telegram_on,
                        text_color=self.TEXT).pack(anchor="w", padx=24, pady=12)
+        error = self._label(top, "", 11, "#B91C1C")
+        error.pack(fill="x", padx=24)
+
         def save():
-            config.update_env({key: field.get().strip() for key, field in fields.items() if key != "chat"})
-            settings = load_settings(self.account_id)
-            settings.telegram_chat_id = fields["chat"].get().strip()
-            settings.telegram_enabled = telegram_on.get()
-            save_settings(settings, self.account_id)
+            changed = {key: field.get().strip() for key, field in fields.items() if key != "chat"}
+            changed = {key: value for key, value in changed.items() if value != os.getenv(key, "")}
+            try:
+                settings = load_settings(self.account_id)
+                settings.telegram_chat_id = fields["chat"].get().strip()
+                settings.telegram_enabled = telegram_on.get()
+                save_settings(settings, self.account_id)
+                if changed:
+                    config.update_env(changed)
+            except OSError:
+                self.logger.warning("Could not save signal connection settings")
+                error.configure(text="Không lưu được kết nối. Thử lại sau.")
+                return
             self.settings = settings
             top.destroy()
-            self._stop_daemon()
-            if self._start_services_enabled:
-                self._start_daemon()
+            if changed.keys() & {"DNSE_API_KEY", "DNSE_API_SECRET"}:
+                self._stop_daemon()
+                self._restart_at = 0
         self._button(top, "LƯU KẾT NỐI", save).pack(pady=5)
+        self._show_popup(top)
 
     def _start_daemon(self):
         if not self.running or (self.daemon_process and self.daemon_process.poll() is None):
             return
-        self.daemon_process = subprocess.Popen([sys.executable, "-m", "viking_v2.services.daemon", "--account", self.account_id],
-            cwd=config.PROJECT_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        self._restart_at = time.monotonic() + 15
+        try:
+            self.daemon_process = subprocess.Popen(
+                [sys.executable, "-m", "viking_v2.services.daemon", "--account", self.account_id, "--parent-pipe"],
+                cwd=config.PROJECT_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        except OSError as exc:
+            self.daemon_process = None
+            self.logger.warning("Could not start market daemon: %s", type(exc).__name__)
+            return
         self._daemon_output_thread = capture_process_output(self.daemon_process, self.bridge.log_dir / "daemon-process.log")
 
     def _stop_daemon(self):
-        process, self.daemon_process = self.daemon_process, None
-        if process and process.poll() is None:
-            process.terminate()
+        process = self.daemon_process
+        if process and process.stdin and not process.stdin.closed:
             try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+                process.stdin.close()
+            except OSError:
+                pass
 
     def _send_pending(self, token, chat):
         client = TelegramClient(token)
@@ -364,43 +422,57 @@ class SignalApp(ctk.CTk):
         try:
             self._poll_state()
         except Exception as exc:
-            self.logger.error("Signal dashboard refresh failed: %s", type(exc).__name__)
+            fault = type(exc).__name__
+            if fault != self._poll_fault:
+                self.logger.error("Signal dashboard refresh failed: %s", fault)
+            self._poll_fault = fault
             self.notice_label.configure(text="Chưa đọc được trạng thái tín hiệu. Đang thử lại.")
+        else:
+            self._poll_fault = None
         finally:
             if self.running:
                 self.after(750, self._poll)
 
     def _poll_state(self):
+        if self._start_services_enabled and time.monotonic() >= self._restart_at:
+            self._start_daemon()
         self.settings = load_settings(self.account_id)
         self._status = self.bridge.read_status()
-        self._render_signals()
-        self._render_quote()
-        self._render_scan()
+        snapshot = self.signal_store.read()
+        enabled = snapshot["scan_enabled"]
+        self._render_signals(self.signal_store.records(snapshot))
+        self._render_scan(enabled)
         status = self._status
         healthy = time.time() - float(status.get("heartbeat_at", 0) or 0) < 10 and status.get("daemon_status") == "RUNNING"
         phase = status.get('market_status', 'OFFLINE')
         self.session_label.configure(text=f"PHIÊN · {PHASES.get(phase, phase)}")
         token = os.getenv(self.settings.telegram_token_env, "")
         tele_ready = bool(self.settings.telegram_enabled and token and self.settings.telegram_chat_id)
-        data_ready = healthy and status.get("market_status") not in {"NOT_CONFIGURED", "OFFLINE"}
-        dnse_state = "Đang cập nhật" if data_ready else "Chưa cấu hình API" if phase == "NOT_CONFIGURED" else "Chờ kết nối"
+        keys_ready = bool(os.getenv("DNSE_API_KEY") and os.getenv("DNSE_API_SECRET"))
+        if not keys_ready:
+            dnse_state = "Chưa nhập API Key/Secret"
+        elif not healthy or phase in {"NOT_CONFIGURED", "OFFLINE"}:
+            dnse_state = "Chờ kết nối"
+        elif phase in {"CALENDAR_LOADING", "CALENDAR_UNKNOWN"}:
+            dnse_state = PHASES[phase]
+        else:
+            dnse_state = "Đang cập nhật"
         self.health_label.configure(text=f"DNSE · {dnse_state}\nTelegram · {'Đã cấu hình' if tele_ready else 'Chưa bật / cấu hình'}")
         volume = status.get("signal_volume") or {}
         params = self.settings.viking_signal
         progress = (f"{volume.get('checked', 0)}/{volume.get('total', 100)} mã có kết quả · {volume['session']}"
                     if volume.get("session") else "Chờ đủ nến ngày DNSE")
         self.volume_label.configure(text=f"±{params['volume_pct']:g}% · {params['volume_sessions']} phiên mỗi nhóm\n{progress}")
+        notice = "Vào KẾT NỐI để nhập API Key/Secret DNSE." if not keys_ready else "Tín hiệu tham chiếu qua Telegram"
+        self.notice_label.configure(text=notice)
         if self._delivery_future is None or self._delivery_future.done():
-            if tele_ready and self._start_services_enabled and self.signal_store.read()["scan_enabled"]:
+            if tele_ready and self._start_services_enabled and enabled:
                 self._delivery_future = self._delivery.submit(self._send_pending, token, self.settings.telegram_chat_id)
-        if self._start_services_enabled and self.daemon_process and self.daemon_process.poll() is not None and time.time() > self._restart_at:
-            self._restart_at = time.time() + 15
-            self._start_daemon()
 
     def close(self):
         self.running = False
         self._stop_daemon()
-        self._delivery.shutdown(wait=True, cancel_futures=True)
+        self._delivery.shutdown(wait=False, cancel_futures=True)
         self._account_lease.close()
         for handler in list(self.logger.handlers):
             self.logger.removeHandler(handler)

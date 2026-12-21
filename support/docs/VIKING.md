@@ -7,9 +7,15 @@ Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execu
   nhóm liền nhau, mặc định 20 phiên mỗi nhóm, chọn cả hai chiều từ ±20%. Mã thiếu
   dữ liệu trong một phiên của hai nhóm được thử lại, chưa được cấp BUY.
 - Phase 2 dùng EMA nến ngày cập nhật theo giá trong phiên và bằng chứng giao cắt
-  P2/VA, mặc định 3/6 từ 14:00. RSI, WHIPSAW và xác nhận bổ sung chỉ hiện để quan sát.
-  Tín hiệu mới thoát theo SL −4% hoặc EMA nhanh dưới EMA chậm, dùng cùng cặp EMA.
-  Các tham số được lưu trong `viking_signal`. Mỗi tín hiệu giữ snapshot lúc phát.
+  P2/VA, mặc định 3/6 từ 14:00. RSI BUY mặc định tắt và có thể bật trong tham số.
+  WHIPSAW và xác nhận bổ sung chỉ hiện để quan sát.
+  Tín hiệu mới xét EXIT theo SL −4%, EMA nhanh dưới EMA chậm hoặc bảo vệ DYNAMIC / ARM.
+  Các tham số mặc định của sản phẩm được lưu trong `viking_signal`. Mỗi tín hiệu giữ snapshot lúc phát.
+- DYNAMIC dùng lõi bảo vệ hiện có: giữ 72% lãi đỉnh trước ARM, lấy sàn cao hơn khi ATR trail
+  được bật và giữ sàn qua restart. Khi giá còn trên ENTRY và chạm sàn, báo DYNAMIC.
+  Lượt tiếp theo xét giảm thêm 2,8% từ giá đã phát cảnh báo trước. Khi lãi đỉnh đạt +4,5%,
+  ARM tiếp quản với bước lùi 2,8 điểm % lãi. Các ngưỡng nằm trong settings, ATR START/TRAIL
+  dùng tham số rule của workspace. Tín hiệu mở trước bản cập nhật tiếp tục dùng snapshot cũ.
 - `signal_tracking.json` là document SQLite riêng chứa ID, giá/thời điểm entry,
   snapshot rule, NEW/FOLLOWING/PAUSED/CLOSED, diễn biến giá, mốc exit và outbox.
   `signal_rules.json` giữ quan sát chỉ báo/giao cắt riêng, không đổi ledger cũ.
@@ -20,7 +26,7 @@ Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execu
 - Telegram ghi TÍN HIỆU THAM CHIẾU; outbox/lease chống trùng theo ID và occurrence.
   Không gửi exit hết điều kiện, chưa chọn theo dõi, tạm ngừng hoặc đã EXIT.
 - Restart giữ trạng thái. Không nhập lệnh PAPER hay gửi lại thông báo giao dịch cũ.
-- Nút THAM SỐ TÍN HIỆU chỉnh số phiên, ngưỡng volume, cặp EMA, giờ BUY và SL.
+- Nút THAM SỐ TÍN HIỆU chỉnh số phiên, ngưỡng volume, cặp EMA, giờ BUY, RSI BUY và SL.
   Khóa REAL vẫn cố định ở backend/API.
 - Giữ UI theo dõi đầy đủ: bảng mã và các cột PREVIEW/EMA BUY/SELL/RSI/WHIPSAW,
   bảng tín hiệu với SL/TP/bảo vệ, preview giao cắt/giờ mua/xác nhận/ATR/exit và số giá.

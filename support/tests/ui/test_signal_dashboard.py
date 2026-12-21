@@ -69,22 +69,69 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert {'FPT','CTS'}.issubset(app.market_tree.get_children())
             assert app.market_tree.set('FPT', 'volume_change') == '+25.0%'
             assert app.market_tree.set('CTS', 'volume_change') == '-20.0%'
+            old_rows = app.market_tree.get_children()
+            archived = next(row for row in app.signal_store.records() if row['status'] == 'CLOSED')
+            app.signal_tree.selection_set(archived['id'])
+            app._select_signal()
+            assert app.symbol.get() == archived['symbol']
+            app._render_signals()
+            assert app.market_tree.get_children() == old_rows
+            assert 'Giá tín hiệu' in app.preview_labels['exit'].cget('text')
+            tree_item = app.market_tree.item
+            writes = []
+            def track_write(iid, option=None, **kw):
+                if kw: writes.append(iid)
+                return tree_item(iid, option, **kw)
+            app.market_tree.item = track_write
+            app._render_signals()
+            assert writes == []
+            app._status['signal_volume']['candidates']['CTS'] = -21
+            app._render_signals()
+            assert writes == ['CTS']
+            app.market_tree.item = tree_item
             assert set(app.preview_labels) == {'entry','indicators','whipsaw','exit'}
             assert 'EMA BUY' in app.preview_labels['indicators'].cget('text')
             assert 'RSI' in app.preview_labels['indicators'].cget('text')
             assert app.scan_button.cget('text') in {'BOT ON','BOT OFF'}
             assert [app.menu.entrycget(i,'label') for i in range(app.menu.index('end')+1)] == [
                 'THEO DÕI / TIẾP TỤC','TẠM NGỪNG BÁO','EXIT — KẾT THÚC']
-            app._open_signal_settings(); app.update_idletasks()
-            controls = app._settings_window.winfo_children()
+            saved = config.load_settings(app.account_id)
+            saved.viking_signal.update(dynamic_retention_pct=65, protect_step_pct=3.1, arm_pct=5)
+            config.save_settings(saved, app.account_id)
+            app._open_signal_settings(); app.update()
+            popup = app._settings_window
+            assert str(popup.transient()) == str(app)
+            assert int(app.tk.call('wm', 'stackorder', popup._w, 'isabove', app._w)) == 1
+            assert popup.grab_current() is None
+            controls = popup.winfo_children()
             entries = [item for item in controls if isinstance(item, ctk.CTkEntry)]
+            rsi = next(item for item in controls if isinstance(item, ctk.CTkCheckBox))
+            assert rsi.get() == 0
+            rsi.select()
             for entry, value in zip(entries, ('15', '25', '4', '8', '13:45', '5')):
                 entry.delete(0, 'end'); entry.insert(0, value)
+            entries[0].focus_force(); app.update()
+            entries[1].focus_force(); app.update()
+            assert popup.winfo_viewable()
+            app.right.event_generate('<ButtonPress-1>', x=4, y=4); app.update()
+            assert popup.state() == 'withdrawn'
+            app._open_signal_settings(); app.update()
+            assert app._settings_window is popup and popup.winfo_viewable()
+            assert entries[0].get() == '15'
+            assert rsi.get() == 1
             next(item for item in controls if isinstance(item, ctk.CTkButton)).invoke()
             assert config.load_settings(app.account_id).viking_signal == dict(
-                volume_sessions=15, volume_pct=25, ema_fast=4, ema_slow=8, buy_start='13:45', sl_pct=5)
+                volume_sessions=15, volume_pct=25, ema_fast=4, ema_slow=8, buy_start='13:45', sl_pct=5,
+                buy_rsi_enabled=True, dynamic_retention_pct=65, protect_step_pct=3.1, arm_pct=5)
             app._open_connections(); app.update_idletasks()
-            assert app._connection_window.winfo_exists()
+            app.update()
+            connection = app._connection_window
+            assert connection.winfo_viewable() and str(connection.transient()) == str(app)
+            assert int(app.tk.call('wm', 'stackorder', connection._w, 'isabove', app._w)) == 1
+            app.focus_force(); app.update()
+            assert connection.state() == 'withdrawn'
+            app._open_connections(); app.update()
+            assert connection.winfo_viewable()
             app._connection_window.destroy()
             assert not (app.bridge.root / 'pending_orders.json').exists()
             assert not (app.bridge.root / 'paper_state.json').exists()

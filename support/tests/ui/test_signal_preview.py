@@ -55,7 +55,7 @@ def test_live_bot_off_preview_is_independent_of_notification_switch(market):
     assert m["change"] == pytest.approx((22.3 / 22 - 1) * 100)
 
 
-@pytest.mark.parametrize("fault", ["heartbeat", "decision", "pair", "sample"])
+@pytest.mark.parametrize("fault", ["heartbeat", "decision", "pair", "sample", "quote", "phase", "marks"])
 def test_stale_or_wrong_pair_cannot_be_presented_as_live_buy(market, fault):
     settings, now, cache = market
     status = {"heartbeat_at": now, "daemon_status": "RUNNING", "market_status": "OPEN", "bot_enabled": True,
@@ -64,12 +64,16 @@ def test_stale_or_wrong_pair_cannot_be_presented_as_live_buy(market, fault):
             "details": {"updated_at": now, "execution_mode": "PAPER", "indicator_interval": "TICK",
                 "indicators": {"buy_ema_fast": 22.4, "buy_ema_slow": 22.3, "indicator_observed_at": now}}}}}
     d = status["decisions"]["VPB"]["details"]
+    d["ema_cross"] = {"state": "SESSION_ACTIVE", "cross_id": "STALE"}
     if fault == "heartbeat": status["heartbeat_at"] -= 100
     elif fault == "decision": d["updated_at"] -= 100
     elif fault == "pair": d["indicators"]["buy_ema_fast_period"] = 99
-    else: d["indicators"]["indicator_observed_at"] -= 100
+    elif fault == "sample": d["indicators"]["indicator_observed_at"] -= 100
+    elif fault == "quote": status["ticks"]["VPB"]["stale"] = True
+    elif fault == "phase": status["market_status"] = "CLOSED"
+    else: del d["indicators"]
     m = preview("VPB", settings, status, cache, now=now)
-    assert not m["decision_fresh"] and not m["preview"].startswith("ĐẠT BUY")
+    assert not m["decision_fresh"] and not m["preview"].startswith("ĐẠT BUY") and not m["cross_details"]
 
 
 def test_signal_config_and_reference_price_override_new_global_settings(market):

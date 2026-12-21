@@ -6,10 +6,10 @@ và bot token/chat ID để gửi Telegram. Bật BOT ON để phát tín hiệu
 - Lọc VN100 theo biến động khối lượng trung bình. Mặc định so **20 phiên đã đóng**
   gần nhất với **20 phiên liền trước**, lấy cả hai chiều từ **20%** trở lên.
 - Mã qua bộ lọc được xét BUY khi có giao cắt EMA nhanh lên chậm, mặc định **3/6**,
-  từ **14:00** trong phiên. RSI tắt. Bảng giá giữ EMA, RSI, WHIPSAW và preview giao cắt.
-- Chuột phải **THEO DÕI** để nhận EXIT khi giảm **4%** từ ENTRY hoặc EMA nhanh nằm
-  dưới EMA chậm. Có thể **TẠM NGỪNG BÁO**, tiếp tục hoặc **EXIT** thủ công.
-- **THAM SỐ TÍN HIỆU** chỉnh số phiên, ngưỡng volume, cặp EMA dùng chung, giờ BUY và SL.
+  từ **14:00** trong phiên. RSI BUY mặc định tắt. Bảng giá giữ EMA, RSI, WHIPSAW và preview giao cắt.
+- Chuột phải **THEO DÕI** để nhận EXIT theo SL **−4%** từ ENTRY, EMA nhanh dưới EMA chậm,
+  hoặc bảo vệ lãi **DYNAMIC / ARM**. Có thể **TẠM NGỪNG BÁO**, tiếp tục hoặc **EXIT** thủ công.
+- **THAM SỐ TÍN HIỆU** chỉnh số phiên, ngưỡng volume, cặp EMA dùng chung, giờ BUY, RSI BUY và SL.
   Tín hiệu đang mở giữ snapshot lúc phát và tiếp tục được theo dõi khi mã rời bộ lọc.
 - BOT OFF vẫn cập nhật dữ liệu và preview. Restart giữ trạng thái và chống trùng.
 

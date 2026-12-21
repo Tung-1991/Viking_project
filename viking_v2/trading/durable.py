@@ -6,6 +6,7 @@ No network operation belongs inside one of these transactions.
 """
 from __future__ import annotations
 
+from contextlib import closing
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -73,6 +74,10 @@ class AccountDatabase:
     @property
     def connection(self) -> sqlite3.Connection:
         return self._local.connection
+
+    @property
+    def in_transaction(self) -> bool:
+        return bool(getattr(self._local, "depth", 0))
 
     def put_result(self, key: str, payload: dict[str, Any]) -> None:
         with self:
@@ -184,11 +189,7 @@ class DurableJSONStore:
             "SELECT payload FROM documents WHERE name=?", (self.path.name,)
         ).fetchone()
         if row:
-            try:
-                value = json.loads(row[0])
-                return self._validate(value)
-            except (ValueError, TypeError) as exc:
-                raise StateCorruptionError(f"Invalid financial state: {self.path.name}") from exc
+            return self._decode(row[0])
         value = self._default()
         if self.path.exists():
             try:
@@ -207,9 +208,34 @@ class DurableJSONStore:
         )
         return value
 
+    def _decode(self, payload):
+        try:
+            return self._validate(json.loads(payload))
+        except (ValueError, TypeError) as exc:
+            raise StateCorruptionError(f"Invalid financial state: {self.path.name}") from exc
+
     def read(self):
         with self.transaction:
             return self._load()
+
+    def read_snapshot(self):
+        """Read the latest committed document without claiming the WAL writer lock."""
+        if self.database.in_transaction:
+            return self._load()
+        path = self.database.path
+        if path.is_file():
+            uri = f"{path.as_uri()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as connection:
+                try:
+                    row = connection.execute("SELECT payload FROM documents WHERE name=?", (self.path.name,)).fetchone()
+                except sqlite3.OperationalError as exc:
+                    if str(exc) != "no such table: documents":
+                        raise
+                    row = None
+            if row is not None:
+                return self._decode(row[0])
+        # First use still goes through the existing schema and legacy-file migration.
+        return self.read()
 
     def write(self, value):
         with self.transaction:

@@ -4,8 +4,10 @@ Trong KẾT NỐI, nhập API Key/Secret DNSE, bot token và chat ID. Thêm bot 
 Telegram với quyền nhắn tin. Bật BOT ON để phát tín hiệu. BOT OFF vẫn cập nhật preview.
 
 THAM SỐ TÍN HIỆU có mặc định volume ±20%, so 20 phiên đã đóng gần nhất với 20 phiên
-liền trước. Mã qua bộ lọc được xét BUY theo giao cắt EMA 3/6 từ 14:00, RSI tắt.
-Chuột phải THEO DÕI để nhận EXIT theo SL −4% từ giá ENTRY hoặc EMA nhanh dưới EMA chậm.
+liền trước. Mã qua bộ lọc được xét BUY theo giao cắt EMA 3/6 từ 14:00. Ô **Dùng RSI khi xét BUY** mặc định bỏ chọn.
+Chuột phải THEO DÕI để nhận EXIT theo SL −4% từ giá ENTRY, EMA nhanh dưới EMA chậm hoặc
+DYNAMIC / ARM. DYNAMIC giữ 72% lãi đỉnh, lượt lặp cách giá báo trước 2,8%. ARM tiếp quản
+khi lãi đỉnh đạt +4,5%. Các ngưỡng là mặc định của tín hiệu mới.
 TẠM NGỪNG BÁO giữ trạng thái và ngừng thông báo EXIT. EXIT kết thúc theo dõi.
 Ctrl/Shift chọn nhiều tín hiệu. Bảng mã có cột VOL +/− và preview chỉ báo.
 

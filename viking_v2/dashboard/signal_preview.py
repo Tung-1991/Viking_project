@@ -64,32 +64,50 @@ def relation(fast, slow):
 
 def preview(symbol, settings, status, cache=None, record=None, *, now=None):
     now = datetime.now(VN_TZ).timestamp() if now is None else now
+    local_now = datetime.fromtimestamp(now, VN_TZ)
     cache = cache or {}
     effective = AppSettings.from_dict({**settings.to_dict(), **record["strategy"]}) if record else settings
     params = StaticRuleParameters.from_dict(effective.rule_parameters)
     phase = (status.get("symbol_phases") or {}).get(symbol, status.get("market_status", "OFFLINE"))
     raw = (status.get("decisions") or {}).get(symbol) or {}
-    heartbeat = number(status.get("heartbeat_at")) or 0
-    fresh = (status.get("daemon_status") == "RUNNING" and -2 <= now - heartbeat <= 10
-             and decision_is_fresh(raw, symbol, "PAPER", now=now))
-    details = deepcopy(raw.get("details") or {}) if fresh else {}
     ticks = status.get("ticks") or {}
-    tick = deepcopy(ticks.get(symbol) or (status.get("last_valid_ticks") or {}).get(symbol) or {})
-    live = phase in {"ATO", "OPEN", "ATC"} and quote_is_fresh(tick, symbol, now=now) and not tick.get("price_frozen")
+    tick = ticks.get(symbol) or (status.get("last_valid_ticks") or {}).get(symbol) or {}
+    live = (phase in {"ATO", "OPEN", "ATC"} and quote_is_fresh(tick, symbol, now=now)
+            and not tick.get("price_frozen") and (number(tick.get("price")) or 0) > 0)
+    heartbeat = number(status.get("heartbeat_at")) or 0
+    archived = bool(record and record.get("status") == "CLOSED")
+    fresh = (live and not archived and status.get("daemon_status") == "RUNNING" and -2 <= now - heartbeat <= 10
+             and decision_is_fresh(raw, symbol, "PAPER", now=now))
+    details = (raw.get("details") or {}) if fresh else {}
+    marks = details.get("indicators") or {}
+    expected = {"buy_ema_fast_period": params.buy_ema_fast, "buy_ema_slow_period": params.buy_ema_slow,
+                "sell_ema_fast_period": params.sell_ema_fast, "sell_ema_slow_period": params.sell_ema_slow,
+                "rsi_period": params.rsi_period}
+    sample_at = timestamp_value(marks.get("indicator_observed_at"))
+    if not marks or any(marks.get(key, value) != value for key, value in expected.items()) or (
+            details.get("indicator_interval") == "TICK" and sample_at and not -2 <= now - sample_at <= 15):
+        details, marks, fresh = {}, {}, False
+    checks = details.get("entry_checks") or {}
+    count = checks.get("whipsaw_crossovers")
+    atr_known = "atr14_daily_value" in details and "atr14_daily_pct" in details
+    atr, atr_pct = details.get("atr14_daily_value"), details.get("atr14_daily_pct")
     rows = []
-    today = datetime.fromtimestamp(now, VN_TZ).date()
-    for item in (cache.get("symbols") or {}).get(symbol, []):
-        row = dict(item)
-        stamp = timestamp_value(row.get("time"))
-        try:
-            day = datetime.fromtimestamp(stamp, VN_TZ).date() if stamp else datetime.fromisoformat(str(row.get("time"))[:10]).date()
-            if day > today:
+    if not marks or count is None or not atr_known or not number(tick.get("price")):
+        today = local_now.date()
+        for item in (cache.get("symbols") or {}).get(symbol, []):
+            if not isinstance(item, dict):
                 continue
-            if day < today:
-                row["closed"] = True
-        except (ValueError, TypeError, OSError, OverflowError):
-            continue
-        rows.append(row)
+            row = dict(item)
+            stamp = timestamp_value(row.get("time"))
+            try:
+                day = datetime.fromtimestamp(stamp, VN_TZ).date() if stamp else datetime.fromisoformat(str(row.get("time"))[:10]).date()
+                if day > today:
+                    continue
+                if day < today:
+                    row["closed"] = True
+            except (ValueError, TypeError, OSError, OverflowError):
+                continue
+            rows.append(row)
     if not number(tick.get("price")) and rows:
         last = rows[-1]
         tick = {"price": last.get("close"), "reference": (rows[-2] if len(rows) > 1 else last).get("close"),
@@ -97,29 +115,19 @@ def preview(symbol, settings, status, cache=None, record=None, *, now=None):
                 "frozen": True, "timestamp": timestamp_value(last.get("time"))}
     if not number(tick.get("price")) and record:
         tick = {"price": record["last_price"], "timestamp": record["observed_at"], "frozen": True}
-    working = merge_tick_into_daily_bars(rows, tick, now=datetime.fromtimestamp(now, VN_TZ)) if rows and live else rows
     closed = [row for row in rows if row.get("closed", True)]
-    calculation_rows = working if effective.signal_mode == "REALTIME" and live else closed
-    marks = details.get("indicators") or {}
-    expected = {"buy_ema_fast_period": params.buy_ema_fast, "buy_ema_slow_period": params.buy_ema_slow,
-                "sell_ema_fast_period": params.sell_ema_fast, "sell_ema_slow_period": params.sell_ema_slow,
-                "rsi_period": params.rsi_period}
-    sample_at = timestamp_value(marks.get("indicator_observed_at"))
-    if any(marks.get(key, value) != value for key, value in expected.items()) or (
-            details.get("indicator_interval") == "TICK" and sample_at and not -2 <= now - sample_at <= 15):
-        marks = {}
-        fresh = False
+    calculation_rows = (merge_tick_into_daily_bars(rows, tick, now=local_now)
+                        if rows and live and effective.signal_mode == "REALTIME" else closed)
     source = "BOT · DỮ LIỆU MỚI" if fresh and marks else "CHỜ DỮ LIỆU DNSE"
     if not marks and calculation_rows:
         marks = indicator_snapshot(calculation_rows, params.buy_ema_fast, params.buy_ema_slow, params.rsi_period,
                                    sell_fast=params.sell_ema_fast, sell_slow=params.sell_ema_slow)
         source = "PREVIEW GIÁ ĐANG NHẬN" if live else "PREVIEW NẾN LƯU · KHÔNG PHẢI TÍN HIỆU MỚI"
-    checks = details.get("entry_checks") or {}
-    whipsaw = whipsaw_snapshot(calculation_rows, params.buy_ema_fast, params.buy_ema_slow, params.whipsaw_x) if calculation_rows else {}
-    count = checks.get("whipsaw_crossovers", whipsaw.get("whipsaw_crossovers"))
-    atr, atr_pct = average_true_range_snapshot(closed) if closed else (None, None)
-    atr = details.get("atr14_daily_value", atr)
-    atr_pct = details.get("atr14_daily_pct", atr_pct)
+    if count is None and calculation_rows:
+        count = whipsaw_snapshot(calculation_rows, params.buy_ema_fast, params.buy_ema_slow,
+                                 params.whipsaw_x).get("whipsaw_crossovers")
+    if not atr_known and closed:
+        atr, atr_pct = average_true_range_snapshot(closed)
     price = number(tick.get("price"))
     reference = number(tick.get("reference", tick.get("referencePrice")))
     change = (price / reference - 1) * 100 if price and reference and reference > 0 else None
@@ -137,6 +145,8 @@ def preview(symbol, settings, status, cache=None, record=None, *, now=None):
         label = "PREVIEW NẾN LƯU" if not live else "PREVIEW · CHỜ BOT"
     if phase == "NOT_CONFIGURED" and not calculation_rows:
         label = "CHỜ KẾT NỐI DNSE"
+    if archived:
+        label = "ĐÃ EXIT"
     entry_price = record["entry_price"] if record else price
     metrics = record.get("metrics", {}) if record else {}
     exit_details = ((record.get("preview") or {}).get("exit") or {}) if record else {}
@@ -160,9 +170,9 @@ def preview(symbol, settings, status, cache=None, record=None, *, now=None):
         "buy_ema": relation(marks.get("buy_ema_fast"), marks.get("buy_ema_slow")),
         "sell_ema": relation(marks.get("sell_ema_fast"), marks.get("sell_ema_slow")),
         "rsi": f"{rsi_before:.2f} → {rsi_now:.2f}" if rsi_now is not None and rsi_before is not None else "-- → --",
-        "atr": atr, "atr_pct": atr_pct, "cross": cross_text, "cross_details": cross,
+        "atr": atr, "atr_pct": atr_pct, "cross": cross_text, "cross_details": deepcopy(cross),
         "whipsaw": f"{count}/{params.whipsaw_n}" if count is not None else f"--/{params.whipsaw_n}",
-        "window": details.get("buy_window") or {}, "confirmation": details.get("buy_confirmation") or {},
+        "window": deepcopy(details.get("buy_window") or {}), "confirmation": deepcopy(details.get("buy_confirmation") or {}),
         "entry_price": entry_price, "sl": sl, "sl_pct": sl_pct, "tp": tp, "protect": protect,
         "arm_price": entry_price * (1 + params.normal_arm_pct / 100) if entry_price else None,
         "mfe": mfe, "exit_state": exit_details.get("normal_state", "Chờ diễn biến giá"),
