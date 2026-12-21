@@ -6,7 +6,7 @@ Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execu
 - Phase 1 dùng rổ VN100 lưu trong repo và chạy nền theo phiên HOSE đã đóng. So hai
   nhóm liền nhau, mặc định 20 phiên mỗi nhóm, chọn cả hai chiều từ ±20%. Mã thiếu
   dữ liệu trong một phiên của hai nhóm được thử lại, chưa được cấp BUY.
-  **Watchlist VN100** mở sẵn bảng kết quả và tiến độ. Daemon tự quét khi DNSE đủ lịch và nến.
+  Danh sách **VN100** mở sẵn bên trái. Daemon tự quét khi DNSE đủ lịch và nến.
   **Quét lại** yêu cầu một lượt mới qua cùng worker, giữ kết quả hiện có trong lúc chờ.
   Worker xử lý tuần tự và đợi 5 phút sau khi một lượt kết thúc trước khi gọi lại cùng nhóm phiên.
   Bảng mặc định xếp theo độ lệch volume tuyệt đối. Bấm tiêu đề **KL ±%** để đổi thứ tự theo dấu.
@@ -42,13 +42,13 @@ Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execu
 - Nút **Tham số** chỉnh **Lọc khối lượng VN100**, **Vào**, **E** và **SL và bảo vệ lãi**.
   Khi đọc bộ tham số cũ, Viking dùng cặp EMA Vào làm mặc định cho E.
   Khóa REAL vẫn cố định ở backend/API.
-- Bảng **Đang có** hiện Mã, Vào → Hiện tại, P/L giá và Trạng thái. P/L giá là phần trăm
+- Bảng **Đang theo dõi** hiện Mã, Vào → Hiện tại, P/L giá và Trạng thái. P/L giá là phần trăm
   thay đổi từ giá vào đến giá ghi nhận cuối, trước phí. **Lịch sử** hiện thời điểm chốt,
   giá ra, P/L, lý do và các lượt DYNAMIC/ARM. Kết thúc thủ công dùng giá ghi nhận cuối.
   Watchlist VN100 có STT, PREVIEW/EMA vào/EMA thoát/RSI/WHIPSAW, giá SL và mốc cảnh báo kế tiếp
   của DYNAMIC/ARM theo tín hiệu đang mở. **Xuất Excel** lưu các hàng đang hiển thị theo đúng thứ tự.
-  Nhấp đúp mã để xem giá, giao cắt, giờ mua,
-  xác nhận, ATR và các mốc SL/TP/bảo vệ. Cả hai mở bên dưới bảng chính.
+  Bấm một lần vào mã để xem Preview bên phải. Preview hiện **Chờ vào**, **Đủ điều kiện** hoặc
+  **Đang theo dõi thoát**, cùng dữ liệu, điều kiện và các mốc tương ứng của mã đó.
   BOT OFF không làm mất preview: daemon vẫn tính quyết định chỉ đọc, không sinh tín hiệu/outbox.
   Cache nến chỉ cung cấp số tham khảo, không được gắn nhãn BUY mới hoặc trộn sai cặp EMA.
 

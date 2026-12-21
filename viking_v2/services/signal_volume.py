@@ -104,7 +104,7 @@ class SignalVolumeFilter:
                                  name="viking-vn100-volume", daemon=True)
             self.thread.start()
         status = {"session": dates[-1] if dates else "", "checking": bool(self.thread),
-                  "sessions_per_group": len(dates) // 2, "threshold_pct": threshold,
+                  "sessions_per_group": len(dates) // 2, "threshold_pct": threshold, "dates": list(dates),
                   "checked": len(checked), "total": len(self.symbols), "candidates": candidates,
                   "scanned": self.scanned, "scan_total": self.scan_total,
                   "refresh_pending": refresh, "completed_request": self.completed_request,

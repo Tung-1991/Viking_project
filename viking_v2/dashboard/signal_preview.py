@@ -10,6 +10,8 @@ from ..config import AppSettings
 from ..rules.business import (StaticRuleParameters, indicator_snapshot,
     average_true_range_snapshot, whipsaw_snapshot, protect_level)
 from ..rules.protection import repeat_trigger_price
+from ..services.signal_volume import bar_session
+from ..services.volume_scanner import evaluate_volume_change
 from ..trading.market import VN_TZ, merge_tick_into_daily_bars
 from ..trading.validation import decision_is_fresh, quote_is_fresh, timestamp_value
 
@@ -61,6 +63,20 @@ def relation(fast, slow):
     sign = ">" if a > b else "<" if a < b else "="
     digits = 4 if abs(a - b) < .001 else 3 if abs(a - b) < .01 else 2
     return f"{a:.{digits}f} {sign} {b:.{digits}f}"
+
+
+def volume_averages(symbol, volume, bars):
+    dates = volume.get("dates") or []
+    change = (volume.get("candidates") or {}).get(symbol)
+    if len(dates) < 2 or len(dates) % 2 or change is None:
+        return None
+    by_date = {bar_session(bar): bar for bar in bars if isinstance(bar, dict) and bar.get("time") and bar.get("closed")}
+    if not all(day in by_date for day in dates):
+        return None
+    row, _ = evaluate_volume_change(symbol, (by_date[day] for day in dates), len(dates) // 2)
+    if row and math.isclose(row.change_pct, change, abs_tol=1e-9):
+        return row.previous_average, row.recent_average
+    return None
 
 
 def preview(symbol, settings, status, cache=None, record=None, *, now=None):
@@ -187,7 +203,9 @@ def preview(symbol, settings, status, cache=None, record=None, *, now=None):
         "watch_sl": exit_details.get("sl_price", sl) if record and not archived else None,
         "watch_dynamic": next_trigger if stage == "DYN" else None,
         "watch_arm": next_trigger if stage == "ARM" else None,
+        "protection_stage": stage,
         "arm_price": entry_price * (1 + params.normal_arm_pct / 100) if entry_price else None,
         "mfe": mfe, "exit_state": exit_details.get("normal_state", "Chờ diễn biến giá"),
         "tracked": record is not None, "exit_active": exit_details.get("indicator_exit_active"),
-        "observed_at": details.get("updated_at") or tick.get("timestamp"), "decision_fresh": fresh}
+        "observed_at": details.get("updated_at") or tick.get("timestamp"), "decision_fresh": fresh,
+        "entry_ready": fresh and action == "BUY"}

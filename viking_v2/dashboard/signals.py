@@ -29,8 +29,8 @@ from ..trading.durable import AccountLease
 from ..trading.market import VN_TZ
 from ..trading.validation import quote_is_fresh, timestamp_value
 from .display import initial_geometry, manage_window_display
-from .signal_panels import MARKET_COLUMNS, build_details_layout, build_history_layout, build_market_layout, sync_rows
-from .signal_preview import preview, money, PHASES, number
+from .signal_panels import MARKET_COLUMNS, build_history_layout, sync_rows
+from .signal_preview import preview, volume_averages, money, PHASES, number
 
 
 SIMULATION_STATUS = {"NEW": "Mới", "FOLLOWING": "Theo dõi", "PAUSED": "Tạm ngừng", "CLOSED": "Đã kết thúc"}
@@ -68,9 +68,7 @@ class SignalApp(ctk.CTk):
         self._connection_window = None
         self._settings_window = None
         self._history_window = None
-        self._market_panel = None
-        self._details_panel = None
-        self._active_panel = None
+        self._list_mode = "market"
         self._status = self.bridge.read_status()
         self._market_cache = {}
         self._market_export_rows = []
@@ -81,13 +79,12 @@ class SignalApp(ctk.CTk):
         self._selected_signal = None
         self._selected_symbol = ""
         self.title(window_title("Mô phỏng tín hiệu"))
-        self.geometry(initial_geometry(self, 960, 650))
-        self.minsize(560, 350)
+        self.geometry(initial_geometry(self, 1040, 650))
+        self.minsize(640, 440)
         self.configure(fg_color=self.BG)
         manage_window_display(self)
         self._build_signal_layout()
         self._open_market()
-        self.bind("<Escape>", self._hide_panel, add="+")
         self.protocol("WM_DELETE_WINDOW", self.close)
         if start_services:
             self.after(150, self._start_daemon)
@@ -132,6 +129,7 @@ class SignalApp(ctk.CTk):
 
     def _render_signals(self, snapshot=None):
         snapshot = self.signal_store.read() if snapshot is None else snapshot
+        self._scan_enabled = snapshot["scan_enabled"]
         records = self.signal_store.records(snapshot)
         self._records = {row["id"]: row for row in records}
         rows = {row["id"]: ((*self._simulation_values(row), SIMULATION_STATUS[row["status"]]), (row["status"],))
@@ -139,14 +137,18 @@ class SignalApp(ctk.CTk):
         sync_rows(self.signal_tree, rows)
         if self._history_window is not None and self._history_window.state() in {"normal", "zoomed"}:
             self._render_history(records, snapshot["outbox"])
-        market_open = self._panel_visible(self._market_panel)
-        details_open = self._panel_visible(self._details_panel)
-        if market_open or details_open:
-            self._refresh_market_cache()
-        if market_open:
+        self._refresh_market_cache()
+        showing_market = self._list_mode == "market"
+        if showing_market:
             self._render_market_board(records)
-        if details_open:
-            self._render_quote()
+        tree = self.market_tree if showing_market else self.signal_tree
+        if not self._selected_symbol and (keys := tree.get_children()):
+            key = (tree.selection() or keys)[0]
+            self._selected_signal = None if showing_market else key
+            self._selected_symbol = key if showing_market else self._records[key]["symbol"]
+            if not tree.selection():
+                tree.selection_set(key)
+        self._render_quote()
 
     def _render_history(self, records, outbox):
         events = {}
@@ -183,9 +185,11 @@ class SignalApp(ctk.CTk):
         selected = self.history_tree.selection()
         row = self._records.get(selected[0].partition("|")[0]) if selected else None
         if row:
+            self.market_tree.selection_remove(self.market_tree.selection())
+            self.signal_tree.selection_remove(self.signal_tree.selection())
             self._selected_signal, self._selected_symbol = row["id"], row["symbol"]
             self._history_window.withdraw()
-            self._open_details()
+            self._render_quote()
 
     def _refresh_market_cache(self):
         path = self.bridge.market_cache_path
@@ -336,121 +340,177 @@ class SignalApp(ctk.CTk):
         can_send = bool(volume.get("session") and checked and not self._sending_market_telegram)
         self.market_telegram_button.configure(state="normal" if can_send else "disabled")
 
-    def _panel_visible(self, panel):
-        return panel is not None and self._active_panel is panel
-
     @staticmethod
     def _preview_text(text):
+        if text == "PREVIEW NẾN LƯU":
+            return "Nến lưu"
         return (text.replace("ĐÃ EXIT", "ĐÃ KẾT THÚC").replace("BUY", "VÀO")
                 .replace("EXIT", "THOÁT").replace("GIỜ MUA", "GIỜ VÀO"))
 
     def _open_market(self):
-        if self._market_panel is None:
-            self._market_panel = ctk.CTkFrame(self.panel_content, fg_color=self.SURFACE, corner_radius=0)
-            build_market_layout(self, self._market_panel)
-        self._show_panel(self._market_panel, "VN100")
-        self._refresh_market_cache()
-        self._render_market_board(self._records.values())
+        self._show_list("market")
 
-    def _open_details(self):
-        if not self._selected_symbol:
-            return
-        if self._details_panel is None:
-            self._details_panel = self._scroll_panel()
-            build_details_layout(self, self._details_panel)
-        self._show_panel(self._details_panel, self._selected_symbol)
-        self._refresh_market_cache()
-        self._render_quote()
+    def _open_tracked_signals(self):
+        self._show_list("tracked")
+
+    def _show_list(self, mode):
+        if self._list_mode != mode:
+            self._selected_symbol = ""
+            self._selected_signal = None
+            self._list_mode = mode
+        if mode == "market":
+            self.tracked_panel.grid_remove()
+            self.market_panel.grid()
+        else:
+            self.market_panel.grid_remove()
+            self.tracked_panel.grid()
+        self.market_tab.configure(fg_color=self.ACCENT if mode == "market" else self.TEXT)
+        self.signal_tab.configure(fg_color=self.ACCENT if mode == "tracked" else self.TEXT)
+        self._render_signals()
 
     def _select_market(self, _event=None):
         selected = self.market_tree.selection()
-        if selected:
+        if selected and self._list_mode == "market":
             self._selected_symbol = selected[0]
             self._selected_signal = None
-            if self._panel_visible(self._details_panel):
-                self._render_quote()
-        return bool(selected)
+            self._render_quote()
 
     def _select_signal(self, _event=None):
         selected = self.signal_tree.selection()
         record = self._records.get(selected[0]) if selected else None
-        if record:
+        if record and self._list_mode == "tracked":
             self._selected_signal = record["id"]
             self._selected_symbol = record["symbol"]
-            if self._panel_visible(self._details_panel):
-                self._render_quote()
-        return bool(record)
+            self._render_quote()
 
     def _open_signal_details(self, event=None):
-        if (event is None or event.type != tk.EventType.ButtonPress or self.signal_tree.identify_row(event.y)) and self._select_signal():
-            self._open_details()
+        if event is None or event.type != tk.EventType.ButtonPress or self.signal_tree.identify_row(event.y):
+            self._select_signal()
 
     def _open_market_details(self, event=None):
-        if (event is None or event.type != tk.EventType.ButtonPress or self.market_tree.identify_row(event.y)) and self._select_market():
-            self._open_details()
+        if event is None or event.type != tk.EventType.ButtonPress or self.market_tree.identify_row(event.y):
+            self._select_market()
 
     def _render_quote(self):
         symbol = self._selected_symbol
+        if not symbol:
+            self.preview_title.configure(text="Preview")
+            self.preview_state.configure(text="")
+            self.preview_reason.configure(text="Chọn một mã")
+            self.preview_source.configure(text="")
+            sync_rows(self.preview_tree, {})
+            return
+
         record = self._records.get(self._selected_signal)
         if record is None:
             record = next((row for row in self._records.values()
                            if row["symbol"] == symbol and row["status"] != "CLOSED"), None)
         model = preview(symbol, viking_strategy(self.settings), self._status, self._market_cache, record)
-        self.panel_title.configure(text=symbol)
-        visible_price = record["last_price"] if record else model["price"]
-        change = simulation_return_pct(record) if record else model["change"]
-        color = self.ACCENT if (change or 0) > 0 else "#A23434" if (change or 0) < 0 else self.MUTED
-        self.quote_label.configure(text=f"{money(visible_price)} đ" if visible_price else "--")
-        change_text = f"{change:+.2f}%" if change is not None else ""
-        self.change_label.configure(text=f"P/L {change_text}" if record and change_text else change_text,
-                                    text_color=color)
-        for key, label in self.quote_metrics.items():
-            value = model.get(key)
-            label.configure(text=f"{int(value):,}" if key == "volume" and number(value) is not None else money(value))
         p = model["params"]
-        source = f"{model['source']} · {model['phase']}"
+        stamp = timestamp_value(record["observed_at"] if record else model["observed_at"])
+        local = datetime.fromtimestamp(stamp, VN_TZ) if stamp else None
+        data_source = ("Dữ liệu trong phiên" if model["live"] else "Dữ liệu cuối phiên"
+                       if model["phase"] in {"Đóng cửa", "Cuối tuần", "Ngày nghỉ"} else "Giá/nến lưu")
+        if not record and not model["price"]:
+            data_source = "Chờ dữ liệu DNSE"
+        source = f"{data_source} · {local:%d/%m %H:%M}" if local else data_source
+
+        state = "Chờ vào"
         if record:
-            price_at = datetime.fromtimestamp(record["observed_at"], VN_TZ).strftime("%d/%m %H:%M")
-            source = f"Giá ghi lúc {price_at} · #{record['id'][:8]}"
             if record["status"] == "CLOSED":
-                source += f" · {CLOSE_LABELS.get(record.get('close_reason'), 'EXIT tay')}"
-            elif record["last_exit"]:
-                stage = "DYNAMIC" if record["last_exit"] == "DYN" else record["last_exit"]
-                source += f" · Báo thoát {stage}"
+                state = "Đã kết thúc"
+                reason = CLOSE_LABELS.get(record.get("close_reason"), "EXIT tay")
+            else:
+                state = "Đang theo dõi thoát"
+                last_exit = record["last_exit"]
+                label = "DYNAMIC" if last_exit == "DYN" else last_exit
+                reason = f"Mốc mới nhất · {label}" if label else "Đang xét SL và EMA E"
+        elif model["entry_ready"]:
+            state = "Đủ điều kiện"
+            reason = f"Giá tín hiệu {money(model['price'])} đ" + ("" if self._scan_enabled else " · BOT OFF")
+        elif not model["decision_fresh"]:
+            reason = "Chờ cập nhật điều kiện vào" if model["live"] else "Chờ dữ liệu trong phiên"
+        elif p.buy_window_enabled and local and local.strftime("%H:%M") < p.buy_window_start:
+            waiting_cross = model["cross_details"].get("state") in {"WAIT_CROSS", "BELOW"}
+            reason = f"Chưa tới {p.buy_window_start}" + (" · Chờ giao cắt lên" if waiting_cross else "")
+        elif model["preview"] == "CHỜ ENTRY":
+            reason = model["cross"] if model["cross_details"].get("state") != "SESSION_ACTIVE" else "Chờ đủ điều kiện vào"
+        else:
+            reason = self._preview_text(model["preview"])
+
+        self.preview_title.configure(text=f"Preview · {symbol}")
+        self.preview_state.configure(text=state)
+        self.preview_reason.configure(text=reason)
         self.preview_source.configure(text=source)
-        scope = f"P2/VA · {p.buy_ema_cross_sessions} phiên" if p.buy_ema_cross_mode == "VA" else p.buy_ema_cross_mode
+
+        volume = self._status.get("signal_volume") or {}
+        delta = self._candidate_volume().get(symbol)
+        bars = (self._market_cache.get("symbols") or {}).get(symbol, [])
+        averages = volume_averages(symbol, volume, bars)
+        threshold = volume.get("threshold_pct", model["settings"].viking_signal["volume_pct"])
+        filter_result = f"{delta:+.1f}% · Qua ngưỡng ±{threshold:g}%" if delta is not None else "Chưa xác nhận qua lọc"
+        if averages:
+            filter_result = f"{averages[0]:,.0f} → {averages[1]:,.0f} cp/phiên · {delta:+.1f}%"
         cross_at = timestamp_value(model["cross_details"].get("cross_at"))
         cross = model["cross"]
         if cross_at:
             cross += f" · {datetime.fromtimestamp(cross_at, VN_TZ):%d/%m %H:%M}"
-        entry_window = f"từ {p.buy_window_start}" if p.buy_window_enabled else "cả phiên"
-        self.preview_labels["entry"].configure(text=(f"{self._preview_text(model['preview'])}\n{cross}\n"
-                                                       f"{scope} · {entry_window}"))
-        atr = f"{model['atr_pct']:.2f}%" if number(model["atr_pct"]) is not None else "--"
-        self.preview_labels["indicators"].configure(text=(f"EMA vào {p.buy_ema_fast}/{p.buy_ema_slow}   {model['buy_ema']}\n"
-            f"EMA E {p.sell_ema_fast}/{p.sell_ema_slow}   {model['sell_ema']}\nRSI {p.rsi_period}   {model['rsi']}\nATR14   {atr}"))
-        confirmation = model["confirmation"]
-        confirm = (f"{confirmation.get('minutes_held', 0):g}/{p.buy_confirmation_minutes} phút"
-                   if p.buy_confirmation_enabled else "Tắt")
-        self.preview_labels["whipsaw"].configure(text=(f"WHIPSAW {model['whipsaw']} · {p.whipsaw_x} phiên\n"
-            f"Lọc WHIPSAW   {'Bật' if p.whipsaw_enabled else 'Tắt'}\nXác nhận vào   {confirm}\n"
-            f"RSI vào {'bật' if p.buy_signal_use_rsi else 'tắt'} · thoát {'bật' if p.sell_signal_use_rsi else 'tắt'}"))
-        modes = model["settings"].bot_em_modes
-        reference = "Giá vào" if model["tracked"] else "Theo giá đang xem"
-        exit_lines = [f"{reference}: {money(model['entry_price'])}"]
-        if model["settings"].bot_sl_enabled:
-            exit_lines.append(f"SL {model['sl_pct']:g}%: {money(model['sl'])}")
-        if "IND_EXIT" in modes:
-            exit_lines.append(f"E tự động khi EMA {p.sell_ema_fast} < EMA {p.sell_ema_slow}")
-        if record and record["status"] != "CLOSED":
-            exit_lines.append("EXIT tay dùng giá đã ghi gần nhất.")
-        if "TP" in modes:
-            exit_lines.append(f"TP +{p.take_profit_pct:g}%: {money(model['tp'])}")
-        if "NORMAL" in modes:
-            stage = "ARM" if model["mfe"] + 1e-9 >= p.normal_arm_pct else "DYNAMIC"
-            exit_lines.extend([f"ARM +{p.normal_arm_pct:g}%: {money(model['arm_price'])}",
-                               f"{stage}: {money(model['protect'])} · MFE {model['mfe']:.2f}%"])
-        self.preview_labels["exit"].configure(text="\n".join(exit_lines))
+        entry_window = f"Xét từ {p.buy_window_start}" if p.buy_window_enabled else "Xét cả phiên"
+        if local and model["live"]:
+            entry_window = f"{local:%H:%M} · {entry_window}"
+        if p.buy_ema_cross_mode == "VA":
+            cross += f" · P2/VA {p.buy_ema_cross_sessions} phiên"
+        items = {"volume_filter": ("Lọc KL", filter_result), "window": ("Giờ vào", entry_window),
+                 "buy_ema": ("EMA vào", f"{p.buy_ema_fast}/{p.buy_ema_slow} · {model['buy_ema']}"),
+                 "cross": ("Giao cắt", cross),
+                 "rsi": ("RSI", f"{p.rsi_period} · {model['rsi']} · {'Bật' if p.buy_signal_use_rsi else 'Tắt'} lọc vào")}
+        if record:
+            items = {**self._exit_preview_rows(model, record), **items}
+        else:
+            items["price"] = ("Giá đang xem", money(model["price"]))
+            items["sell_ema"] = ("EMA E", f"{p.sell_ema_fast}/{p.sell_ema_slow} · {model['sell_ema']}")
+        items["whipsaw"] = ("WHIPSAW", f"{model['whipsaw']} · {p.whipsaw_x} phiên · {'Bật' if p.whipsaw_enabled else 'Tắt'} lọc")
+        items["atr"] = ("ATR14", f"{model['atr_pct']:.2f}%" if number(model["atr_pct"]) is not None else "—")
+        items["confirm"] = ("Xác nhận vào", (f"{model['confirmation'].get('minutes_held', 0):g}/{p.buy_confirmation_minutes} phút"
+                                            if p.buy_confirmation_enabled else "Tắt"))
+        for key, label in (("reference", "Tham chiếu"), ("ceiling", "Trần"), ("floor", "Sàn"),
+                           ("high", "Cao nhất"), ("low", "Thấp nhất")):
+            items[key] = (label, money(model[key]))
+        quantity = number(model["volume"])
+        items["day_volume"] = ("KL trong phiên", f"{quantity:,.0f}" if quantity is not None else "—")
+        sync_rows(self.preview_tree, {key: (values, ()) for key, values in items.items()})
+
+    @staticmethod
+    def _exit_preview_rows(model, record):
+        p, settings = model["params"], model["settings"]
+        archived = record["status"] == "CLOSED"
+        change = simulation_return_pct(record)
+        pnl = f"P/L {change:+.2f}%" if change is not None else "—"
+        direction = "Vào → Ra" if archived else "Vào → Hiện tại"
+        rows = {"prices": (direction, f"{money(record['entry_price'])} → {money(record['last_price'])} đ · {pnl}")}
+        if settings.bot_sl_enabled:
+            level = model["watch_sl"] or model["sl"]
+            rows["sl"] = ("SL", f"−{abs(model['sl_pct']):g}% · {money(level)} đ")
+        if "IND_EXIT" in settings.bot_em_modes:
+            rows["sell_ema"] = ("E", f"EMA {p.sell_ema_fast}/{p.sell_ema_slow} · {model['sell_ema']} · Nhanh < chậm")
+        if "NORMAL" in settings.bot_em_modes:
+            reported = record.get("reported", {})
+            stage = model["protection_stage"]
+            dynamic = f"Mốc {money(model['watch_dynamic'])} đ" if model["watch_dynamic"] else "Chưa có mốc"
+            if stage == "ARM":
+                dynamic = "Đã bàn giao ARM"
+            if archived:
+                dynamic = "Đã kết thúc"
+            arm = f"Mốc {money(model['watch_arm'])} đ" if model["watch_arm"] else f"Tiếp quản ở {money(model['arm_price'])} đ"
+            if archived:
+                arm = "Đã kết thúc"
+            rows["dynamic"] = ("DYNAMIC", f"{dynamic} · {reported.get('DYN', 0)} lượt")
+            rows["arm"] = ("ARM", f"{arm} · {reported.get('ARM', 0)} lượt")
+        if "TP" in settings.bot_em_modes:
+            rows["tp"] = ("TP", f"+{p.take_profit_pct:g}% · {money(model['tp'])} đ")
+        if not archived:
+            rows["manual"] = ("EXIT tay", f"Giá ghi gần nhất {money(record['last_price'])} đ")
+        return rows
 
     def _toggle_scan(self):
         enabled = not self.signal_store.read()["scan_enabled"]
@@ -461,14 +521,11 @@ class SignalApp(ctk.CTk):
     def _render_scan(self, enabled=None):
         if enabled is None:
             enabled = self.signal_store.read()["scan_enabled"]
+        self._scan_enabled = enabled
         label = "BOT ON" if enabled else "BOT OFF"
         if self.scan_button.cget("text") != label:
             self.scan_button.configure(text=label, fg_color=self.ACCENT if enabled else self.TEXT,
                                        hover_color="#184C3B" if enabled else "#384941")
-
-    def _scroll_panel(self):
-        return ctk.CTkScrollableFrame(self.panel_content, fg_color=self.SURFACE, corner_radius=0,
-                                      width=0, height=0)
 
     def _new_popup(self, title, geometry):
         from .windows import _window
@@ -483,27 +540,6 @@ class SignalApp(ctk.CTk):
     def _show_popup(window):
         window.deiconify()
         window.lift()
-
-    def _hide_panel(self, _event=None):
-        if self._active_panel is not None:
-            self._active_panel.pack_forget()
-            self._active_panel = None
-        self.inline_panel.grid_remove()
-        self.right.grid_rowconfigure(1, weight=1)
-        self.right.grid_rowconfigure(2, weight=0)
-        self.signal_tree.configure(height=6)
-
-    def _show_panel(self, panel, title):
-        if self._panel_visible(panel):
-            return
-        self._hide_panel()
-        self._active_panel = panel
-        self.panel_title.configure(text=title)
-        self.inline_panel.grid(row=2, column=0, sticky="nsew", pady=(6, 0))
-        self.right.grid_rowconfigure(1, weight=0)
-        self.right.grid_rowconfigure(2, weight=1)
-        self.signal_tree.configure(height=3)
-        panel.pack(fill="both", expand=True)
 
     def _open_signal_settings(self):
         if self._settings_window is not None:

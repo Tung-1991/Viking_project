@@ -37,14 +37,25 @@ SIGNAL_PROBE = textwrap.dedent('''
         app = VikingApp(account_id='PAPER', start_services=False)
         try:
             if os.getenv('VIKING_UI_GEOMETRY'): app.geometry(os.environ['VIKING_UI_GEOMETRY'])
-            app.update_idletasks()
+            app.deiconify(); app.update(); time.sleep(.25); app.update()
             assert app.title().startswith('VIKING')
             for attr in ('paper', 'execution', 'queue', 'strategy_planner', 'execute_button', 'rule_button', 'quantity'):
                 assert not hasattr(app, attr), attr
             assert app.signal_tree['columns'] == ('symbol', 'prices', 'pnl', 'status')
-            assert app._panel_visible(app._market_panel) and app._details_panel is None
+            assert app.market_panel.winfo_ismapped() and app.preview_frame.winfo_ismapped()
+            assert app.preview_frame.winfo_rootx() > app.market_tree.winfo_rootx()
             assert app.market_tree.get_children() == ('FPT', 'CTS')
             assert app.signal_store.read()['scan_enabled'] is False
+
+            def click_market(symbol):
+                app.market_tree.see(symbol)
+                app.update_idletasks()
+                x, y, width, height = app.market_tree.bbox(symbol, 'symbol')
+                point = {'x': x + width // 2, 'y': y + height // 2}
+                app.market_tree.event_generate('<ButtonPress-1>', **point)
+                app.market_tree.event_generate('<ButtonRelease-1>', **point)
+                app.update()
+
             app.signal_store.set_enabled(True)
             settings = config.AppSettings.from_dict({**app.settings.to_dict(), 'signal_mode':'REALTIME', 'bot_em_modes':['TP','IND_EXIT'],
                 'rule_parameters': {**app.settings.rule_parameters, 'buy_window_enabled':False, 'buy_confirmation_enabled':False,
@@ -55,7 +66,7 @@ SIGNAL_PROBE = textwrap.dedent('''
                 now=datetime(2026,11,11,14,5,tzinfo=VN_TZ).timestamp())
             for symbol, price in (('VPB',22.3),('MSN',70.5),('VIX',16.25),('IDC',40.1)):
                 step(desk, symbol=symbol, price=price)
-            app._render_signals()
+            app._open_tracked_signals()
             keys = app.signal_tree.get_children()
             assert len(keys) == 4
             app.signal_tree.selection_set(keys[:2])
@@ -93,7 +104,7 @@ SIGNAL_PROBE = textwrap.dedent('''
             app._connection_window.withdraw()
             assert {'preview', 'buy_ema', 'sell_ema', 'rsi', 'whipsaw'}.issubset(app.market_tree['columns'])
             assert app.market_tree.winfo_toplevel() is app
-            assert app._panel_visible(app._market_panel)
+            assert app.market_panel.winfo_ismapped()
             app._render_signals()
             assert {'FPT','CTS'}.issubset(app.market_tree.get_children())
             assert app.market_tree.set('FPT', 'rank') == '1'
@@ -111,6 +122,39 @@ SIGNAL_PROBE = textwrap.dedent('''
             desk.settings = viking_strategy(desk.settings)
             closed_bars = [dict(time=f'2026-10-{day:02}', close=10, high=10.1, low=9.9, closed=True)
                            for day in range(1, 16)]
+            base_volume = {'candidates': {'FPT': 25, 'CTS': -20}}
+            now = time.time()
+            screening_days = [(datetime.now(VN_TZ) - timedelta(days=i)).date().isoformat() for i in (4, 3, 2, 1)]
+            app._market_cache['symbols'] = {'GAS': [dict(time=day, close=10, volume=qty, closed=True)
+                          for day, qty in zip(screening_days, (100000, 100000, 125000, 125000))]}
+            ready_marks = {'buy_ema_fast': 10.1, 'buy_ema_slow': 10, 'sell_ema_fast': 10.1, 'sell_ema_slow': 10,
+                           'rsi': 55, 'rsi_previous': 50}
+            status = {'market_status': 'CLOSED', 'signal_volume': {'candidates': {'FPT': 25, 'CTS': -20, 'GAS': 25},
+                'dates': screening_days, 'sessions_per_group': 2, 'threshold_pct': 20},
+                'ticks': {'GAS': {'symbol': 'GAS', 'price': 10, 'timestamp': now}}, 'decisions': {}}
+            app.bridge.status_store.write(status)
+            app._status = status
+            app._render_signals()
+            click_market('GAS')
+            assert app.preview_title.cget('text') == 'Preview · GAS'
+            assert app.preview_state.cget('text') == 'Chờ vào'
+            assert 'Dữ liệu cuối phiên' in app.preview_source.cget('text')
+            assert '100,000 → 125,000' in app.preview_tree.set('volume_filter', 'detail')
+            app.signal_store.set_enabled(False)
+            status.update(market_status='OPEN', heartbeat_at=now, daemon_status='RUNNING', bot_enabled=False)
+            status['decisions']['GAS'] = {'symbol': 'GAS', 'action': 'BUY', 'reason': 'BUY_SIGNAL',
+                'details': {'updated_at': now, 'execution_mode': 'PAPER', 'indicators': ready_marks,
+                            'ema_cross': {'state': 'SESSION_ACTIVE', 'valid': True, 'ready': True, 'cross_at': now}}}
+            app.bridge.status_store.write(status)
+            app._render_signals()
+            assert app.preview_state.cget('text') == 'Đủ điều kiện'
+            assert '10,000 đ · BOT OFF' in app.preview_reason.cget('text')
+            assert 'Giao cắt hợp lệ' in app.preview_tree.set('cross', 'detail')
+            assert app.market_tree.selection() == ('GAS',) and app.market_panel.winfo_ismapped()
+            app.signal_store.set_enabled(True)
+            app._status = {'signal_volume': base_volume}
+            app.bridge.status_store.write(app._status)
+
             def observe_gas(price):
                 step(desk, symbol='GAS', price=price, cross_id='VN100-GAS', closed_bars=closed_bars)
                 app._render_signals()
@@ -126,6 +170,11 @@ SIGNAL_PROBE = textwrap.dedent('''
             observe_gas(10.45)
             assert app.market_tree.set('GAS', 'dynamic') == '—'
             assert app.market_tree.set('GAS', 'arm') == '10,170'
+            assert app.preview_state.cget('text') == 'Đang theo dõi thoát'
+            assert '10,170' in app.preview_tree.set('arm', 'detail')
+            assert 'Đã bàn giao ARM' in app.preview_tree.set('dynamic', 'detail')
+            assert '10,450' in app.preview_tree.set('manual', 'detail')
+            assert app.market_tree.selection() == ('GAS',) and app.market_panel.winfo_ismapped()
             app._open_history(); app.update_idletasks()
             dynamic = next(key for key in app.history_tree.get_children()
                            if app.history_tree.set(key, 'reason') == 'DYNAMIC · Lượt 1')
@@ -191,18 +240,14 @@ SIGNAL_PROBE = textwrap.dedent('''
             app.history_tree.selection_set(tracked['id'])
             app._open_history_details(); app.update_idletasks()
             assert app._selected_symbol == tracked['symbol']
-            assert app.preview_frame.winfo_toplevel() is app and app._panel_visible(app._details_panel)
-            assert not app._panel_visible(app._market_panel)
-            exit_text = app.preview_labels['exit'].cget('text')
-            assert 'Giá vào' in exit_text and 'SL' in exit_text and 'TP' in exit_text
-            assert app.change_label.cget('text') == 'P/L +6.00%'
-            assert set(app.preview_labels) == {'entry','indicators','whipsaw','exit'}
-            assert 'EMA vào' in app.preview_labels['indicators'].cget('text')
-            assert 'RSI' in app.preview_labels['indicators'].cget('text')
+            assert app.preview_frame.winfo_toplevel() is app and app.preview_frame.winfo_ismapped()
+            assert app.market_panel.winfo_ismapped()
+            assert app.preview_state.cget('text') == 'Đã kết thúc'
+            assert {'prices', 'sl', 'tp', 'buy_ema', 'rsi', 'whipsaw'}.issubset(app.preview_tree.get_children())
+            assert 'P/L +6.00%' in app.preview_tree.set('prices', 'detail')
             assert app.scan_button.cget('text') in {'BOT ON','BOT OFF'}
             assert [app.menu.entrycget(i,'label') for i in range(3)] == [
                 'Bật báo thoát','Tạm ngừng báo','Kết thúc mô phỏng']
-            app._hide_panel()
             saved = config.load_settings(app.account_id)
             saved.viking_signal.update(dynamic_retention_pct=65, protect_step_pct=3.1, arm_pct=5)
             config.save_settings(saved, app.account_id)
@@ -362,10 +407,10 @@ def test_signal_dashboard_controls_and_no_order_paths():
 def test_compact_window_keeps_preview_visible():
     insertion = textwrap.dedent('''
         app.deiconify(); app.update(); time.sleep(.2); app.update()
-        assert app._active_panel is None
-        assert not app.inline_panel.winfo_ismapped()
-        assert app.signal_tree.winfo_height() > 65
-        assert app.signal_tree.winfo_rooty()+app.signal_tree.winfo_height() <= app.winfo_rooty()+app.winfo_height()
+        assert app.market_tree.winfo_ismapped() and app.preview_tree.winfo_ismapped()
+        assert app.market_tree.winfo_height() > 65
+        assert app.preview_tree.winfo_rootx() > app.market_tree.winfo_rootx()
+        assert app.preview_tree.winfo_rooty()+app.preview_tree.winfo_height() <= app.winfo_rooty()+app.winfo_height()
         app._open_connections(); app.update_idletasks()
     ''').strip()
     marker = next(line for line in SIGNAL_PROBE.splitlines() if line.strip() == 'app._open_connections(); app.update_idletasks()')
@@ -373,6 +418,6 @@ def test_compact_window_keeps_preview_visible():
     script = SIGNAL_PROBE.replace(marker, textwrap.indent(insertion, indentation))
     root = Path(__file__).resolve().parents[3]
     result = subprocess.run([sys.executable, '-c', script], cwd=root,
-        env={**os.environ, 'PYTHONIOENCODING':'utf-8', 'VIKING_UI_GEOMETRY':'560x350', 'VIKING_UI_IMAGE':''},
+        env={**os.environ, 'PYTHONIOENCODING':'utf-8', 'VIKING_UI_GEOMETRY':'640x440', 'VIKING_UI_IMAGE':''},
         capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
