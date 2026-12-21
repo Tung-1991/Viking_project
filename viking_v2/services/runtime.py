@@ -246,6 +246,7 @@ class RuntimeBridge:
         self.status_store = AtomicJSONStore(
             self.file("runtime_status.json"), default=RuntimeStatus.empty().to_dict
         )
+        self.volume_scan_request_store = AtomicJSONStore(self.root / "signal_volume_request.json", default={})
 
     def file(self, name: str) -> Path:
         from .account_layout import account_file
@@ -314,6 +315,16 @@ class RuntimeBridge:
 
     def write_status(self, status: RuntimeStatus) -> None:
         self.status_store.write(status.to_dict())
+
+    def read_volume_scan_request(self) -> int:
+        record = self.volume_scan_request_store.read()
+        value = record.get("id") if isinstance(record, dict) else None
+        return value if type(value) is int and value > 0 else 0
+
+    def request_volume_scan(self) -> int:
+        request = max(time.time_ns(), self.read_volume_scan_request() + 1)
+        self.volume_scan_request_store.write({"id": request})
+        return request
 
 
 class JsonLineFormatter(logging.Formatter):

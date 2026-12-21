@@ -8,6 +8,9 @@ from ..trading.market import VN_TZ, exchange_close_minute
 from .volume_scanner import VN100_AS_OF, VN100_SYMBOLS_BY_MARKET_CAP, evaluate_volume_change
 
 
+RETRY_SECONDS = 300
+
+
 def bar_session(bar):
     value = bar["time"]
     if isinstance(value, (float, int)):
@@ -38,43 +41,53 @@ class SignalVolumeFilter:
         self.results = SimpleQueue()
         self.stop = Event()
         self.thread = None
-        self.retry_at = 0.0
-        self.requested_key = None
+        self.retry_at = self.snapshot.get("retry_at", 0.0)
+        self.requested_key = self.snapshot.get("key")
+        self.completed_request = self.snapshot.get("completed_request", 0)
+        self.scanned = 0
+        self.scan_total = 0
 
-    def poll(self, dates, threshold, now):
+    def poll(self, dates, threshold, now, request=0, *, can_scan=True):
         key = [VN100_AS_OF, *dates]
-        if key != self.requested_key:
+        if dates and key != self.requested_key:
             self.requested_key = key
             self.retry_at = 0.0
         histories = {}
         try:
-            finished, checked, loaded = self.results.get_nowait()
+            finished, checked, loaded, accepted_request = self.results.get_nowait()
         except Empty:
             pass
         else:
             self.thread = None
             if finished == key and dates:
                 prior = self.snapshot.get("checked", {}) if self.snapshot.get("key") == key else {}
-                self.snapshot = {"key": key, "checked": {**prior, **checked}}
+                self.completed_request = max(self.completed_request, accepted_request)
+                self.retry_at = now + RETRY_SECONDS
+                self.snapshot = {"key": key, "checked": {**prior, **checked},
+                                 "retry_at": self.retry_at, "completed_request": self.completed_request}
                 self.store.write(self.snapshot)
                 histories = loaded
-                self.retry_at = now + 300
 
         checked = self.snapshot.get("checked", {}) if dates and self.snapshot.get("key") == key else {}
         candidates = {symbol: pct for symbol, pct in checked.items()
                       if pct is not None and abs(pct) >= threshold}
-        pending = [symbol for symbol in self.symbols if symbol not in checked]
-        if dates and pending and self.thread is None and now >= self.retry_at:
-            self.thread = Thread(target=self._scan, args=(key, dates, pending, threshold),
+        refresh = request > self.completed_request
+        pending = [symbol for symbol in self.symbols if refresh or symbol not in checked]
+        if can_scan and dates and pending and self.thread is None and now >= self.retry_at:
+            self.scanned, self.scan_total = 0, len(pending)
+            self.thread = Thread(target=self._scan, args=(key, dates, pending, threshold, request),
                                  name="viking-vn100-volume", daemon=True)
             self.thread.start()
         status = {"session": dates[-1] if dates else "", "checking": bool(self.thread),
-                  "checked": len(checked), "total": len(self.symbols), "candidates": candidates}
+                  "checked": len(checked), "total": len(self.symbols), "candidates": candidates,
+                  "scanned": self.scanned, "scan_total": self.scan_total,
+                  "refresh_pending": refresh, "completed_request": self.completed_request,
+                  "retry_at": self.retry_at if pending else 0}
         return status, {symbol: bars for symbol, bars in histories.items() if symbol in candidates}
 
-    def _scan(self, key, dates, pending, threshold):
+    def _scan(self, key, dates, pending, threshold, request):
         checked, histories = {}, {}
-        for symbol in pending:
+        for index, symbol in enumerate(pending, start=1):
             if self.stop.is_set():
                 return
             try:
@@ -85,10 +98,12 @@ class SignalVolumeFilter:
                 row, reason = evaluate_volume_change(symbol, [by_session[day] for day in dates], len(dates) // 2)
             except (KeyError, OSError, RuntimeError, ValueError, TypeError):
                 continue
+            finally:
+                self.scanned = index
             if row:
                 checked[symbol] = row.change_pct
                 if abs(row.change_pct) >= threshold:
                     histories[symbol] = bars
             elif reason == "ZERO_BASE":
                 checked[symbol] = None
-        self.results.put((key, checked, histories))
+        self.results.put((key, checked, histories, request))

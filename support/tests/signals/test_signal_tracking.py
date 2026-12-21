@@ -367,7 +367,7 @@ def test_signal_daemon_does_not_construct_financial_services(monkeypatch, tmp_pa
     for name in ("PaperBroker", "PortfolioContextBuilder", "TradeStateStore", "OrderQueue"):
         monkeypatch.setattr(daemon, name, forbidden)
     candidates = {"MSN": 20.0, "CTS": -21.0, "HDB": 24.0}
-    monkeypatch.setattr(SignalVolumeFilter, "poll", lambda *_: ({"candidates": candidates}, {}))
+    monkeypatch.setattr(SignalVolumeFilter, "poll", lambda *_, **_options: ({"candidates": candidates}, {}))
     store = SignalTrackingStore(tmp_path / "accounts" / "COLD_START")
     store.set_enabled(True)
     fake_desk = SimpleNamespace(settings=config.AppSettings.from_dict({"rule_parameters": {

@@ -81,6 +81,11 @@ SIGNAL_PROBE = textwrap.dedent('''
             app._history_window.withdraw()
             app._status['signal_volume'] = {'candidates': {'FPT': 25, 'CTS': -20}}
             app._open_market(); app.update_idletasks()
+            assert app.volume_scan_button.cget('text') == 'Quét'
+            assert 'Thiếu API Key/Secret' in app.volume_label.cget('text')
+            app.volume_scan_button.invoke(); app.update_idletasks()
+            assert app._connection_window is not None and app.bridge.read_volume_scan_request() == 0
+            app._connection_window.withdraw()
             assert {'preview', 'buy_ema', 'sell_ema', 'rsi', 'whipsaw'}.issubset(app.market_tree['columns'])
             assert app.market_tree.winfo_toplevel() is app
             assert app._panel_visible(app._market_panel)
@@ -88,6 +93,23 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert {'FPT','CTS'}.issubset(app.market_tree.get_children())
             assert app.market_tree.set('FPT', 'volume_change') == '+25.0%'
             assert app.market_tree.set('CTS', 'volume_change') == '-20.0%'
+            os.environ.update(DNSE_API_KEY='offline', DNSE_API_SECRET='offline')
+            app.signal_store.set_enabled(False)
+            app._status.update(daemon_status='RUNNING', heartbeat_at=time.time(), market_status='OPEN')
+            app._status['signal_volume'].update(session='2026-11-10', checked=100, total=100)
+            app._render_signals()
+            assert app.volume_scan_button.cget('text') == 'Quét lại'
+            app.volume_scan_button.invoke()
+            request = app.bridge.read_volume_scan_request()
+            assert request > 0
+            assert not app.signal_store.read()['scan_enabled']
+            assert app.volume_scan_button.cget('state') == 'disabled'
+            assert 'Đã yêu cầu quét lại' in app.volume_label.cget('text')
+            app._status['signal_volume'].update(completed_request=request)
+            app._render_signals()
+            assert app.volume_scan_button.cget('state') == 'normal'
+            os.environ.pop('DNSE_API_KEY')
+            os.environ.pop('DNSE_API_SECRET')
             tree_item = app.market_tree.item
             writes = []
             def track_write(iid, option=None, **kw):
@@ -121,12 +143,18 @@ SIGNAL_PROBE = textwrap.dedent('''
             app._open_signal_settings(); app.update()
             panel = app._settings_window
             assert panel.winfo_toplevel() is panel and panel.winfo_toplevel() is not app
-            controls = panel.winfo_children()
+            def descendants(widget):
+                for child in widget.winfo_children():
+                    yield child
+                    yield from descendants(child)
+            controls = list(descendants(panel))
             entries = [item for item in controls if isinstance(item, ctk.CTkEntry)]
             rsi = next(item for item in controls if isinstance(item, ctk.CTkCheckBox))
+            save = next(item for item in controls if isinstance(item, ctk.CTkButton) and item.cget('text') == 'Lưu tham số')
+            assert [item.get() for item in entries[-3:]] == ['65', '3.1', '5']
             assert rsi.get() == 0
             rsi.select()
-            for entry, value in zip(entries, ('15', '25', '4', '8', '13:45', '5')):
+            for entry, value in zip(entries, ('15', '25', '4', '8', '13:45', '5', '101', '3', '5.5'), strict=True):
                 entry.delete(0, 'end'); entry.insert(0, value)
             entries[0].focus_force(); app.update()
             entries[1].focus_force(); app.update()
@@ -137,10 +165,13 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert app._settings_window is panel and panel.winfo_viewable()
             assert entries[0].get() == '15'
             assert rsi.get() == 1
-            next(item for item in controls if isinstance(item, ctk.CTkButton)).invoke()
+            save.invoke()
+            assert panel.winfo_viewable() and config.load_settings(app.account_id).viking_signal['dynamic_retention_pct'] == 65
+            entries[6].delete(0, 'end'); entries[6].insert(0, '70')
+            save.invoke()
             assert config.load_settings(app.account_id).viking_signal == dict(
                 volume_sessions=15, volume_pct=25, ema_fast=4, ema_slow=8, buy_start='13:45', sl_pct=5,
-                buy_rsi_enabled=True, dynamic_retention_pct=65, protect_step_pct=3.1, arm_pct=5)
+                buy_rsi_enabled=True, dynamic_retention_pct=70, protect_step_pct=3, arm_pct=5.5)
             app._open_connections(); app.update_idletasks()
             app.update()
             connection = app._connection_window
@@ -214,6 +245,6 @@ def test_compact_window_keeps_preview_visible():
     script = SIGNAL_PROBE.replace(marker, textwrap.indent(insertion, indentation))
     root = Path(__file__).resolve().parents[3]
     result = subprocess.run([sys.executable, '-c', script], cwd=root,
-        env={**os.environ, 'PYTHONIOENCODING':'utf-8', 'VIKING_UI_GEOMETRY':'530x300', 'VIKING_UI_IMAGE':''},
+        env={**os.environ, 'PYTHONIOENCODING':'utf-8', 'VIKING_UI_GEOMETRY':'560x350', 'VIKING_UI_IMAGE':''},
         capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr

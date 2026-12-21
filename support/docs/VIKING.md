@@ -6,6 +6,9 @@ Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execu
 - Phase 1 dùng rổ VN100 lưu trong repo và chạy nền theo phiên HOSE đã đóng. So hai
   nhóm liền nhau, mặc định 20 phiên mỗi nhóm, chọn cả hai chiều từ ±20%. Mã thiếu
   dữ liệu trong một phiên của hai nhóm được thử lại, chưa được cấp BUY.
+  **Watchlist VN100** mở bảng kết quả và tiến độ. Daemon tự quét khi DNSE đủ lịch và nến.
+  **Quét lại** yêu cầu một lượt mới qua cùng worker, giữ kết quả hiện có trong lúc chờ.
+  Worker xử lý tuần tự và đợi 5 phút sau khi một lượt kết thúc trước khi gọi lại cùng nhóm phiên.
 - Phase 2 dùng EMA nến ngày cập nhật theo giá trong phiên và bằng chứng giao cắt
   P2/VA, mặc định 3/6 từ 14:00. RSI BUY mặc định tắt và có thể bật trong tham số.
   WHIPSAW và xác nhận bổ sung chỉ hiện để quan sát.
@@ -30,10 +33,11 @@ Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execu
   Daemon tiếp tục chạy sau khi đóng cửa sổ nếu BOT ON. Mở lại VIKING, chuyển BOT OFF rồi đóng cửa sổ
   để dừng daemon. Launcher cho mở UI trong khi daemon chạy và vẫn chặn cập nhật source khi daemon còn chạy.
 - Restart giữ trạng thái. Không nhập lệnh PAPER hay gửi lại thông báo giao dịch cũ.
-- Menu **Cài đặt → Tham số tín hiệu** chỉnh số phiên, ngưỡng volume, cặp EMA, giờ BUY, RSI BUY và SL.
+- Nút **Tham số** chỉnh **Lọc VN100**, **Điểm vào** và **Điểm thoát**. Điểm thoát có SL,
+  tỷ lệ giữ lãi DYNAMIC, bước lùi bảo vệ dùng chung và ngưỡng ARM.
   Khóa REAL vẫn cố định ở backend/API.
 - Bảng **Đang có** hiện Mã, Vào → Hiện tại, P/L giá và Trạng thái. P/L giá là phần trăm
-  thay đổi từ giá vào đến giá ghi nhận cuối, trước phí. **Xem → Lịch sử** hiện thời điểm chốt,
+  thay đổi từ giá vào đến giá ghi nhận cuối, trước phí. **Lịch sử** hiện thời điểm chốt,
   giá ra, P/L và lý do. Kết thúc thủ công dùng giá ghi nhận cuối.
   Watchlist VN100 có PREVIEW/EMA vào/EMA thoát/RSI/WHIPSAW. Nhấp đúp mã để xem giá, giao cắt, giờ mua,
   xác nhận, ATR và các mốc SL/TP/bảo vệ. Cả hai mở bên dưới bảng chính.

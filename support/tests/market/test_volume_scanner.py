@@ -176,6 +176,47 @@ def test_signal_screen_uses_two_closed_twenty_session_blocks_and_reuses_results(
         "UP": 20.0, "DOWN": -20.0, "FLAT": 19.0}
 
 
+def test_manual_vn100_refresh_reuses_cache_until_allowed_and_runs_once(tmp_path):
+    from types import SimpleNamespace
+    from viking_v2.services.signal_volume import RETRY_SECONDS, SignalVolumeFilter
+
+    dates = ("2026-11-09", "2026-11-10")
+    calls = []
+    latest = {"FPT": 125, "MBB": 100}
+
+    def load(symbol, **_kwargs):
+        calls.append(symbol)
+        return [dict(time=day, closed=True, volume=volume)
+                for day, volume in zip(dates, [100, latest[symbol]])]
+
+    path = tmp_path / "volume.json"
+    market = SimpleNamespace(get_daily_bars=load)
+    scanner = SignalVolumeFilter(path, market, symbols=("FPT", "MBB"))
+    assert not scanner.poll(dates, 20, 1000, can_scan=False)[0]["checking"]
+    assert not calls
+    assert scanner.poll(dates, 20, 1000)[0]["checking"]
+    scanner.thread.join(timeout=3)
+    assert scanner.poll(dates, 20, 1001)[0]["candidates"] == {"FPT": 25.0}
+
+    request = 1
+    scanner = SignalVolumeFilter(path, market, symbols=("FPT", "MBB"))
+    status, _ = scanner.poll(dates, 20, 1002, request)
+    assert status["refresh_pending"] and not status["checking"]
+    assert status["candidates"] == {"FPT": 25.0} and calls == ["FPT", "MBB"]
+    assert status["retry_at"] == 1001 + RETRY_SECONDS
+
+    latest.update(FPT=100, MBB=75)
+    next_scan = status["retry_at"]
+    assert scanner.poll(dates, 20, next_scan, request)[0]["checking"]
+    scanner.thread.join(timeout=3)
+    status, _ = scanner.poll(dates, 20, next_scan + 1, request)
+    assert status["candidates"] == {"MBB": -25.0}
+    assert status["completed_request"] == request and not status["refresh_pending"]
+    scanner = SignalVolumeFilter(path, market, symbols=("FPT", "MBB"))
+    assert not scanner.poll(dates, 20, next_scan + RETRY_SECONDS + 5, request)[0]["checking"]
+    assert calls == ["FPT", "MBB", "FPT", "MBB"]
+
+
 def test_export_writes_numeric_excel_to_exports_directory(tmp_path) -> None:
     row, _reason = evaluate_volume_change("FPT", _bars([100] * 5 + [125] * 5), 5)
     assert row is not None

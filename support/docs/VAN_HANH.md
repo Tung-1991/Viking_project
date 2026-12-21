@@ -1,17 +1,17 @@
 # VIKING — kênh tín hiệu
 
-Trong **Cài đặt → Kết nối**, nhập API Key/Secret DNSE, bot token và chat ID. Thêm bot vào group
+Trong **Kết nối**, nhập API Key/Secret DNSE, bot token và chat ID. Thêm bot vào group
 Telegram với quyền nhắn tin. Bật BOT ON để phát tín hiệu, kể cả sau khi đóng cửa sổ VIKING.
 Muốn dừng báo, mở lại VIKING và chuyển BOT OFF. Khi BOT OFF, mở cửa sổ để tiếp tục xem preview.
 
 THAM SỐ TÍN HIỆU có mặc định volume ±20%, so 20 phiên đã đóng gần nhất với 20 phiên
 liền trước. Mã qua bộ lọc được xét BUY theo giao cắt EMA 3/6 từ 14:00. Ô **Dùng RSI khi xét vào** mặc định bỏ chọn.
 Khi BOT ON và SL −4% hoặc EMA nhanh dưới EMA chậm đủ điều kiện, VIKING tự chốt giá ra và P/L
-trong **Xem → Lịch sử**. Chuột phải **Bật báo thoát** để nhận tin chốt và các lượt cảnh báo thoát từng phần.
+trong **Lịch sử**. Chuột phải **Bật báo thoát** để nhận tin chốt và các lượt cảnh báo thoát từng phần.
 DYNAMIC giữ 72% lãi đỉnh, lượt lặp cách giá báo trước 2,8%. ARM tiếp quản khi lãi đỉnh đạt +4,5%.
 Tạm ngừng báo chỉ dừng thông báo Telegram. P/L là phần trăm thay đổi so với giá vào, trước phí.
-Ctrl/Shift chọn nhiều mã. Nhấp đúp để xem chi tiết ngay bên dưới bảng. **Xem → Watchlist VN100**
-hiện VOL +/− và các chỉ báo ở cùng khu vực.
+Ctrl/Shift chọn nhiều mã. Nhấp đúp để xem chi tiết ngay bên dưới bảng. **Watchlist VN100**
+hiện VOL +/−, các chỉ báo và tiến độ quét tự động. Bấm **Quét lại** để yêu cầu quét trong nền.
 
 ---
 

@@ -11,7 +11,7 @@ def section(app, parent, title):
     frame = ctk.CTkFrame(parent, fg_color=app.SURFACE, corner_radius=0)
     header = ctk.CTkFrame(frame, fg_color="transparent")
     header.pack(fill="x", padx=12, pady=(6, 4))
-    app._label(header, title, 15, weight="bold").pack(side="left")
+    app._label(header, title, 17, weight="bold").pack(side="left")
     return frame, header
 
 
@@ -76,31 +76,30 @@ def build_layout(app):
 
     header = ctk.CTkFrame(main, fg_color="transparent")
     header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-    app._label(header, "VIKING", 20, weight="bold").pack(side="left", padx=(0, 14))
-    app.scan_button = app._button(header, "BOT OFF", app._toggle_scan, width=87, height=30,
+    status_bar = ctk.CTkFrame(header, fg_color="transparent")
+    status_bar.pack(fill="x")
+    app._label(status_bar, "VIKING", 23, weight="bold").pack(side="left", padx=(0, 14))
+    app.scan_button = app._button(status_bar, "BOT OFF", app._toggle_scan, width=100, height=34,
                                   fg_color=app.TEXT, hover_color="#384941")
     app.scan_button.pack(side="right", padx=(8, 0))
-    app.health_label = app._label(header, "Chờ dữ liệu", 11, app.MUTED, anchor="w")
+    app.health_label = app._label(status_bar, "Chờ dữ liệu", 13, app.MUTED, anchor="w")
     app.health_label.pack(side="left", fill="x", expand=True)
 
-    menubar = tk.Menu(app)
-    view = tk.Menu(menubar, tearoff=False)
-    view.add_command(label="Watchlist VN100", command=app._open_market)
-    view.add_command(label="Lịch sử", command=app._open_history)
-    menubar.add_cascade(label="Xem", menu=view)
-    settings = tk.Menu(menubar, tearoff=False)
-    settings.add_command(label="Kết nối", command=app._open_connections)
-    settings.add_command(label="Tham số tín hiệu", command=app._open_signal_settings)
-    menubar.add_cascade(label="Cài đặt", menu=settings)
-    app.configure(menu=menubar)
+    navigation = ctk.CTkFrame(header, fg_color="transparent")
+    navigation.pack(fill="x", pady=(7, 0))
+    for label, command, width in (("Watchlist VN100", app._open_market, 132), ("Lịch sử", app._open_history, 76),
+                                  ("Tham số", app._open_signal_settings, 80), ("Kết nối", app._open_connections, 80)):
+        ctk.CTkButton(navigation, text=label, command=command, width=width, height=31, corner_radius=0,
+                      font=("Segoe UI", 14), fg_color=app.SURFACE, hover_color=app.LINE,
+                      border_width=1, border_color=app.LINE, text_color=app.TEXT).pack(side="left", padx=(0, 6))
 
     scale = ctk.ScalingTracker.get_widget_scaling(app)
     style = ttk.Style(app)
     style.theme_use("clam")
     style.configure("VikingDesk.Treeview", background=app.SURFACE, fieldbackground=app.SURFACE,
-        foreground=app.TEXT, rowheight=round(27 * scale), font=("Segoe UI", -round(12 * scale)), borderwidth=0)
+        foreground=app.TEXT, rowheight=round(32 * scale), font=("Segoe UI", -round(14 * scale)), borderwidth=0)
     style.configure("VikingDesk.Treeview.Heading", background="#EDF0ED", foreground=app.TEXT,
-        font=("Segoe UI", -round(11 * scale), "bold"), padding=(5, round(6 * scale)), relief="flat")
+        font=("Segoe UI", -round(13 * scale), "bold"), padding=(5, round(7 * scale)), relief="flat")
     style.map("VikingDesk.Treeview", background=[("selected", "#DDECE4")], foreground=[("selected", app.TEXT)])
     for orientation in ("Horizontal", "Vertical"):
         style.configure(f"VikingDesk.{orientation}.TScrollbar", background="#DFE5DF", troughcolor=app.SURFACE,
@@ -109,7 +108,7 @@ def build_layout(app):
 
     signals = ctk.CTkFrame(main, fg_color=app.SURFACE, corner_radius=0)
     signals.grid(row=1, column=0, sticky="nsew")
-    app._label(signals, "Đang có", 13, weight="bold", anchor="w").pack(fill="x", padx=12)
+    app._label(signals, "Đang có", 15, weight="bold", anchor="w").pack(fill="x", padx=12)
     app.signal_tree = tree(app, signals, (("symbol", "Mã", 58), ("prices", "Vào → Hiện tại", 158),
         ("pnl", "P/L giá", 85), ("status", "Trạng thái", 115)), height=6)
     app.signal_tree.bind("<Button-3>", app._context_menu)
@@ -117,7 +116,8 @@ def build_layout(app):
     app.signal_tree.bind("<<TreeviewSelect>>", app._select_signal)
     app.signal_tree.bind("<Double-Button-1>", app._open_signal_details)
     app.signal_tree.bind("<Return>", app._open_signal_details)
-    app.menu = tk.Menu(app, tearoff=False, bg=app.SURFACE, fg=app.TEXT, activebackground="#DDECE4")
+    app.menu = tk.Menu(app, tearoff=False, font=("Segoe UI", -round(14 * scale)),
+                       bg=app.SURFACE, fg=app.TEXT, activebackground="#DDECE4")
     for label, action in (("Bật báo thoát", "FOLLOW"), ("Tạm ngừng báo", "PAUSE"), ("Kết thúc mô phỏng", "EXIT")):
         app.menu.add_command(label=label, command=lambda a=action: app._transition(a))
     app.menu.add_separator()
@@ -126,19 +126,19 @@ def build_layout(app):
     app.inline_panel = ctk.CTkFrame(main, fg_color=app.SURFACE, corner_radius=0)
     bar = ctk.CTkFrame(app.inline_panel, fg_color="transparent")
     bar.pack(fill="x", padx=10, pady=(3, 0))
-    app.panel_title = app._label(bar, "", 13, weight="bold")
+    app.panel_title = app._label(bar, "", 15, weight="bold")
     app.panel_title.pack(side="left")
     ctk.CTkButton(bar, text="Đóng", command=app._hide_panel, height=24, width=52, corner_radius=0,
-                  font=("Segoe UI", 11), fg_color=app.SURFACE, hover_color=app.LINE,
+                  font=("Segoe UI", 13), fg_color=app.SURFACE, hover_color=app.LINE,
                   text_color=app.MUTED).pack(side="right")
     app.panel_content = ctk.CTkFrame(app.inline_panel, fg_color="transparent")
     app.panel_content.pack(fill="both", expand=True)
 
     footer = ctk.CTkFrame(main, fg_color="transparent")
     footer.grid(row=3, column=0, sticky="ew")
-    app.notice_label = app._label(footer, "", 11, app.MUTED, height=21, anchor="w")
+    app.notice_label = app._label(footer, "", 12, app.MUTED, height=22, anchor="w")
     app.notice_label.pack(side="left")
-    app._label(footer, footer_text(git_revision()), 10, app.MUTED, height=21).pack(side="right")
+    app._label(footer, footer_text(git_revision()), 12, app.MUTED, height=22).pack(side="right")
     app._render_signals()
 
 
@@ -154,8 +154,12 @@ def build_history_layout(app, window):
 def build_market_layout(app, window):
     board = ctk.CTkFrame(window, fg_color=app.SURFACE, corner_radius=0)
     board.pack(fill="both", expand=True, padx=10, pady=8)
-    app.volume_label = app._label(board, "Chờ đủ nến ngày DNSE", 11, app.MUTED, anchor="w")
-    app.volume_label.pack(fill="x", padx=12)
+    controls = ctk.CTkFrame(board, fg_color="transparent")
+    controls.pack(fill="x", padx=12, pady=(0, 6))
+    app.volume_scan_button = app._button(controls, "Quét", app._request_volume_scan, width=110, height=32)
+    app.volume_scan_button.pack(side="right")
+    app.volume_label = app._label(controls, "Chờ đủ nến ngày DNSE", 13, app.MUTED, anchor="w", justify="left")
+    app.volume_label.pack(side="left", fill="x", expand=True, padx=(0, 8))
     app.market_tree = tree(app, board, (("symbol", "Mã", 60), ("price", "Giá", 86), ("change", "+/− %", 72),
         ("volume_change", "VOL +/−", 85), ("preview", "Điều kiện", 160), ("buy_ema", "EMA vào", 105),
         ("sell_ema", "EMA thoát", 105), ("rsi", "RSI", 105), ("whipsaw", "WHIPSAW", 80)), height=4)

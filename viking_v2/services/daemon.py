@@ -494,8 +494,10 @@ def _run_market_worker(account_id, bridge, logger, parent_closed, desktop_manage
                     last_vnindex_refresh = loop_started_at
                 dates = closed_sessions(vnindex_bars, now_market, working_dates, blocked_dates,
                                         2 * settings.viking_signal["volume_sessions"])
-                signal_volume, loaded_histories = volume_filter.poll(dates, settings.viking_signal["volume_pct"],
-                                                                     loop_started_at)
+                signal_volume, loaded_histories = volume_filter.poll(
+                    dates, settings.viking_signal["volume_pct"], loop_started_at,
+                    bridge.read_volume_scan_request(), can_scan=connected,
+                )
                 entry_symbols = set(signal_volume["candidates"])
                 symbols = list(dict.fromkeys([*signal_volume["candidates"], *signal_store.symbols()]))
                 # Track admission independently of daily volume changes so a repeated cross keeps its ID.

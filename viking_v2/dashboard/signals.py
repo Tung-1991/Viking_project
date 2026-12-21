@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import datetime
 import os
 import json
+import math
 import subprocess
 import sys
 import time
@@ -62,11 +63,12 @@ class SignalApp(ctk.CTk):
         self._status = {}
         self._market_cache = {}
         self._cache_mtime = None
+        self._volume_refresh = 0
         self._selected_signal = None
         self._selected_symbol = ""
         self.title(window_title("Mô phỏng tín hiệu"))
-        self.geometry(initial_geometry(self, 660, 550))
-        self.minsize(530, 300)
+        self.geometry(initial_geometry(self, 960, 650))
+        self.minsize(560, 350)
         self.configure(fg_color=self.BG)
         manage_window_display(self)
         self._build_signal_layout()
@@ -82,7 +84,7 @@ class SignalApp(ctk.CTk):
     def _button(self, parent, text, command, *, height=34, fg_color=None, hover_color="#184C3B", **kwargs):
         return ctk.CTkButton(parent, text=text, command=command, fg_color=fg_color or self.ACCENT,
                             hover_color=hover_color, text_color="#FFFFFF", height=height, corner_radius=0,
-                            font=("Segoe UI", 12, "bold"), **kwargs)
+                            font=("Segoe UI", 14, "bold"), **kwargs)
 
     def _build_signal_layout(self):
         from .signal_panels import build_layout
@@ -187,11 +189,59 @@ class SignalApp(ctk.CTk):
             tag = "BUY" if model["decision_fresh"] and model["preview"].startswith("ĐẠT BUY") else "cached" if not model["live"] else ""
             rows[symbol] = values, (tag,) if tag else ()
         sync_rows(self.market_tree, rows)
+        self._render_volume_status(len(candidates))
+
+    @staticmethod
+    def _dnse_keys_ready():
+        return bool(os.getenv("DNSE_API_KEY", "").strip() and os.getenv("DNSE_API_SECRET", "").strip())
+
+    def _request_volume_scan(self):
+        if not self._dnse_keys_ready():
+            self._open_connections()
+            return
+        try:
+            self._volume_refresh = self.bridge.request_volume_scan()
+        except OSError:
+            self.logger.warning("Could not request VN100 scan")
+            self.volume_label.configure(text="Không gửi được yêu cầu quét VN100. Thử lại sau.")
+            return
+        self._render_volume_status(len(self._candidate_volume()))
+
+    def _render_volume_status(self, matched):
         volume = self._status.get("signal_volume") or {}
+        now = time.time()
+        ready = self._dnse_keys_ready()
+        running = bool(volume.get("checking"))
+        pending = volume.get("refresh_pending") or self._volume_refresh > volume.get("completed_request", 0)
+        checked, total = volume.get("checked", 0), volume.get("total", 100)
+        countdown = max(0, math.ceil(volume.get("retry_at", 0) - now))
+        if not ready:
+            progress = "Thiếu API Key/Secret DNSE. Mở Kết nối để nhập."
+        elif running:
+            progress = f"Đang quét {volume.get('scanned', 0)}/{volume.get('scan_total', total)} mã"
+        elif not self._daemon_healthy(self._status, now):
+            progress = "Chờ bộ quét kết nối DNSE"
+        elif self._status.get("market_status") in {"CALENDAR_LOADING", "CALENDAR_UNKNOWN"}:
+            progress = "Chờ lịch phiên DNSE"
+        elif not volume.get("session"):
+            progress = "Chờ đủ nến ngày DNSE"
+        elif pending:
+            progress = f"Quét lại sau {countdown // 60}:{countdown % 60:02d}" if countdown else "Đã yêu cầu quét lại"
+        else:
+            progress = f"{matched} mã đạt · {checked}/{total} có dữ liệu"
+            if checked < total and countdown:
+                progress += f" · thử lại mã thiếu sau {countdown // 60}:{countdown % 60:02d}"
         params = self.settings.viking_signal
-        progress = (f"{len(candidates)} mã đạt · {volume.get('checked', 0)}/{volume.get('total', 100)} đã quét"
-                    if volume.get("session") else "Chờ nến ngày DNSE")
-        self.volume_label.configure(text=f"±{params['volume_pct']:g}% · {params['volume_sessions']} phiên mỗi nhóm   |   {progress}")
+        self.volume_label.configure(text=f"{progress}\n±{params['volume_pct']:g}% · {params['volume_sessions']} phiên mỗi nhóm")
+        label = "Quét"
+        if ready:
+            if running:
+                label = "Đang quét"
+            elif pending:
+                label = "Đã yêu cầu"
+            elif checked:
+                label = "Quét lại"
+        self.volume_scan_button.configure(text=label, state="disabled" if ready and (running or pending) else "normal")
 
     def _panel_visible(self, panel):
         return panel is not None and self._active_panel is panel
@@ -357,26 +407,62 @@ class SignalApp(ctk.CTk):
         if self._settings_window is not None:
             self._show_popup(self._settings_window)
             return
-        top = self._settings_window = self._new_popup("Tham số", "405x360")
-        top.grid_columnconfigure(1, weight=1)
+        top = self._settings_window = self._new_popup("Tham số tín hiệu", "720x430")
+        top.minsize(560, 300)
+        top.grid_rowconfigure(0, weight=1)
         values = load_settings(self.account_id).viking_signal
+        form = ctk.CTkScrollableFrame(top, fg_color=self.SURFACE, corner_radius=0, width=0, height=0,
+                                      scrollbar_button_color=self.LINE)
+        form.grid(row=0, column=0, sticky="nsew", padx=(16, 8), pady=(12, 0))
+        form.grid_columnconfigure((0, 1), weight=1, uniform="parameter_group")
         fields = {}
-        for row, (key, label) in enumerate((
-            ("volume_sessions", "Số phiên mỗi nhóm volume"), ("volume_pct", "Ngưỡng tăng/giảm volume (%)"),
-            ("ema_fast", "EMA nhanh"), ("ema_slow", "EMA chậm"),
-            ("buy_start", "Giờ bắt đầu xét vào"), ("sl_pct", "Cắt lỗ từ giá vào (%)"),
-        )):
-            self._label(top, label, 12).grid(row=row, column=0, sticky="w", padx=16, pady=5)
-            field = fields[key] = ctk.CTkEntry(top, width=100, corner_radius=0, border_width=1,
-                                               border_color=self.LINE)
-            field.insert(0, str(values[key]))
-            field.grid(row=row, column=1, sticky="ew", padx=(0, 16), pady=5)
+
+        def group(title, row, column, items, *, rowspan=1):
+            pane = ctk.CTkFrame(form, fg_color="transparent")
+            pane.grid(row=row, column=column, rowspan=rowspan, sticky="new", padx=(0, 16), pady=(0, 14))
+            pane.grid_columnconfigure(0, weight=1)
+            self._label(pane, title, 17, weight="bold", anchor="w").grid(row=0, columnspan=3, sticky="ew")
+            ctk.CTkFrame(pane, fg_color=self.LINE, height=1, corner_radius=0).grid(
+                row=1, columnspan=3, sticky="ew", pady=(3, 5))
+            for index, (key, label, unit) in enumerate(items, start=2):
+                self._label(pane, label, 14).grid(row=index, column=0, sticky="w", pady=3)
+                field = fields[key] = ctk.CTkEntry(pane, width=76, height=30, corner_radius=0,
+                                                  border_width=1, border_color=self.LINE, font=("Segoe UI", 14))
+                field.insert(0, str(values[key]).removesuffix(".0"))
+                field.grid(row=index, column=1, padx=(8, 6), pady=3)
+                self._label(pane, unit, 12, self.MUTED, width=56, anchor="w").grid(row=index, column=2, sticky="w")
+            return pane
+
+        volume = group("Lọc VN100", 0, 0, (
+            ("volume_sessions", "Số phiên mỗi nhóm", "phiên"),
+            ("volume_pct", "Ngưỡng lệch volume", "%"),
+        ))
+        self._label(volume, "So hai nhóm phiên đã đóng, cả tăng và giảm.", 12, self.MUTED,
+                    anchor="w", justify="left", wraplength=265).grid(
+            row=4, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        entry = group("Điểm vào", 1, 0, (
+            ("ema_fast", "EMA nhanh", "phiên"),
+            ("ema_slow", "EMA chậm", "phiên"),
+            ("buy_start", "Xét vào từ", "HH:MM"),
+        ))
         buy_rsi = tk.BooleanVar(master=top, value=values["buy_rsi_enabled"])
-        ctk.CTkCheckBox(top, text="Dùng RSI khi xét vào", variable=buy_rsi, text_color=self.TEXT,
-                       fg_color=self.ACCENT, hover_color=self.ACCENT, corner_radius=0).grid(
-            row=6, column=0, columnspan=2, sticky="w", padx=16, pady=5)
-        error = self._label(top, "", 11, "#B91C1C", wraplength=365)
-        error.grid(row=7, column=0, columnspan=2, padx=16)
+        ctk.CTkCheckBox(entry, text="Dùng RSI khi xét vào", variable=buy_rsi, text_color=self.TEXT,
+                       fg_color=self.ACCENT, hover_color=self.ACCENT, corner_radius=0, font=("Segoe UI", 14)).grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(7, 0))
+        protection = group("Điểm thoát", 0, 1, (
+            ("sl_pct", "SL từ giá vào", "% giảm"),
+            ("dynamic_retention_pct", "DYNAMIC giữ lãi đỉnh", "%"),
+            ("protect_step_pct", "Bước lùi bảo vệ", "%"),
+            ("arm_pct", "ARM tiếp quản từ", "% lãi"),
+        ), rowspan=2)
+        self._label(protection, "SL hoặc EMA chốt mô phỏng.\nDYNAMIC lùi theo % giá.\nARM lùi theo điểm % lãi.",
+                    12, self.MUTED, anchor="w", justify="left", wraplength=265).grid(
+            row=6, column=0, columnspan=3, sticky="ew", pady=(7, 0))
+
+        footer = ctk.CTkFrame(top, fg_color=self.BG, corner_radius=0)
+        footer.grid(row=1, column=0, sticky="ew")
+        feedback = self._label(footer, "Điểm vào và thoát áp dụng cho tín hiệu mới.",
+                               12, self.MUTED, anchor="w", justify="left", wraplength=320)
 
         def save():
             try:
@@ -386,14 +472,15 @@ class SignalApp(ctk.CTk):
                 settings.viking_signal = asdict(parsed)
                 save_settings(settings, self.account_id)
             except (ValueError, OSError) as exc:
-                error.configure(text=str(exc))
+                feedback.configure(text=str(exc), text_color="#B91C1C")
                 return
             self.settings = settings
             top.destroy()
             self._settings_window = None
             self._render_signals()
 
-        self._button(top, "Lưu tham số", save).grid(row=8, column=0, columnspan=2, sticky="ew", padx=16, pady=7)
+        self._button(footer, "Lưu tham số", save, width=132).pack(side="right", padx=16, pady=10)
+        feedback.pack(side="left", fill="x", expand=True, padx=(16, 0))
         self._show_popup(top)
 
     def _open_connections(self):
@@ -504,9 +591,8 @@ class SignalApp(ctk.CTk):
         quotes = [timestamp_value(tick.get("received_at", tick.get("timestamp")))
                   for symbol, tick in (status.get("ticks") or {}).items()
                   if quote_is_fresh(tick, symbol, now=now)]
-        keys_ready = bool(os.getenv("DNSE_API_KEY") and os.getenv("DNSE_API_SECRET"))
-        if not keys_ready:
-            dnse_state = "Thiếu API key"
+        if not self._dnse_keys_ready():
+            dnse_state = "Thiếu API Key/Secret"
         elif not self._daemon_healthy(status, now) or phase in {"NOT_CONFIGURED", "OFFLINE"}:
             dnse_state = "Chờ kết nối"
         elif quotes:
