@@ -10,6 +10,7 @@ SIGNAL_PROBE = textwrap.dedent('''
     import os, socket, subprocess, tempfile, time
     from pathlib import Path
     from types import SimpleNamespace
+    from unittest.mock import patch
     import dotenv
     dotenv.load_dotenv = lambda *a, **k: False
     for key in list(os.environ):
@@ -20,7 +21,8 @@ SIGNAL_PROBE = textwrap.dedent('''
     import customtkinter as ctk
     from viking_v2 import config
     from viking_v2.rules.state import RuleStateStore
-    from viking_v2.services.signal_tracking import SignalEngine
+    from viking_v2.services.runtime import RuntimeBridge
+    from viking_v2.services.signal_tracking import SignalEngine, viking_strategy
     from support.tests.signals.test_signal_tracking import step
     from datetime import datetime, timedelta
     from viking_v2.rules.business import StaticRuleParameters, indicator_snapshot
@@ -31,6 +33,7 @@ SIGNAL_PROBE = textwrap.dedent('''
         config.ACCOUNTS_ROOT = config.RUNTIME_ROOT / 'accounts'
         config.ENV_PATH = config.RUNTIME_ROOT / '.env'
         from viking_v2.dashboard.window import VikingApp
+        RuntimeBridge('PAPER').status_store.write({'signal_volume': {'candidates': {'FPT': 25, 'CTS': -20}}})
         app = VikingApp(account_id='PAPER', start_services=False)
         try:
             if os.getenv('VIKING_UI_GEOMETRY'): app.geometry(os.environ['VIKING_UI_GEOMETRY'])
@@ -39,7 +42,9 @@ SIGNAL_PROBE = textwrap.dedent('''
             for attr in ('paper', 'execution', 'queue', 'strategy_planner', 'execute_button', 'rule_button', 'quantity'):
                 assert not hasattr(app, attr), attr
             assert app.signal_tree['columns'] == ('symbol', 'prices', 'pnl', 'status')
-            assert app._market_panel is None and app._details_panel is None
+            assert app._panel_visible(app._market_panel) and app._details_panel is None
+            assert app.market_tree.get_children() == ('FPT', 'CTS')
+            assert app.signal_store.read()['scan_enabled'] is False
             app.signal_store.set_enabled(True)
             settings = config.AppSettings.from_dict({**app.settings.to_dict(), 'signal_mode':'REALTIME', 'bot_em_modes':['TP','IND_EXIT'],
                 'rule_parameters': {**app.settings.rule_parameters, 'buy_window_enabled':False, 'buy_confirmation_enabled':False,
@@ -75,7 +80,7 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert len(app.history_tree.get_children()) == 2
             assert app.history_tree.winfo_toplevel() is app._history_window
             assert app.history_tree.set(tracked['id'], 'pnl') == '+6.00%'
-            assert app.history_tree.set(tracked['id'], 'reason') == 'EMA'
+            assert app.history_tree.set(tracked['id'], 'reason') == 'E · EMA'
             assert app.history_tree.set(second['id'], 'pnl') == '-5.00%'
             assert app.history_tree.set(second['id'], 'reason') == 'SL'
             app._history_window.withdraw()
@@ -91,20 +96,81 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert app._panel_visible(app._market_panel)
             app._render_signals()
             assert {'FPT','CTS'}.issubset(app.market_tree.get_children())
+            assert app.market_tree.set('FPT', 'rank') == '1'
+            assert app.market_tree.set('CTS', 'rank') == '2'
             assert app.market_tree.set('FPT', 'volume_change') == '+25.0%'
             assert app.market_tree.set('CTS', 'volume_change') == '-20.0%'
+            assert app.market_tree.set('FPT', 'dynamic') == '—'
+            app._change_market_sort()
+            app._change_market_sort()
+            assert app.market_tree.get_children()[:2] == ('CTS', 'FPT')
+            assert app.market_tree.set('CTS', 'rank') == '1'
+            app._change_market_sort()
+            assert app.market_tree.get_children()[:2] == ('FPT', 'CTS')
+
+            desk.settings = viking_strategy(desk.settings)
+            closed_bars = [dict(time=f'2026-10-{day:02}', close=10, high=10.1, low=9.9, closed=True)
+                           for day in range(1, 16)]
+            def observe_gas(price):
+                step(desk, symbol='GAS', price=price, cross_id='VN100-GAS', closed_bars=closed_bars)
+                app._render_signals()
+
+            observe_gas(10)
+            app.signal_store.transition([app.signal_store.open_for('GAS')['id']], 'FOLLOW', now=desk.now)
+            observe_gas(10.44)
+            assert app.market_tree.set('GAS', 'sl') == '9,600'
+            assert app.market_tree.set('GAS', 'dynamic') == '10,317'
+            assert app.market_tree.set('GAS', 'arm') == '—'
+            observe_gas(10.315)
+            assert app.market_tree.set('GAS', 'dynamic') == '10,026'
+            observe_gas(10.45)
+            assert app.market_tree.set('GAS', 'dynamic') == '—'
+            assert app.market_tree.set('GAS', 'arm') == '10,170'
+            app._open_history(); app.update_idletasks()
+            dynamic = next(key for key in app.history_tree.get_children()
+                           if app.history_tree.set(key, 'reason') == 'DYNAMIC · Lượt 1')
+            assert app.history_tree.set(dynamic, 'symbol') == 'GAS'
+            assert app.history_tree.set(dynamic, 'pnl') == '+3.15%'
+            app._history_window.withdraw()
+
+            from openpyxl import load_workbook
+            from viking_v2.dashboard import signals
+            export = Path(directory) / 'watchlist.xlsx'
+            signals.filedialog.asksaveasfilename = lambda **kw: str(export)
+            app._status['ticks'] = {'FPT': {'price': 120.3, 'reference': 120}}
+            app._render_signals()
+            app.market_export_button.invoke()
+            book = load_workbook(export)
+            try:
+                sheet = book['VN100']
+                headers, *exported = sheet.values
+                assert headers[:3] == ('STT', 'Mã CK', 'Giá')
+                assert [(row[0], row[1]) for row in exported] == list(enumerate(app.market_tree.get_children(), 1))
+                assert exported[0][:3] == (1, 'FPT', 120300)
+                assert abs(exported[0][3] - .0025) < 1e-9 and exported[0][4] == .25
+                assert sheet['D2'].number_format.startswith('+0.00%')
+                gas = next(row for row in exported if row[1] == 'GAS')
+                assert tuple(gas[headers.index(column)] for column in ('SL', 'DYNAMIC', 'ARM')) == (9600, None, 10170)
+            finally:
+                book.close()
             os.environ.update(DNSE_API_KEY='offline', DNSE_API_SECRET='offline')
             app.signal_store.set_enabled(False)
             app._status.update(daemon_status='RUNNING', heartbeat_at=time.time(), market_status='OPEN')
             app._status['signal_volume'].update(session='2026-11-10', checked=100, total=100)
             app._render_signals()
             assert app.volume_scan_button.cget('text') == 'Quét lại'
+            app.update_idletasks()
+            tree_bounds = (app.market_tree.winfo_y(), app.market_tree.winfo_height())
             app.volume_scan_button.invoke()
             request = app.bridge.read_volume_scan_request()
             assert request > 0
             assert not app.signal_store.read()['scan_enabled']
             assert app.volume_scan_button.cget('state') == 'disabled'
             assert 'Đã yêu cầu quét lại' in app.volume_label.cget('text')
+            app.market_telegram_feedback.configure(text='Đang gửi Watchlist VN100…')
+            app.update_idletasks()
+            assert (app.market_tree.winfo_y(), app.market_tree.winfo_height()) == tree_bounds
+            assert not app.market_tree.column('volume_change', 'stretch')
             app._status['signal_volume'].update(completed_request=request)
             app._render_signals()
             assert app.volume_scan_button.cget('state') == 'normal'
@@ -154,7 +220,8 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert [item.get() for item in entries[-3:]] == ['65', '3.1', '5']
             assert rsi.get() == 0
             rsi.select()
-            for entry, value in zip(entries, ('15', '25', '4', '8', '13:45', '5', '101', '3', '5.5'), strict=True):
+            assert not any(isinstance(item, ctk.CTkScrollableFrame) for item in controls)
+            for entry, value in zip(entries, ('15', '25', '4', '8', '13:45', '2', '7', '5', '101', '3', '5.5'), strict=True):
                 entry.delete(0, 'end'); entry.insert(0, value)
             entries[0].focus_force(); app.update()
             entries[1].focus_force(); app.update()
@@ -167,10 +234,11 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert rsi.get() == 1
             save.invoke()
             assert panel.winfo_viewable() and config.load_settings(app.account_id).viking_signal['dynamic_retention_pct'] == 65
-            entries[6].delete(0, 'end'); entries[6].insert(0, '70')
+            entries[8].delete(0, 'end'); entries[8].insert(0, '70')
             save.invoke()
             assert config.load_settings(app.account_id).viking_signal == dict(
-                volume_sessions=15, volume_pct=25, ema_fast=4, ema_slow=8, buy_start='13:45', sl_pct=5,
+                volume_sessions=15, volume_pct=25, ema_fast=4, ema_slow=8, e_ema_fast=2, e_ema_slow=7,
+                buy_start='13:45', sl_pct=5,
                 buy_rsi_enabled=True, dynamic_retention_pct=70, protect_step_pct=3, arm_pct=5.5)
             app._open_connections(); app.update_idletasks()
             app.update()
@@ -180,7 +248,67 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert not connection.winfo_viewable()
             app._open_connections(); app.update()
             assert connection.winfo_viewable()
+            from requests import HTTPError
+            from viking_v2.connections.telegram import TelegramClient
+            controls = list(descendants(connection))
+            send_test = next(item for item in controls if isinstance(item, ctk.CTkButton)
+                             and item.cget('text') == 'Gửi thử Telegram')
+            feedback = next(item for item in controls if isinstance(item, ctk.CTkLabel) and not item.cget('text'))
+            send_test.invoke()
+            assert 'Nhập bot token và chat ID' in feedback.cget('text')
+            token, chat = [item for item in controls if isinstance(item, ctk.CTkEntry)][-2:]
+            token.insert(0, 'offline-token')
+            chat.insert(0, '-12345')
+            delivered = []
+            def fake_send(client, destination, text):
+                delivered.append((client.token, destination, text))
+                return {'message_id': 1}
+
+            def reject(client, destination, text):
+                raise HTTPError(f'Bot {client.token}', response=SimpleNamespace(status_code=401))
+
+            def wait_for_send(button):
+                deadline = time.monotonic() + 3
+                while button.cget('state') == 'disabled' and time.monotonic() < deadline:
+                    app.update()
+                    time.sleep(.02)
+                assert button.cget('state') == 'normal'
+
+            signal_state = app.signal_store.read()
+            with patch.object(TelegramClient, 'send_message', fake_send):
+                send_test.invoke()
+                assert send_test.cget('state') == 'disabled'
+                wait_for_send(send_test)
+            assert delivered == [('offline-token', '-12345', 'VIKING · Tin nhắn kiểm tra Telegram.')]
+            assert feedback.cget('text') == 'Đã gửi tin thử lên Telegram.'
+            assert app.signal_store.read() == signal_state and not signal_state['scan_enabled']
+            assert not config.load_settings(app.account_id).telegram_chat_id
+            with patch.object(TelegramClient, 'send_message', reject):
+                send_test.invoke()
+                wait_for_send(send_test)
+            assert feedback.cget('text') == 'Telegram từ chối token bot.'
             connection.withdraw()
+            saved = config.load_settings(app.account_id)
+            saved.telegram_chat_id = '-98765'
+            config.save_settings(saved, app.account_id)
+            os.environ[saved.telegram_token_env] = 'offline-token'
+            try:
+                # Include only volume matches, even though the board also tracks open signals.
+                status = app.bridge.read_status()
+                status['signal_volume'] = {'session': '2026-11-10', 'total': 100, 'checked': 100,
+                    'candidates': {'FPT': 26, 'CTS': -30}, 'sessions_per_group': 20, 'threshold_pct': 20}
+                app.bridge.status_store.write(status)
+                app._status = status
+                app._open_market()
+                with patch.object(TelegramClient, 'send_message', fake_send):
+                    app.market_telegram_button.invoke()
+                    wait_for_send(app.market_telegram_button)
+                assert delivered[-1][:2] == ('offline-token', '-98765')
+                assert delivered[-1][2].splitlines()[-2:] == ['Tăng mạnh  FPT +26.0%', 'Giảm mạnh  CTS -30.0%']
+                assert 'GAS' not in delivered[-1][2]
+                assert app.market_telegram_feedback.cget('text') == 'Đã gửi Watchlist VN100 lên Telegram.'
+            finally:
+                os.environ.pop(saved.telegram_token_env)
             assert not (app.bridge.root / 'pending_orders.json').exists()
             assert not (app.bridge.root / 'paper_state.json').exists()
             if os.getenv('VIKING_UI_IMAGE'):

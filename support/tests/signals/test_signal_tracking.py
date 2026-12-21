@@ -141,9 +141,10 @@ def test_tp_keeps_tracking_and_ema_closes_the_simulation(desk):
     for _ in range(5):
         step(desk, price=10.5, sell=True)
     events = list(desk.store.read()["outbox"].values())
-    assert [e["kind"] for e in events].count("TP") == 1
+    assert [e["kind"] for e in events].count("TP") == 0
     assert [e["kind"] for e in events].count("E") == 1
     row = desk.store.records()[0]
+    assert [event["kind"] for event in row["protection_history"]] == ["TP"]
     assert row["status"] == "CLOSED" and row["reported"] == {"TP": 1, "E": 1}
     assert row["close_reason"] == "E" and row["last_price"] == 10.5
     assert row["metrics"]["indicator_exit_state"]["filled_episode"] == 0
@@ -241,9 +242,9 @@ def test_arm_reuses_formula_and_recovers_new_round_without_share_counts(desk):
     follow(desk)
     for price in (11, 11, 10.65, 10.6, 11.2, 10.8):
         step(desk, price=price)
-    events = [e for e in desk.store.read()["outbox"].values() if e["kind"] == "ARM"]
-    assert len(events) == 2 and all(e["pct"] == 35 for e in events)
     row = desk.store.records()[0]
+    assert [event["kind"] for event in row["protection_history"]] == ["ARM", "ARM"]
+    assert {event["kind"] for event in desk.store.read()["outbox"].values()} == {"BUY"}
     assert row["status"] == "FOLLOWING" and "quantity" not in row["metrics"]
 
 
@@ -355,6 +356,63 @@ def test_delivery_uses_reference_message_and_never_order_or_fill_language(desk):
     assert not deliver_signal(desk.store, Client(), "offline", now=desk.now)
     assert "VIKING · TÍN HIỆU THAM CHIẾU" in sent[0] and "BUY · VPB" in sent[0]
     assert all(word not in sent[0] for word in ("KHỚP", "PNL", "CANCELLED", " CP"))
+
+
+def test_weekly_watchlist_waits_for_scan_and_sends_once_per_monday(desk):
+    monday = datetime(2026, 11, 9, 8, 45, tzinfo=VN_TZ).timestamp()
+    volume = {"session": "2026-11-06", "checking": False, "checked": 100, "total": 100,
+              "sessions_per_group": 20, "threshold_pct": 20,
+              "candidates": {"FPT": 20, "CTS": -30}}
+    sent = []
+    client = SimpleNamespace(send_message=lambda chat, text: sent.append((chat, text)))
+    desk.store.queue_weekly_watchlist(volume, now=monday - 1)
+    desk.store.queue_weekly_watchlist({**volume, "checking": True}, now=monday)
+    desk.store.queue_weekly_watchlist({**volume, "checked": 0}, now=monday)
+    assert not desk.store.read()["outbox"]
+    desk.store.set_enabled(False)
+    desk.store.queue_weekly_watchlist(volume, now=monday)
+    assert not desk.store.read()["outbox"]
+    desk.store.set_enabled(True)
+    desk.store.queue_weekly_watchlist(volume, now=monday)
+    desk.store = SignalTrackingStore(desk.root)
+    desk.store.queue_weekly_watchlist(volume, now=monday + 60)
+    assert deliver_signal(desk.store, client, "offline", now=monday + 60)
+    assert not deliver_signal(desk.store, client, "offline", now=monday + 60)
+    assert len(sent) == 1 and sent[0][0] == "offline"
+    assert "Tăng mạnh  FPT +20.0%\nGiảm mạnh  CTS -30.0%" in sent[0][1]
+    assert "20 phiên mới / 20 phiên trước · ngưỡng ±20%" in sent[0][1]
+    desk.store.queue_weekly_watchlist(volume, now=monday + 86400)
+    assert len(desk.store.read()["outbox"]) == 1
+    desk.store.queue_weekly_watchlist({**volume, "candidates": {}}, now=monday + 7 * 86400)
+    assert deliver_signal(desk.store, client, "offline", now=monday + 7 * 86400)
+    assert "0 mã đạt" in sent[-1][1]
+
+
+def test_legacy_signal_preset_keeps_its_pair_until_e_is_configured_separately(desk):
+    desk.settings = config.AppSettings.from_dict({**desk.settings.to_dict(),
+        "viking_signal": {"ema_fast": 4, "ema_slow": 8}})
+    old = viking_strategy(desk.settings)
+    assert (old.rule_parameters["sell_ema_fast"], old.rule_parameters["sell_ema_slow"]) == (4, 8)
+
+    desk.settings.viking_signal.update(e_ema_fast=2, e_ema_slow=9)
+    desk.settings = viking_strategy(desk.settings)
+    assert (desk.settings.rule_parameters["buy_ema_fast"], desk.settings.rule_parameters["buy_ema_slow"]) == (4, 8)
+    assert (desk.settings.rule_parameters["sell_ema_fast"], desk.settings.rule_parameters["sell_ema_slow"]) == (2, 9)
+
+    def observe(symbol, sell):
+        context, tick = sample(desk, symbol=symbol, cross_id=f"cross-{symbol}", sell=sell)
+        context["indicator_snapshot"].update(buy_ema_fast_period=4, buy_ema_slow_period=8,
+                                              sell_ema_fast_period=2, sell_ema_slow_period=9)
+        desk.engine.process(context, desk.settings, tick, now=desk.now, working_dates=["2026-11-11"])
+        desk.now += 1
+
+    observe("VPB", False)
+    observe("FPT", False)
+    key = desk.store.open_for("FPT")["id"]
+    desk.store.transition([key], "EXIT", now=desk.now)
+    assert next(row for row in desk.store.records() if row["id"] == key)["close_reason"] == "MANUAL"
+    observe("VPB", True)
+    assert next(row for row in desk.store.records() if row["symbol"] == "VPB")["close_reason"] == "E"
 
 
 def test_signal_daemon_does_not_construct_financial_services(monkeypatch, tmp_path):
@@ -476,14 +534,14 @@ def test_viking_dynamic_alert_repeats_after_two_point_eight_percent_and_yields_t
     observe(10.44)
     first_price = 10.315
     observe(first_price)
-    assert len(desk.store.read()["outbox"]) == 1  # NEW only reports BUY.
+    assert len(desk.store.read()["outbox"]) == 1
     key = follow(desk)
     observe(first_price)
     row = desk.store.open_for("VPB")
     assert row["metrics"]["dynamic_trigger_price"] == pytest.approx(10 + (10.44 - 10) * .72)
     assert row["last_exit"] == "DYN"
-    assert deliver_signal(desk.store, client, "offline", now=desk.now)
-    assert "TÍN HIỆU THAM CHIẾU" in sent[-1] and "DYNAMIC · VPB" in sent[-1] and "LƯỢT 1" in sent[-1]
+    assert len(row["protection_history"]) == 1
+    assert not deliver_signal(desk.store, client, "offline", now=desk.now)
 
     desk.store = SignalTrackingStore(desk.root)
     desk.engine = SignalEngine(desk.store, RuleStateStore(desk.root / "signal_rules.json"))
@@ -498,25 +556,22 @@ def test_viking_dynamic_alert_repeats_after_two_point_eight_percent_and_yields_t
 
     desk.store.transition([key], "PAUSE", now=desk.now)
     observe(repeat_price)
-    assert desk.store.open_for("VPB")["reported"] == {"DYN": 1}
+    assert desk.store.open_for("VPB")["reported"] == {"DYN": 2}
     desk.store.transition([key], "FOLLOW", now=desk.now)
     observe(repeat_price)
-    raw = desk.store.read()
-    second_alert = next(event for event in raw["outbox"].values()
-                        if event["kind"] == "DYN" and event["occurrence"] == "2")
-    assert desk.store.eligible(second_alert, raw["signals"][key], desk.now)
 
     observe(10.45)
     row = desk.store.open_for("VPB")
     assert row["preview"]["exit"]["protection_stage"] == "ARM"
     assert row["metrics"]["normal_armed"]
-    assert not desk.store.eligible(second_alert, row, desk.now)
     observe(10.25)  # Below the old DYNAMIC floor, above the ARM floor.
     assert desk.store.open_for("VPB")["reported"] == {"DYN": 2}
     observe(10.17)
     assert desk.store.open_for("VPB")["reported"] == {"DYN": 2, "ARM": 1}
-    assert deliver_signal(desk.store, client, "offline", now=desk.now)
-    assert "ARM · VPB" in sent[-1] and "LƯỢT 1" in sent[-1]
+    assert [(event["kind"], event["occurrence"]) for event in desk.store.open_for("VPB")["protection_history"]] == [
+        ("DYN", "1"), ("DYN", "2"), ("ARM", "1")]
+    assert {event["kind"] for event in desk.store.read()["outbox"].values()} == {"BUY"}
+    assert len(sent) == 1
     assert not deliver_signal(desk.store, client, "offline", now=desk.now)
 
 

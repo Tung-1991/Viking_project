@@ -6,14 +6,18 @@ Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execu
 - Phase 1 dùng rổ VN100 lưu trong repo và chạy nền theo phiên HOSE đã đóng. So hai
   nhóm liền nhau, mặc định 20 phiên mỗi nhóm, chọn cả hai chiều từ ±20%. Mã thiếu
   dữ liệu trong một phiên của hai nhóm được thử lại, chưa được cấp BUY.
-  **Watchlist VN100** mở bảng kết quả và tiến độ. Daemon tự quét khi DNSE đủ lịch và nến.
+  **Watchlist VN100** mở sẵn bảng kết quả và tiến độ. Daemon tự quét khi DNSE đủ lịch và nến.
   **Quét lại** yêu cầu một lượt mới qua cùng worker, giữ kết quả hiện có trong lúc chờ.
   Worker xử lý tuần tự và đợi 5 phút sau khi một lượt kết thúc trước khi gọi lại cùng nhóm phiên.
+  Bảng mặc định xếp theo độ lệch volume tuyệt đối. Bấm tiêu đề **KL ±%** để đổi thứ tự theo dấu.
+  **Gửi Telegram** tóm tắt số mã tăng/giảm, tối đa bốn mã nổi bật mỗi chiều, phiên dữ liệu và số mã đã kiểm tra.
+  Khi BOT ON và Telegram bật, daemon gửi một bản mỗi thứ Hai từ 08:45 giờ Việt Nam, sau khi có kết quả quét.
 - Phase 2 dùng EMA nến ngày cập nhật theo giá trong phiên và bằng chứng giao cắt
   P2/VA, mặc định 3/6 từ 14:00. RSI BUY mặc định tắt và có thể bật trong tham số.
   WHIPSAW và xác nhận bổ sung chỉ hiện để quan sát.
-  Khi BOT ON, SL −4% hoặc EMA nhanh dưới EMA chậm tự kết thúc mô phỏng với giá quan sát tại thời điểm báo.
-  DYNAMIC / ARM cảnh báo thoát từng phần theo lượt và tín hiệu tiếp tục mở.
+  Khi BOT ON, SL −4% hoặc E tự kết thúc mô phỏng với giá tại thời điểm báo. E dùng cặp EMA riêng,
+  mặc định 3/6, khi EMA nhanh nằm dưới EMA chậm. EXIT tay dùng giá đã ghi gần nhất.
+  DYNAMIC / ARM lưu mốc tham khảo theo lượt vào Lịch sử và tín hiệu tiếp tục mở.
   Các tham số mặc định của sản phẩm được lưu trong `viking_signal`. Mỗi tín hiệu giữ snapshot lúc phát.
 - DYNAMIC dùng lõi bảo vệ hiện có: giữ 72% lãi đỉnh trước ARM, lấy sàn cao hơn khi ATR trail
   được bật và giữ sàn qua restart. Khi giá còn trên ENTRY và chạm sàn, báo DYNAMIC.
@@ -23,23 +27,27 @@ Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execu
 - `signal_tracking.json` là document SQLite riêng chứa ID, giá/thời điểm entry,
   snapshot rule, NEW/FOLLOWING/PAUSED/CLOSED, diễn biến giá, mốc exit và outbox.
   `signal_rules.json` giữ quan sát chỉ báo/giao cắt riêng, không đổi ledger cũ.
-- NEW báo BUY. FOLLOWING nhận cảnh báo bảo vệ và tin chốt mô phỏng. NEW và PAUSED vẫn tự chốt khi
+- NEW báo BUY. FOLLOWING nhận tin chốt mô phỏng. NEW và PAUSED vẫn tự chốt khi
   gặp SL hoặc EMA với BOT ON. Tin chốt Telegram cần FOLLOWING ở thời điểm chốt. Một mã một vòng mở.
 - Giá mốc cố định lúc phát. Tín hiệu mở vẫn được theo dõi khi mã rời bộ lọc VN100.
   Tín hiệu cũ giữ các mốc exit trong snapshot của chúng.
 - Worker Telegram trong daemon ghi TÍN HIỆU THAM CHIẾU; outbox/lease chống trùng theo ID và occurrence.
-  Tin DYNAMIC / ARM cần điều kiện còn hiệu lực. Tin chốt SL/EMA dùng giá ra và P/L đã lưu, thử lại trong ngày
+  **Kết nối → Gửi thử Telegram** gửi một tin kiểm tra bằng token/chat ID trong form, kể cả khi BOT OFF.
+  Tin kiểm tra đi trực tiếp tới Telegram và để nguyên sổ tín hiệu.
+  Tin tự động theo tín hiệu gồm BUY và EXIT SL/EMA. Tin chốt dùng giá ra và P/L đã lưu, thử lại trong ngày
   khi BOT ON. Tín hiệu thủ công đã kết thúc hoặc chưa bật báo thoát không sinh tin chốt.
   Daemon tiếp tục chạy sau khi đóng cửa sổ nếu BOT ON. Mở lại VIKING, chuyển BOT OFF rồi đóng cửa sổ
   để dừng daemon. Launcher cho mở UI trong khi daemon chạy và vẫn chặn cập nhật source khi daemon còn chạy.
 - Restart giữ trạng thái. Không nhập lệnh PAPER hay gửi lại thông báo giao dịch cũ.
-- Nút **Tham số** chỉnh **Lọc VN100**, **Điểm vào** và **Điểm thoát**. Điểm thoát có SL,
-  tỷ lệ giữ lãi DYNAMIC, bước lùi bảo vệ dùng chung và ngưỡng ARM.
+- Nút **Tham số** chỉnh **Lọc khối lượng VN100**, **Vào**, **E** và **SL và bảo vệ lãi**.
+  Khi đọc bộ tham số cũ, Viking dùng cặp EMA Vào làm mặc định cho E.
   Khóa REAL vẫn cố định ở backend/API.
 - Bảng **Đang có** hiện Mã, Vào → Hiện tại, P/L giá và Trạng thái. P/L giá là phần trăm
   thay đổi từ giá vào đến giá ghi nhận cuối, trước phí. **Lịch sử** hiện thời điểm chốt,
-  giá ra, P/L và lý do. Kết thúc thủ công dùng giá ghi nhận cuối.
-  Watchlist VN100 có PREVIEW/EMA vào/EMA thoát/RSI/WHIPSAW. Nhấp đúp mã để xem giá, giao cắt, giờ mua,
+  giá ra, P/L, lý do và các lượt DYNAMIC/ARM. Kết thúc thủ công dùng giá ghi nhận cuối.
+  Watchlist VN100 có STT, PREVIEW/EMA vào/EMA thoát/RSI/WHIPSAW, giá SL và mốc cảnh báo kế tiếp
+  của DYNAMIC/ARM theo tín hiệu đang mở. **Xuất Excel** lưu các hàng đang hiển thị theo đúng thứ tự.
+  Nhấp đúp mã để xem giá, giao cắt, giờ mua,
   xác nhận, ATR và các mốc SL/TP/bảo vệ. Cả hai mở bên dưới bảng chính.
   BOT OFF không làm mất preview: daemon vẫn tính quyết định chỉ đọc, không sinh tín hiệu/outbox.
   Cache nến chỉ cung cấp số tham khảo, không được gắn nhãn BUY mới hoặc trộn sai cặp EMA.

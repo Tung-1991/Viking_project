@@ -9,6 +9,31 @@ from .volume_scanner import VN100_AS_OF, VN100_SYMBOLS_BY_MARKET_CAP, evaluate_v
 
 
 RETRY_SECONDS = 300
+REPORT_ITEMS_PER_DIRECTION = 4
+
+
+def ranked_candidates(candidates, order="absolute"):
+    sort_keys = {"absolute": lambda pct: -abs(pct), "descending": lambda pct: -pct,
+                 "ascending": lambda pct: pct}
+    key = sort_keys[order]
+    return sorted(candidates.items(), key=lambda item: (key(item[1]), item[0]))
+
+
+def watchlist_message(volume):
+    rows = ranked_candidates(volume["candidates"])
+    up = [(symbol, pct) for symbol, pct in rows if pct > 0]
+    down = [(symbol, pct) for symbol, pct in rows if pct < 0]
+    sessions = volume["sessions_per_group"]
+    lines = [f"VIKING · VN100 · {volume['session']}",
+             f"KL TB {sessions} phiên mới / {sessions} phiên trước · ngưỡng ±{volume['threshold_pct']:g}%",
+             f"{len(rows)} mã đạt · {len(up)} tăng / {len(down)} giảm · Quét {volume['checked']}/{volume['total']}"]
+    for label, group in (("Tăng mạnh", up), ("Giảm mạnh", down)):
+        if group:
+            sample = " · ".join(f"{symbol} {pct:+.1f}%" for symbol, pct in group[:REPORT_ITEMS_PER_DIRECTION])
+            lines.append(f"{label}  {sample}")
+    if max(len(up), len(down)) > REPORT_ITEMS_PER_DIRECTION:
+        lines.append("Danh sách đầy đủ trong Watchlist Viking.")
+    return "\n".join(lines)
 
 
 def bar_session(bar):
@@ -79,6 +104,7 @@ class SignalVolumeFilter:
                                  name="viking-vn100-volume", daemon=True)
             self.thread.start()
         status = {"session": dates[-1] if dates else "", "checking": bool(self.thread),
+                  "sessions_per_group": len(dates) // 2, "threshold_pct": threshold,
                   "checked": len(checked), "total": len(self.symbols), "candidates": candidates,
                   "scanned": self.scanned, "scan_total": self.scan_total,
                   "refresh_pending": refresh, "completed_request": self.completed_request,

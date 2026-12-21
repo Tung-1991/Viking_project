@@ -6,29 +6,40 @@ from datetime import datetime
 import os
 import json
 import math
+from queue import Empty, SimpleQueue
 import subprocess
 import sys
+from threading import Thread
 import time
 import tkinter as tk
+from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
 from .. import config
 from ..branding import window_title
 from ..config import VikingSignalParameters, load_settings, save_settings
+from ..connections.telegram import TelegramClient, telegram_problem
 from ..models import RuntimeConfig
 from ..services.runtime import RuntimeBridge, setup_logging
-from ..services.signal_tracking import SignalTrackingStore, simulation_return_pct, viking_strategy
+from ..services.signal_tracking import PROTECTION_KINDS, SignalTrackingStore, simulation_return_pct, viking_strategy
+from ..services.signal_volume import ranked_candidates, watchlist_message
+from ..services.volume_scanner import export_watchlist_results
 from ..trading.durable import AccountLease
 from ..trading.market import VN_TZ
 from ..trading.validation import quote_is_fresh, timestamp_value
 from .display import initial_geometry, manage_window_display
-from .signal_panels import build_details_layout, build_history_layout, build_market_layout, sync_rows
+from .signal_panels import MARKET_COLUMNS, build_details_layout, build_history_layout, build_market_layout, sync_rows
 from .signal_preview import preview, money, PHASES, number
 
 
 SIMULATION_STATUS = {"NEW": "Mới", "FOLLOWING": "Theo dõi", "PAUSED": "Tạm ngừng", "CLOSED": "Đã kết thúc"}
-CLOSE_LABELS = {"SL": "SL", "E": "EMA"}
+CLOSE_LABELS = {"SL": "SL", "E": "E · EMA", "MANUAL": "EXIT tay"}
+MARKET_SORT_LABELS = {"absolute": "|KL ±%|", "descending": "KL ±% ↓", "ascending": "KL ±% ↑"}
+MARKET_PRICE_FIELDS = ("price", "sl", "dynamic", "arm")
+MARKET_DISPLAY_FORMAT = {**dict.fromkeys(MARKET_PRICE_FIELDS, ",d"), "change": "+.2%", "volume_change": "+.1%"}
+MARKET_EXCEL_FORMAT = {**dict.fromkeys(MARKET_PRICE_FIELDS, "#,##0"),
+    "change": "+0.00%;[Red]-0.00%;0.00%", "volume_change": "+0.0%;[Red]-0.0%;0.0%"}
 
 
 class SignalApp(ctk.CTk):
@@ -60,10 +71,13 @@ class SignalApp(ctk.CTk):
         self._market_panel = None
         self._details_panel = None
         self._active_panel = None
-        self._status = {}
+        self._status = self.bridge.read_status()
         self._market_cache = {}
+        self._market_export_rows = []
+        self._market_sort = "absolute"
         self._cache_mtime = None
         self._volume_refresh = 0
+        self._sending_market_telegram = False
         self._selected_signal = None
         self._selected_symbol = ""
         self.title(window_title("Mô phỏng tín hiệu"))
@@ -72,6 +86,7 @@ class SignalApp(ctk.CTk):
         self.configure(fg_color=self.BG)
         manage_window_display(self)
         self._build_signal_layout()
+        self._open_market()
         self.bind("<Escape>", self._hide_panel, add="+")
         self.protocol("WM_DELETE_WINDOW", self.close)
         if start_services:
@@ -123,7 +138,7 @@ class SignalApp(ctk.CTk):
                 for row in records if row["status"] != "CLOSED"}
         sync_rows(self.signal_tree, rows)
         if self._history_window is not None and self._history_window.state() in {"normal", "zoomed"}:
-            self._render_history(records)
+            self._render_history(records, snapshot["outbox"])
         market_open = self._panel_visible(self._market_panel)
         details_open = self._panel_visible(self._details_panel)
         if market_open or details_open:
@@ -133,14 +148,26 @@ class SignalApp(ctk.CTk):
         if details_open:
             self._render_quote()
 
-    def _render_history(self, records):
-        closed = [row for row in records if row["status"] == "CLOSED"]
-        closed.sort(key=lambda row: row.get("closed_at", row["entry_at"]), reverse=True)
+    def _render_history(self, records, outbox):
+        events = {}
+        for event in outbox.values():
+            if event["kind"] in PROTECTION_KINDS:
+                events.setdefault(event["signal_id"], {})[event["id"]] = event
+        items = []
+        for row in records:
+            if row["status"] == "CLOSED":
+                items.append((row.get("closed_at", row["entry_at"]), row["id"], row,
+                              CLOSE_LABELS.get(row.get("close_reason"), "EXIT tay")))
+            protection = events.get(row["id"], {})
+            protection.update({event["id"]: event for event in row.get("protection_history", [])})
+            for event in protection.values():
+                label = "DYNAMIC" if event["kind"] == "DYN" else event["kind"]
+                items.append((event["observed_at"], f"{row['id']}|{event['id']}",
+                              {**row, "last_price": event["price"]}, f"{label} · Lượt {event['occurrence']}"))
         rows = {}
-        for row in closed:
-            stamp = datetime.fromtimestamp(row.get("closed_at", row["entry_at"]), VN_TZ).strftime("%d/%m %H:%M")
-            reason = CLOSE_LABELS.get(row.get("close_reason"), "Thủ công")
-            rows[row["id"]] = ((stamp, *self._simulation_values(row), reason), ())
+        for when, key, row, reason in sorted(items, key=lambda item: item[0], reverse=True):
+            stamp = datetime.fromtimestamp(when, VN_TZ).strftime("%d/%m %H:%M")
+            rows[key] = ((stamp, *self._simulation_values(row), reason), ())
         sync_rows(self.history_tree, rows)
 
     def _open_history(self):
@@ -154,7 +181,7 @@ class SignalApp(ctk.CTk):
         if event is not None and event.type == tk.EventType.ButtonPress and not self.history_tree.identify_row(event.y):
             return
         selected = self.history_tree.selection()
-        row = self._records.get(selected[0]) if selected else None
+        row = self._records.get(selected[0].partition("|")[0]) if selected else None
         if row:
             self._selected_signal, self._selected_symbol = row["id"], row["symbol"]
             self._history_window.withdraw()
@@ -174,22 +201,84 @@ class SignalApp(ctk.CTk):
     def _candidate_volume(self):
         return (self._status.get("signal_volume") or {}).get("candidates") or {}
 
+    def _change_market_sort(self):
+        self._market_sort = {"absolute": "descending", "descending": "ascending", "ascending": "absolute"}[self._market_sort]
+        self.market_tree.heading("volume_change", text=MARKET_SORT_LABELS[self._market_sort])
+        self._render_market_board(self._records.values())
+
     def _render_market_board(self, records):
         candidates = self._candidate_volume()
         open_signals = {row["symbol"]: row for row in records if row["status"] != "CLOSED"}
-        symbols = dict.fromkeys([*sorted(candidates, key=lambda symbol: (-abs(candidates[symbol]), symbol)),
-                                *open_signals])
+        symbols = dict.fromkeys([*(symbol for symbol, _ in ranked_candidates(candidates, self._market_sort)), *open_signals])
         effective = viking_strategy(self.settings)
         rows = {}
-        for symbol in symbols:
+        export_rows = []
+        for rank, symbol in enumerate(symbols, start=1):
             model = preview(symbol, effective, self._status, self._market_cache, open_signals.get(symbol))
-            volume = f"{candidates[symbol]:+.1f}%" if symbol in candidates else "—"
-            values = (symbol, money(model["price"]), f"{model['change']:+.2f}%" if model["change"] is not None else "--",
-                volume, self._preview_text(model["preview"]), model["buy_ema"], model["sell_ema"], model["rsi"], model["whipsaw"])
+            fields = {"rank": rank, "symbol": symbol, "preview": self._preview_text(model["preview"]),
+                **{key: model[key] for key in ("buy_ema", "sell_ema", "rsi", "whipsaw")}}
+            for key, price in zip(MARKET_PRICE_FIELDS, (model["price"], model["watch_sl"],
+                                                        model["watch_dynamic"], model["watch_arm"])):
+                value = number(price)
+                fields[key] = round(value * 1000) if value is not None and value > 0 else None
+            change = model["change"]
+            fields["change"] = change / 100 if change is not None else None
+            fields["volume_change"] = candidates[symbol] / 100 if symbol in candidates else None
+            export_rows.append(tuple(fields[key] for key, _, _ in MARKET_COLUMNS))
+            values = tuple("—" if fields[key] is None else format(fields[key], MARKET_DISPLAY_FORMAT.get(key, ""))
+                           for key, _, _ in MARKET_COLUMNS)
             tag = "BUY" if model["decision_fresh"] and model["preview"].startswith("ĐẠT BUY") else "cached" if not model["live"] else ""
             rows[symbol] = values, (tag,) if tag else ()
         sync_rows(self.market_tree, rows)
+        self._market_export_rows = export_rows
+        export_state = "normal" if export_rows else "disabled"
+        if self.market_export_button.cget("state") != export_state:
+            self.market_export_button.configure(state=export_state)
         self._render_volume_status(len(candidates))
+
+    def _export_market(self):
+        rows = self._market_export_rows
+        if not rows:
+            return
+        timestamp = datetime.now(VN_TZ)
+        target = filedialog.asksaveasfilename(parent=self, title="Xuất Watchlist VN100", defaultextension=".xlsx",
+            initialfile=f"Viking_VN100_{timestamp:%Y%m%d_%H%M%S}.xlsx", filetypes=[("Excel", "*.xlsx")])
+        if not target:
+            return
+        headers = tuple(label if key != "symbol" else "Mã CK" for key, label, _ in MARKET_COLUMNS)
+        formats = {index: MARKET_EXCEL_FORMAT[key] for index, (key, _, _) in enumerate(MARKET_COLUMNS, start=1)
+                   if key in MARKET_EXCEL_FORMAT}
+        try:
+            export_watchlist_results(target, headers, rows, formats)
+        except (OSError, RuntimeError) as exc:
+            messagebox.showerror("Xuất Watchlist VN100", f"Không lưu được Excel.\n{exc}", parent=self)
+
+    def _send_market_telegram(self):
+        settings = load_settings(self.account_id)
+        token = os.getenv(settings.telegram_token_env, "").strip()
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            self._open_connections()
+            return
+        volume = self._status.get("signal_volume") or {}
+        if self._sending_market_telegram or not volume.get("session") or not volume.get("checked"):
+            return
+
+        def show_feedback(text, color):
+            self.market_telegram_feedback.configure(text=text, text_color=color)
+
+        def finish(problem):
+            self._sending_market_telegram = False
+            show_feedback(problem or "Đã gửi Watchlist VN100 lên Telegram.", "#B91C1C" if problem else self.ACCENT)
+            self._render_volume_status(len(self._candidate_volume()))
+
+        self._sending_market_telegram = True
+        self.market_telegram_button.configure(state="disabled")
+        show_feedback("Đang gửi Watchlist VN100…", self.MUTED)
+        params = settings.viking_signal
+        message = watchlist_message({"sessions_per_group": params["volume_sessions"],
+                                    "threshold_pct": params["volume_pct"], **volume})
+        self._send_telegram(self, token, chat_id, message, finish)
 
     @staticmethod
     def _dnse_keys_ready():
@@ -228,11 +317,13 @@ class SignalApp(ctk.CTk):
         elif pending:
             progress = f"Quét lại sau {countdown // 60}:{countdown % 60:02d}" if countdown else "Đã yêu cầu quét lại"
         else:
-            progress = f"{matched} mã đạt · {checked}/{total} có dữ liệu"
+            progress = f"{matched} đạt · {checked}/{total} mã"
             if checked < total and countdown:
-                progress += f" · thử lại mã thiếu sau {countdown // 60}:{countdown % 60:02d}"
+                progress += f" · thử lại {countdown // 60}:{countdown % 60:02d}"
         params = self.settings.viking_signal
-        self.volume_label.configure(text=f"{progress}\n±{params['volume_pct']:g}% · {params['volume_sessions']} phiên mỗi nhóm")
+        sessions = volume.get("sessions_per_group") or params["volume_sessions"]
+        threshold = volume.get("threshold_pct", params["volume_pct"])
+        self.volume_label.configure(text=f"KL TB {sessions}/{sessions} phiên · ±{threshold:g}%\n{progress}")
         label = "Quét"
         if ready:
             if running:
@@ -242,6 +333,8 @@ class SignalApp(ctk.CTk):
             elif checked:
                 label = "Quét lại"
         self.volume_scan_button.configure(text=label, state="disabled" if ready and (running or pending) else "normal")
+        can_send = bool(volume.get("session") and checked and not self._sending_market_telegram)
+        self.market_telegram_button.configure(state="normal" if can_send else "disabled")
 
     def _panel_visible(self, panel):
         return panel is not None and self._active_panel is panel
@@ -319,18 +412,23 @@ class SignalApp(ctk.CTk):
         if record:
             price_at = datetime.fromtimestamp(record["observed_at"], VN_TZ).strftime("%d/%m %H:%M")
             source = f"Giá ghi lúc {price_at} · #{record['id'][:8]}"
-            if record.get("close_reason") in CLOSE_LABELS:
-                source += f" · Chốt {CLOSE_LABELS[record['close_reason']]}"
+            if record["status"] == "CLOSED":
+                source += f" · {CLOSE_LABELS.get(record.get('close_reason'), 'EXIT tay')}"
             elif record["last_exit"]:
                 stage = "DYNAMIC" if record["last_exit"] == "DYN" else record["last_exit"]
                 source += f" · Báo thoát {stage}"
         self.preview_source.configure(text=source)
-        scope = f"{p.buy_ema_cross_mode} · {p.buy_ema_cross_sessions} phiên"
-        self.preview_labels["entry"].configure(text=(f"{self._preview_text(model['preview'])}\n{model['cross']}\n"
-            f"{scope} · {p.buy_window_start if p.buy_window_enabled else 'Cả phiên'}"))
+        scope = f"P2/VA · {p.buy_ema_cross_sessions} phiên" if p.buy_ema_cross_mode == "VA" else p.buy_ema_cross_mode
+        cross_at = timestamp_value(model["cross_details"].get("cross_at"))
+        cross = model["cross"]
+        if cross_at:
+            cross += f" · {datetime.fromtimestamp(cross_at, VN_TZ):%d/%m %H:%M}"
+        entry_window = f"từ {p.buy_window_start}" if p.buy_window_enabled else "cả phiên"
+        self.preview_labels["entry"].configure(text=(f"{self._preview_text(model['preview'])}\n{cross}\n"
+                                                       f"{scope} · {entry_window}"))
         atr = f"{model['atr_pct']:.2f}%" if number(model["atr_pct"]) is not None else "--"
         self.preview_labels["indicators"].configure(text=(f"EMA vào {p.buy_ema_fast}/{p.buy_ema_slow}   {model['buy_ema']}\n"
-            f"EMA thoát {p.sell_ema_fast}/{p.sell_ema_slow}   {model['sell_ema']}\nRSI {p.rsi_period}   {model['rsi']}\nATR14   {atr}"))
+            f"EMA E {p.sell_ema_fast}/{p.sell_ema_slow}   {model['sell_ema']}\nRSI {p.rsi_period}   {model['rsi']}\nATR14   {atr}"))
         confirmation = model["confirmation"]
         confirm = (f"{confirmation.get('minutes_held', 0):g}/{p.buy_confirmation_minutes} phút"
                    if p.buy_confirmation_enabled else "Tắt")
@@ -343,7 +441,9 @@ class SignalApp(ctk.CTk):
         if model["settings"].bot_sl_enabled:
             exit_lines.append(f"SL {model['sl_pct']:g}%: {money(model['sl'])}")
         if "IND_EXIT" in modes:
-            exit_lines.append(f"Thoát khi EMA {p.sell_ema_fast} < EMA {p.sell_ema_slow}")
+            exit_lines.append(f"E tự động khi EMA {p.sell_ema_fast} < EMA {p.sell_ema_slow}")
+        if record and record["status"] != "CLOSED":
+            exit_lines.append("EXIT tay dùng giá đã ghi gần nhất.")
         if "TP" in modes:
             exit_lines.append(f"TP +{p.take_profit_pct:g}%: {money(model['tp'])}")
         if "NORMAL" in modes:
@@ -389,6 +489,7 @@ class SignalApp(ctk.CTk):
             self._active_panel.pack_forget()
             self._active_panel = None
         self.inline_panel.grid_remove()
+        self.right.grid_rowconfigure(1, weight=1)
         self.right.grid_rowconfigure(2, weight=0)
         self.signal_tree.configure(height=6)
 
@@ -399,7 +500,8 @@ class SignalApp(ctk.CTk):
         self._active_panel = panel
         self.panel_title.configure(text=title)
         self.inline_panel.grid(row=2, column=0, sticky="nsew", pady=(6, 0))
-        self.right.grid_rowconfigure(2, weight=3)
+        self.right.grid_rowconfigure(1, weight=0)
+        self.right.grid_rowconfigure(2, weight=1)
         self.signal_tree.configure(height=3)
         panel.pack(fill="both", expand=True)
 
@@ -407,19 +509,22 @@ class SignalApp(ctk.CTk):
         if self._settings_window is not None:
             self._show_popup(self._settings_window)
             return
-        top = self._settings_window = self._new_popup("Tham số tín hiệu", "720x430")
-        top.minsize(560, 300)
+        top = self._settings_window = self._new_popup("Tham số tín hiệu", "760x456")
+        top.resizable(False, False)
         top.grid_rowconfigure(0, weight=1)
         values = load_settings(self.account_id).viking_signal
-        form = ctk.CTkScrollableFrame(top, fg_color=self.SURFACE, corner_radius=0, width=0, height=0,
-                                      scrollbar_button_color=self.LINE)
-        form.grid(row=0, column=0, sticky="nsew", padx=(16, 8), pady=(12, 0))
+        form = ctk.CTkFrame(top, fg_color=self.SURFACE, corner_radius=0)
+        form.grid(row=0, column=0, sticky="nsew", padx=16, pady=(12, 0))
         form.grid_columnconfigure((0, 1), weight=1, uniform="parameter_group")
+        left = ctk.CTkFrame(form, fg_color="transparent")
+        right = ctk.CTkFrame(form, fg_color="transparent")
+        left.grid(row=0, column=0, sticky="new", padx=(0, 12))
+        right.grid(row=0, column=1, sticky="new", padx=(12, 0))
         fields = {}
 
-        def group(title, row, column, items, *, rowspan=1):
-            pane = ctk.CTkFrame(form, fg_color="transparent")
-            pane.grid(row=row, column=column, rowspan=rowspan, sticky="new", padx=(0, 16), pady=(0, 14))
+        def group(parent, title, items):
+            pane = ctk.CTkFrame(parent, fg_color="transparent")
+            pane.pack(fill="x", pady=(0, 10))
             pane.grid_columnconfigure(0, weight=1)
             self._label(pane, title, 17, weight="bold", anchor="w").grid(row=0, columnspan=3, sticky="ew")
             ctk.CTkFrame(pane, fg_color=self.LINE, height=1, corner_radius=0).grid(
@@ -433,14 +538,14 @@ class SignalApp(ctk.CTk):
                 self._label(pane, unit, 12, self.MUTED, width=56, anchor="w").grid(row=index, column=2, sticky="w")
             return pane
 
-        volume = group("Lọc VN100", 0, 0, (
+        volume = group(left, "Lọc khối lượng VN100", (
             ("volume_sessions", "Số phiên mỗi nhóm", "phiên"),
-            ("volume_pct", "Ngưỡng lệch volume", "%"),
+            ("volume_pct", "Biến động tối thiểu", "%"),
         ))
-        self._label(volume, "So hai nhóm phiên đã đóng, cả tăng và giảm.", 12, self.MUTED,
-                    anchor="w", justify="left", wraplength=265).grid(
+        self._label(volume, "KL trung bình nhóm mới so với nhóm trước.\nLấy cả tăng và giảm từ ngưỡng đã chọn.",
+                    12, self.MUTED, anchor="w", justify="left").grid(
             row=4, column=0, columnspan=3, sticky="ew", pady=(4, 0))
-        entry = group("Điểm vào", 1, 0, (
+        entry = group(left, "Vào · Giao cắt P2/VA", (
             ("ema_fast", "EMA nhanh", "phiên"),
             ("ema_slow", "EMA chậm", "phiên"),
             ("buy_start", "Xét vào từ", "HH:MM"),
@@ -449,14 +554,22 @@ class SignalApp(ctk.CTk):
         ctk.CTkCheckBox(entry, text="Dùng RSI khi xét vào", variable=buy_rsi, text_color=self.TEXT,
                        fg_color=self.ACCENT, hover_color=self.ACCENT, corner_radius=0, font=("Segoe UI", 14)).grid(
             row=5, column=0, columnspan=3, sticky="w", pady=(7, 0))
-        protection = group("Điểm thoát", 0, 1, (
+        self._label(entry, "EMA nhanh cắt lên · Quét trước 2 phiên", 12, self.MUTED, anchor="w").grid(
+            row=6, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        e_exit = group(right, "E · EMA thoát tự động", (
+            ("e_ema_fast", "EMA E nhanh", "phiên"),
+            ("e_ema_slow", "EMA E chậm", "phiên"),
+        ))
+        self._label(e_exit, "Tự chốt khi EMA E nhanh dưới EMA E chậm.", 12, self.MUTED, anchor="w").grid(
+            row=4, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        protection = group(right, "SL và bảo vệ lãi", (
             ("sl_pct", "SL từ giá vào", "% giảm"),
             ("dynamic_retention_pct", "DYNAMIC giữ lãi đỉnh", "%"),
             ("protect_step_pct", "Bước lùi bảo vệ", "%"),
             ("arm_pct", "ARM tiếp quản từ", "% lãi"),
-        ), rowspan=2)
-        self._label(protection, "SL hoặc EMA chốt mô phỏng.\nDYNAMIC lùi theo % giá.\nARM lùi theo điểm % lãi.",
-                    12, self.MUTED, anchor="w", justify="left", wraplength=265).grid(
+        ))
+        self._label(protection, "SL tự chốt. DYNAMIC và ARM ghi lịch sử.\nEXIT tay dùng giá đã ghi gần nhất.",
+                    12, self.MUTED, anchor="w", justify="left").grid(
             row=6, column=0, columnspan=3, sticky="ew", pady=(7, 0))
 
         footer = ctk.CTkFrame(top, fg_color=self.BG, corner_radius=0)
@@ -489,10 +602,11 @@ class SignalApp(ctk.CTk):
             return
         top = self._connection_window = self._new_popup("Kết nối", "445x420")
         fields = {}
+        token_key = self.settings.telegram_token_env
         for title, key, value, secret in (
             ("DNSE API Key", "DNSE_API_KEY", os.getenv("DNSE_API_KEY", ""), True),
             ("DNSE API Secret", "DNSE_API_SECRET", os.getenv("DNSE_API_SECRET", ""), True),
-            ("Telegram bot token", self.settings.telegram_token_env, os.getenv(self.settings.telegram_token_env, ""), True),
+            ("Telegram bot token", token_key, os.getenv(token_key, ""), True),
             ("Telegram chat ID", "chat", self.settings.telegram_chat_id, False)):
             self._label(top, title, 12).pack(anchor="w", padx=24, pady=(10, 2))
             field = ctk.CTkEntry(top, width=300, show="*" if secret else "", text_color=self.TEXT,
@@ -504,8 +618,24 @@ class SignalApp(ctk.CTk):
         ctk.CTkCheckBox(top, text="Bật thông báo Telegram", variable=telegram_on,
                        text_color=self.TEXT, fg_color=self.ACCENT, hover_color=self.ACCENT, corner_radius=0).pack(
                            anchor="w", padx=24, pady=12)
-        error = self._label(top, "", 11, "#B91C1C")
-        error.pack(fill="x", padx=24)
+        feedback = self._label(top, "", 12, self.MUTED, anchor="w", wraplength=380, justify="left")
+        feedback.pack(fill="x", padx=24)
+
+        def finish(problem):
+            feedback.configure(text=problem or "Đã gửi tin thử lên Telegram.",
+                               text_color="#B91C1C" if problem else self.ACCENT)
+            test_button.configure(state="normal")
+            save_button.configure(state="normal")
+
+        def send_test():
+            token, chat_id = fields[token_key].get().strip(), fields["chat"].get().strip()
+            if not token or not chat_id:
+                feedback.configure(text="Nhập bot token và chat ID để gửi thử.", text_color="#B91C1C")
+                return
+            feedback.configure(text="Đang gửi tin thử…", text_color=self.MUTED)
+            test_button.configure(state="disabled")
+            save_button.configure(state="disabled")
+            self._send_telegram(top, token, chat_id, "VIKING · Tin nhắn kiểm tra Telegram.", finish)
 
         def save():
             changed = {key: field.get().strip() for key, field in fields.items() if key != "chat"}
@@ -519,13 +649,44 @@ class SignalApp(ctk.CTk):
                     config.update_env(changed)
             except OSError:
                 self.logger.warning("Could not save signal connection settings")
-                error.configure(text="Không lưu được kết nối. Thử lại sau.")
+                feedback.configure(text="Không lưu được kết nối. Thử lại sau.", text_color="#B91C1C")
                 return
             self.settings = settings
             top.destroy()
             self._connection_window = None
-        self._button(top, "Lưu kết nối", save).pack(pady=5)
+        actions = ctk.CTkFrame(top, fg_color="transparent")
+        actions.pack(fill="x", padx=24, pady=5)
+        test_button = self._button(actions, "Gửi thử Telegram", send_test, width=148,
+                                   fg_color=self.TEXT, hover_color="#384941")
+        test_button.pack(side="left")
+        save_button = self._button(actions, "Lưu kết nối", save, width=120)
+        save_button.pack(side="right")
         self._show_popup(top)
+
+    @staticmethod
+    def _send_telegram(window, token, chat_id, message, on_result):
+        result = SimpleQueue()
+
+        def worker():
+            try:
+                client = TelegramClient(token, timeout=8)
+                with client.session:
+                    client.send_message(chat_id, message)
+            except Exception as exc:
+                result.put(telegram_problem(exc))
+            else:
+                result.put(None)
+
+        def finish():
+            try:
+                problem = result.get_nowait()
+            except Empty:
+                window.after(100, finish)
+                return
+            on_result(problem)
+
+        Thread(target=worker, name="viking-telegram-manual", daemon=True).start()
+        window.after(100, finish)
 
     def _start_daemon(self):
         if not self.running or (self.daemon_process and self.daemon_process.poll() is None):
@@ -601,16 +762,14 @@ class SignalApp(ctk.CTk):
             dnse_state = "Chờ giá" if phase in {"ATO", "OPEN", "ATC"} else PHASES.get(phase, phase)
         events = snapshot["outbox"].values()
         last_sent = max((event.get("sent_at", 0) for event in events), default=0)
+        retrying = next((event for event in events if event.get("retry_at", 0) > now and not event.get("lease")
+                         and self.signal_store.eligible(event, snapshot["signals"].get(event["signal_id"]), now)), None)
         if not self.settings.telegram_enabled:
             telegram_state = "tắt"
         elif not os.getenv(self.settings.telegram_token_env) or not self.settings.telegram_chat_id:
             telegram_state = "thiếu cấu hình"
-        elif snapshot["scan_enabled"] and any(
-            event.get("retry_at", 0) > now and not event.get("lease")
-            and self.signal_store.eligible(event, snapshot["signals"].get(event["signal_id"]), now)
-            for event in events
-        ):
-            telegram_state = "đang chờ thử lại"
+        elif snapshot["scan_enabled"] and retrying:
+            telegram_state = retrying.get("problem") or "đang chờ thử lại"
         elif last_sent:
             telegram_state = "đã gửi " + datetime.fromtimestamp(last_sent, VN_TZ).strftime("%d/%m %H:%M")
         else:

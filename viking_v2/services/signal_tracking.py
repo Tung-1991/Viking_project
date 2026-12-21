@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, time as clock_time
 import hashlib
 import math
 import os
@@ -11,17 +11,20 @@ import time
 import uuid
 
 from ..config import AppSettings, load_settings
-from ..connections.telegram import TelegramClient
+from ..connections.telegram import TelegramClient, telegram_problem
 from ..rules.business import StaticRule, StaticRuleParameters, _signal_side_ready
 from ..rules.entry_filters import apply_buy_filters
 from ..rules.protection import observe_arm_repeat, observe_protect_floor
 from ..trading.durable import DurableJSONStore
 from ..trading.market import VN_TZ
 from ..trading.validation import MAX_DECISION_AGE, quote_is_fresh, timestamp_value
+from .signal_volume import watchlist_message
 
 
 STATUSES = {"NEW": "Mới", "FOLLOWING": "Đang theo dõi", "PAUSED": "Tạm ngừng", "CLOSED": "Đã EXIT"}
 SIMULATION_CLOSE_KINDS = frozenset({"SL", "E"})
+PROTECTION_KINDS = frozenset({"DYN", "ARM", "TP"})
+WEEKLY_WATCHLIST_START = clock_time(8, 45)
 
 
 def simulation_return_pct(record):
@@ -55,7 +58,7 @@ def viking_strategy(settings):
         market_phase_override="ACCUMULATION", market_phase_override_exposure_pct=100.0,
         rule_parameters={**settings.rule_parameters,
             "buy_ema_fast": params["ema_fast"], "buy_ema_slow": params["ema_slow"],
-            "sell_ema_fast": params["ema_fast"], "sell_ema_slow": params["ema_slow"],
+            "sell_ema_fast": params["e_ema_fast"], "sell_ema_slow": params["e_ema_slow"],
             "buy_signal_use_ema": True, "buy_signal_use_rsi": params["buy_rsi_enabled"],
             "buy_signal_require_ema_cross": True, "buy_signal_session_cross_enabled": True,
             "buy_ema_cross_mode": "VA", "buy_ema_va_lookback_enabled": True, "buy_ema_cross_sessions": 2,
@@ -96,6 +99,21 @@ class SignalTrackingStore:
             raw["scan_enabled"] = bool(value)
             self.store.write(raw)
 
+    def queue_weekly_watchlist(self, volume, *, now):
+        local = datetime.fromtimestamp(now, VN_TZ)
+        if (local.weekday() != 0 or local.time() < WEEKLY_WATCHLIST_START or not volume.get("session")
+                or volume.get("checking") or not volume.get("checked")):
+            return
+        day = local.date().isoformat()
+        key = f"VN100|{day}"
+        with self.database:
+            raw = self.read()
+            if not raw["scan_enabled"] or key in raw["outbox"]:
+                return
+            raw["outbox"][key] = {"id": key, "signal_id": "", "kind": "VN100", "occurrence": day,
+                "observed_at": now, "message": watchlist_message(volume), "retry_at": 0, "lease": "", "sent_at": 0}
+            self.store.write(raw)
+
     def transition(self, ids, action, *, now=None):
         """Atomic and idempotent across the UI and market worker."""
         now = time.time() if now is None else now
@@ -111,7 +129,7 @@ class SignalTrackingStore:
                 elif action == "PAUSE" and before == "FOLLOWING":
                     row["status"] = "PAUSED"
                 elif action == "EXIT":
-                    row["status"], row["closed_at"] = "CLOSED", now
+                    row.update(status="CLOSED", closed_at=now, close_reason="MANUAL")
                 if before != row["status"]:
                     row["revision"] += 1
                     for event in raw["outbox"].values():
@@ -140,7 +158,11 @@ class SignalTrackingStore:
 
     @staticmethod
     def eligible(event, row, now):
-        if not row or event.get("retired") or event.get("sent_at"):
+        if event.get("retired") or event.get("sent_at"):
+            return False
+        if event["kind"] == "VN100":
+            return event["occurrence"] == datetime.fromtimestamp(now, VN_TZ).date().isoformat()
+        if not row or event["kind"] not in {"BUY", *SIMULATION_CLOSE_KINDS}:
             return False
         if row["status"] == "CLOSED":
             return bool(event.get("terminal") and event["kind"] in SIMULATION_CLOSE_KINDS
@@ -171,7 +193,7 @@ class SignalTrackingStore:
                     continue
                 event.update(lease=uuid.uuid4().hex, retry_at=now + 60, destination=destination)
                 self.store.write(raw)
-                return {**deepcopy(event), "record": deepcopy(row), "revision": row["revision"]}
+                return {**deepcopy(event), "record": deepcopy(row), "revision": row["revision"] if row else None}
         return None
 
     def valid_claim(self, claim, *, now=None):
@@ -179,10 +201,10 @@ class SignalTrackingStore:
         raw = self.read()
         event = raw["outbox"].get(claim["id"])
         row = raw["signals"].get(claim["signal_id"])
-        return bool(raw["scan_enabled"] and event and row and event.get("lease") == claim["lease"]
-                    and row["revision"] == claim["revision"] and self.eligible(event, row, now))
+        return bool(raw["scan_enabled"] and event and event.get("lease") == claim["lease"]
+                    and (row["revision"] if row else None) == claim["revision"] and self.eligible(event, row, now))
 
-    def finish(self, claim, *, success, message_id=None, now=None):
+    def finish(self, claim, *, success, message_id=None, problem=None, now=None):
         now = time.time() if now is None else now
         with self.database:
             raw = self.read()
@@ -191,9 +213,9 @@ class SignalTrackingStore:
                 return
             event["lease"] = ""
             if success:
-                event.update(sent_at=now, message_id=message_id)
+                event.update(sent_at=now, message_id=message_id, problem=None)
             else:
-                event["retry_at"] = now + 30
+                event.update(retry_at=now + 30, problem=problem)
             self.store.write(raw)
 
 
@@ -306,14 +328,18 @@ class SignalEngine:
                     occurrence = (str(details.get("indicator_exit_episode", 0)) if kind == "E" else
                                   str(details.get("normal_event_count", 0) + 1) if kind in {"ARM", "DYN"} else "1")
                     event_id = identity(f"{row['id']}|{kind}|{occurrence}")
-                    # Selected late: only current conditions may produce a new notice.
-                    if enabled and row["status"] == "FOLLOWING":
+                    if terminal and row["status"] == "FOLLOWING":
                         event_id = self.store.enqueue(raw, row, kind, occurrence, now,
                             pct=details.get("sell_share_pct", details.get("indicator_exit_sell_pct", 100)),
                             basis=details.get("sell_basis", details.get("indicator_exit_sell_basis", "REMAINING")),
                             terminal=terminal)
+                        row["reported"][kind] = int(occurrence)
+                    if enabled and (kind in {"DYN", "ARM"} or (kind == "TP" and row["status"] == "FOLLOWING")):
                         row["last_exit"] = kind
                         row["reported"][kind] = int(occurrence)
+                        row.setdefault("protection_history", []).append({"id": event_id, "kind": kind,
+                            "occurrence": occurrence, "observed_at": now, "price": price,
+                            "pct": details.get("sell_share_pct", details.get("take_profit_sell_pct", 100))})
                         if kind in {"ARM", "DYN"}:
                             prefix = "normal" if kind == "ARM" else "dynamic"
                             marks.update({prefix + "_alert_count": int(occurrence),
@@ -329,10 +355,7 @@ class SignalEngine:
                                    buy_valid=False, revision=row["revision"] + 1)
                 elif previous_live:
                     old_event = raw["outbox"].get(previous_live)
-                    # An unsent alert stays live while its original condition holds.
-                    if old_event and ((old_event["kind"] == "TP" and details.get("take_profit_active"))
-                            or (old_event["kind"] == "E" and details.get("indicator_exit_active"))
-                            or (old_event["kind"] in {"ARM", "DYN"} and price <= old_event["price"] and price > row["entry_price"])):
+                    if old_event and old_event["kind"] == "E" and details.get("indicator_exit_active"):
                         row["live_event"] = previous_live
                         if enabled and row["status"] == "FOLLOWING" and known_exit and old_event.get("retired") and not old_event.get("sent_at"):
                             old_event.update(retired=False, observed_at=now, price=price)
@@ -344,21 +367,19 @@ class SignalEngine:
 
 
 def signal_message(claim):
+    if claim["kind"] == "VN100":
+        return claim["message"]
     row = claim["record"]
     stamp = datetime.fromtimestamp(claim["observed_at"], VN_TZ).strftime("%d/%m %H:%M:%S")
     kind = claim["kind"]
-    label = "DYNAMIC" if kind == "DYN" else kind
-    occurrence = f" · LƯỢT {claim['occurrence']}" if kind in {"DYN", "ARM"} else ""
-    header = f"VIKING · TÍN HIỆU THAM CHIẾU\n{label} · {row['symbol']} · #{row['id'][:8]}{occurrence}"
+    label = {"SL": "EXIT · SL", "E": "EXIT · E (EMA)"}.get(kind, kind)
+    header = f"VIKING · TÍN HIỆU THAM CHIẾU\n{label} · {row['symbol']} · #{row['id'][:8]}"
     text = f"{header}\n{stamp}\nENTRY THAM CHIẾU {row['entry_price'] * 1000:,.0f}đ"
     if claim.get("terminal"):
         pnl = simulation_return_pct(row)
         text += f"\nGIÁ RA MÔ PHỎNG {claim['price'] * 1000:,.0f}đ"
         if pnl is not None:
             text += f"\nP/L MÔ PHỎNG {pnl:+.2f}%"
-    elif kind != "BUY":
-        basis = "lượng mua ban đầu" if claim["basis"] == "ORIGINAL" else "phần còn lại"
-        text += f"\nGIÁ TÍN HIỆU {claim['price'] * 1000:,.0f}đ\nMỨC THAM KHẢO {claim['pct']:g}% {basis}"
     return text
 
 
@@ -373,8 +394,8 @@ def deliver_signal(store, client, destination, *, now=None):
         result = client.send_message(destination, signal_message(claim))
         store.finish(claim, success=True, message_id=(result or {}).get("message_id"), now=now)
         return True
-    except Exception:
-        store.finish(claim, success=False, now=now)
+    except Exception as exc:
+        store.finish(claim, success=False, problem=telegram_problem(exc), now=now)
         raise
 
 

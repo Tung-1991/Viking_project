@@ -5,6 +5,7 @@ from datetime import datetime
 import math
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
 
@@ -224,6 +225,61 @@ class VolumeScanner:
         )
 
 
+def _new_export_sheet(title):
+    try:
+        from openpyxl import Workbook
+    except ImportError as exc:  # pragma: no cover - dependency ships with Viking
+        raise RuntimeError("Thiếu thư viện openpyxl để xuất Excel.") from exc
+    book = Workbook()
+    sheet = book.active
+    sheet.title = title
+    return book, sheet
+
+
+def _save_export_sheet(book, path, widths):
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    sheet = book.active
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    for cell in sheet[1]:
+        cell.font = Font(color="FFFFFF", bold=True)
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center")
+    for index, width in enumerate(widths, start=1):
+        sheet.column_dimensions[get_column_letter(index)].width = width
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
+    try:
+        book.save(path)
+    finally:
+        book.close()
+
+
+def export_watchlist_results(path, headers, rows, number_formats):
+    """Save the displayed results in order, keeping prices and changes numeric."""
+    book, sheet = _new_export_sheet("VN100")
+    sheet.append(headers)
+    widths = [len(header) for header in headers]
+    for values in rows:
+        sheet.append(values)
+        for index, value in enumerate(values, start=1):
+            if value is None:
+                continue
+            fmt = number_formats.get(index)
+            if fmt:
+                sheet.cell(sheet.max_row, index).number_format = fmt
+            widths[index - 1] = max(widths[index - 1], len(str(value)) if not fmt else 11)
+    target = Path(path)
+    with NamedTemporaryFile(dir=target.parent, prefix=".viking-vn100-", suffix=".xlsx", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        _save_export_sheet(book, temporary, [min(32, width + 3) for width in widths])
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def export_volume_scan(
     rows: Iterable[VolumeScanRow],
     *,
@@ -233,11 +289,7 @@ def export_volume_scan(
     values = list(rows)
     if not values:
         raise ValueError("Không có kết quả để xuất Excel.")
-    try:
-        from openpyxl import Workbook
-        from openpyxl.styles import Alignment, Font, PatternFill
-    except ImportError as exc:  # pragma: no cover - dependency ships with Viking
-        raise RuntimeError("Thiếu thư viện openpyxl để xuất Excel.") from exc
+    book, sheet = _new_export_sheet("VOLUME")
 
     root = Path(output_dir or (config.RUNTIME_ROOT / "exports"))
     root.mkdir(parents=True, exist_ok=True)
@@ -249,9 +301,6 @@ def export_volume_scan(
         path = root / f"{stem}_{suffix}.xlsx"
         suffix += 1
 
-    book = Workbook()
-    sheet = book.active
-    sheet.title = "VOLUME"
     headers = ("MÃ CK", "TB KỲ TRƯỚC", "TB KỲ GẦN NHẤT", "% THAY ĐỔI", "TRẠNG THÁI")
     sheet.append(headers)
     for row in values:
@@ -263,21 +312,11 @@ def export_volume_scan(
             row.status,
         ))
 
-    header_fill = PatternFill("solid", fgColor="1F4E78")
-    for cell in sheet[1]:
-        cell.font = Font(color="FFFFFF", bold=True)
-        cell.fill = header_fill
-        cell.alignment = Alignment(horizontal="center")
     for row_index in range(2, sheet.max_row + 1):
         sheet.cell(row_index, 2).number_format = "#,##0"
         sheet.cell(row_index, 3).number_format = "#,##0"
         sheet.cell(row_index, 4).number_format = "0.00%;[Red]-0.00%"
-    for column, width in zip("ABCDE", (12, 20, 22, 18, 16)):
-        sheet.column_dimensions[column].width = width
-    sheet.freeze_panes = "A2"
-    sheet.auto_filter.ref = f"A1:E{sheet.max_row}"
-    book.save(path)
-    book.close()
+    _save_export_sheet(book, path, (12, 20, 22, 18, 16))
     return path
 
 
@@ -296,11 +335,7 @@ def export_watchlist(
     ))
     if not values:
         raise ValueError("Watchlist không có mã để xuất Excel.")
-    try:
-        from openpyxl import Workbook
-        from openpyxl.styles import Alignment, Font, PatternFill
-    except ImportError as exc:  # pragma: no cover - dependency ships with Viking
-        raise RuntimeError("Thiếu thư viện openpyxl để xuất Excel.") from exc
+    book, sheet = _new_export_sheet("WATCHLIST")
 
     priority = {
         str(symbol or "").strip().upper()
@@ -321,23 +356,10 @@ def export_watchlist(
         path = root / f"{stem}_{suffix}.xlsx"
         suffix += 1
 
-    book = Workbook()
-    sheet = book.active
-    sheet.title = "WATCHLIST"
     sheet.append(("THỨ TỰ", "MÃ CK", "SÀN", "PRIORITY"))
     for index, symbol in enumerate(values, start=1):
         sheet.append((index, symbol, exchanges.get(symbol, ""), "CÓ" if symbol in priority else ""))
-    header_fill = PatternFill("solid", fgColor="1F4E78")
-    for cell in sheet[1]:
-        cell.font = Font(color="FFFFFF", bold=True)
-        cell.fill = header_fill
-        cell.alignment = Alignment(horizontal="center")
-    for column, width in zip("ABCD", (12, 16, 14, 14)):
-        sheet.column_dimensions[column].width = width
-    sheet.freeze_panes = "A2"
-    sheet.auto_filter.ref = f"A1:D{sheet.max_row}"
-    book.save(path)
-    book.close()
+    _save_export_sheet(book, path, (12, 16, 14, 14))
     return path
 
 

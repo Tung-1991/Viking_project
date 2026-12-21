@@ -28,6 +28,20 @@ def _bars(volumes: list[float], *, open_last: bool = False) -> list[dict[str, ob
     ]
 
 
+def test_chat_watchlist_summarizes_both_directions_without_withholding_the_full_count() -> None:
+    from viking_v2.services.signal_volume import watchlist_message
+
+    volume = {"session": "2026-12-21", "checked": 100, "total": 100, "sessions_per_group": 20,
+              "threshold_pct": 20, "candidates": {**{f"UP{i}": 20 + i for i in range(29)},
+                                                  **{f"DN{i}": -20 - i for i in range(30)}}}
+    lines = watchlist_message(volume).splitlines()
+    assert len(lines) == 6
+    assert "59 mã đạt · 29 tăng / 30 giảm · Quét 100/100" == lines[2]
+    assert "UP28 +48.0% · UP27 +47.0% · UP26 +46.0% · UP25 +45.0%" in lines[3]
+    assert "DN29 -49.0% · DN28 -48.0% · DN27 -47.0% · DN26 -46.0%" in lines[4]
+    assert "Danh sách đầy đủ" in lines[5]
+
+
 def test_volume_change_uses_two_adjacent_five_session_blocks() -> None:
     row, reason = evaluate_volume_change("fpt", _bars([100] * 5 + [120] * 5), 5)
 

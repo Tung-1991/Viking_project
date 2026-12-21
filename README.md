@@ -1,15 +1,21 @@
 # VIKING
 
 Trạm quét và theo dõi tín hiệu CKCS. **Kết nối** nhận API Key/Secret DNSE để lấy dữ liệu
-và bot token/chat ID để gửi Telegram. Bật BOT ON để phát tín hiệu tham chiếu.
+và bot token/chat ID để gửi Telegram. **Gửi thử Telegram** kiểm tra ngay token/chat ID trong form.
+Bật BOT ON để phát tín hiệu tham chiếu.
 
 - Lọc VN100 theo biến động khối lượng trung bình. Mặc định so **20 phiên đã đóng**
   gần nhất với **20 phiên liền trước**, lấy cả hai chiều từ **20%** trở lên.
-  **Watchlist VN100** tự quét khi có dữ liệu DNSE, kể cả khi BOT OFF. Nút **Quét lại** dùng cùng bộ quét nền.
+  **Watchlist VN100** mở sẵn và tự quét khi có dữ liệu DNSE, kể cả khi BOT OFF.
+  **Quét lại** dùng cùng bộ quét nền. **Xuất Excel** lưu bảng đang xem theo đúng thứ tự STT.
+  **Gửi Telegram** tóm tắt số mã tăng/giảm và tối đa bốn mã nổi bật mỗi chiều.
+  Daemon tự gửi một lần vào thứ Hai, từ **08:45 giờ Việt Nam**
+  khi BOT ON và Telegram đã bật.
 - Mã qua bộ lọc được xét BUY khi có giao cắt EMA nhanh lên chậm, mặc định **3/6**,
   từ **14:00** trong phiên. RSI BUY mặc định tắt. Bảng giá giữ EMA, RSI, WHIPSAW và preview giao cắt.
-- Khi **BOT ON**, SL **−4%** từ giá vào hoặc EMA nhanh dưới EMA chậm tự chốt mô phỏng.
-  **DYNAMIC / ARM** cảnh báo thoát từng phần theo lượt. Chuột phải **Bật báo thoát** để nhận các tin này.
+- Khi **BOT ON**, SL **−4%** từ giá vào hoặc E tự chốt mô phỏng. E dùng cặp EMA riêng (mặc định **3/6**)
+  và chốt khi EMA E nhanh dưới EMA E chậm. **EXIT tay** dùng giá đã ghi gần nhất.
+  Chuột phải **Bật báo thoát** để nhận tin chốt SL/EMA. **DYNAMIC / ARM** lưu mốc từng lượt trong **Lịch sử**.
 - **Tham số** chỉnh bộ lọc VN100, EMA, giờ và RSI xét vào, cùng các ngưỡng SL, DYNAMIC và ARM.
   Tín hiệu đang mở giữ snapshot lúc phát và tiếp tục được theo dõi khi mã rời bộ lọc.
 - Bảng **Đang có** hiện mã, giá vào, giá hiện tại và P/L theo giá. **Lịch sử** hiện giá ra,

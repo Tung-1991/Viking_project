@@ -7,6 +7,15 @@ import customtkinter as ctk
 from ..branding import footer_text, git_revision
 
 
+MARKET_COLUMNS = (
+    ("rank", "STT", 40), ("symbol", "Mã", 54), ("price", "Giá", 76), ("change", "+/− %", 64),
+    ("volume_change", "KL ±%", 76), ("preview", "Điều kiện", 148),
+    ("sl", "SL", 69), ("dynamic", "DYNAMIC", 77), ("arm", "ARM", 69),
+    ("buy_ema", "EMA vào", 101), ("sell_ema", "EMA E", 101), ("rsi", "RSI", 105),
+    ("whipsaw", "WHIPSAW", 80),
+)
+
+
 def section(app, parent, title):
     frame = ctk.CTkFrame(parent, fg_color=app.SURFACE, corner_radius=0)
     header = ctk.CTkFrame(frame, fg_color="transparent")
@@ -15,7 +24,7 @@ def section(app, parent, title):
     return frame, header
 
 
-def tree(app, parent, columns, *, height):
+def tree(app, parent, columns, *, height, fixed_columns=False):
     container = ctk.CTkFrame(parent, fg_color=app.SURFACE, corner_radius=0)
     container.pack(fill="both", expand=True, padx=12, pady=(0, 8))
     container.grid_columnconfigure(0, weight=1)
@@ -27,7 +36,7 @@ def tree(app, parent, columns, *, height):
         widget.heading(key, text=label)
         widget.column(key, width=round(width * scale), minwidth=round(min(width, 55) * scale),
                       anchor="w" if key == "status" else "center",
-                      stretch=key in {"prices", "preview", "status"})
+                      stretch=not fixed_columns and key in {"prices", "preview", "status"})
     widget.grid(row=0, column=0, sticky="nsew")
     sy = ttk.Scrollbar(container, orient="vertical", command=widget.yview, style="VikingDesk.Vertical.TScrollbar")
     sy.grid(row=0, column=1, sticky="ns")
@@ -36,6 +45,8 @@ def tree(app, parent, columns, *, height):
 
     def scroll_x(first, last):
         sx.set(first, last)
+        if fixed_columns:
+            return
         if float(first) <= 0 and float(last) >= 1:
             sx.grid_remove()
         elif not sx.winfo_manager():
@@ -145,8 +156,8 @@ def build_layout(app):
 def build_history_layout(app, window):
     frame = ctk.CTkFrame(window, fg_color=app.SURFACE, corner_radius=0)
     frame.pack(fill="both", expand=True, padx=8, pady=8)
-    app.history_tree = tree(app, frame, (("time", "Giờ chốt", 100), ("symbol", "Mã", 58),
-        ("prices", "Vào → Ra", 155), ("pnl", "P/L giá", 80), ("reason", "Lý do", 90)), height=6)
+    app.history_tree = tree(app, frame, (("time", "Thời điểm", 100), ("symbol", "Mã", 58),
+        ("prices", "Vào → Mốc giá", 155), ("pnl", "P/L giá", 80), ("reason", "Sự kiện", 114)), height=6)
     app.history_tree.bind("<Double-Button-1>", app._open_history_details)
     app.history_tree.bind("<Return>", app._open_history_details)
 
@@ -154,15 +165,25 @@ def build_history_layout(app, window):
 def build_market_layout(app, window):
     board = ctk.CTkFrame(window, fg_color=app.SURFACE, corner_radius=0)
     board.pack(fill="both", expand=True, padx=10, pady=8)
-    controls = ctk.CTkFrame(board, fg_color="transparent")
+    controls = ctk.CTkFrame(board, fg_color="transparent", height=46)
     controls.pack(fill="x", padx=12, pady=(0, 6))
-    app.volume_scan_button = app._button(controls, "Quét", app._request_volume_scan, width=110, height=32)
+    controls.pack_propagate(False)
+    app.volume_scan_button = app._button(controls, "Quét", app._request_volume_scan, width=92, height=32)
     app.volume_scan_button.pack(side="right")
+    app.market_export_button = app._button(controls, "Xuất Excel", app._export_market, width=92, height=32,
+                                          fg_color=app.TEXT, hover_color="#384941", state="disabled")
+    app.market_export_button.pack(side="right", padx=(0, 6))
+    app.market_telegram_button = app._button(controls, "Gửi Telegram", app._send_market_telegram, width=112,
+        height=32, fg_color=app.TEXT, hover_color="#384941", state="disabled")
+    app.market_telegram_button.pack(side="right", padx=(0, 6))
     app.volume_label = app._label(controls, "Chờ đủ nến ngày DNSE", 13, app.MUTED, anchor="w", justify="left")
     app.volume_label.pack(side="left", fill="x", expand=True, padx=(0, 8))
-    app.market_tree = tree(app, board, (("symbol", "Mã", 60), ("price", "Giá", 86), ("change", "+/− %", 72),
-        ("volume_change", "VOL +/−", 85), ("preview", "Điều kiện", 160), ("buy_ema", "EMA vào", 105),
-        ("sell_ema", "EMA thoát", 105), ("rsi", "RSI", 105), ("whipsaw", "WHIPSAW", 80)), height=4)
+    app.market_telegram_feedback = app._label(board, "", 12, app.MUTED, anchor="w", height=20)
+    app.market_telegram_feedback.pack(side="bottom", fill="x", padx=12)
+    app.market_tree = tree(app, board, MARKET_COLUMNS, height=4, fixed_columns=True)
+    app.market_tree.heading("volume_change", text="|KL ±%|", command=app._change_market_sort)
+    app.market_tree.bind("<ButtonPress-1>",
+        lambda event: "break" if app.market_tree.identify_region(event.x, event.y) == "separator" else None)
     app.market_tree.bind("<<TreeviewSelect>>", app._select_market)
     app.market_tree.bind("<Double-Button-1>", app._open_market_details)
     app.market_tree.bind("<Return>", app._open_market_details)

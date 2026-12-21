@@ -394,6 +394,8 @@ class VikingSignalParameters:
     volume_pct: float = 20.0
     ema_fast: int = 3
     ema_slow: int = 6
+    e_ema_fast: int = 3
+    e_ema_slow: int = 6
     buy_start: str = "14:00"
     sl_pct: float = 4.0
     buy_rsi_enabled: bool = False
@@ -407,8 +409,12 @@ class VikingSignalParameters:
 
         defaults = asdict(cls())
         raw = {key: values.get(key, default) for key, default in defaults.items()}
+        # Older workspaces used the entry pair for E as well.
+        raw["e_ema_fast"] = values.get("e_ema_fast", raw["ema_fast"])
+        raw["e_ema_slow"] = values.get("e_ema_slow", raw["ema_slow"])
         result = cls(volume_sessions=int(str(raw["volume_sessions"])), volume_pct=float(raw["volume_pct"]),
                      ema_fast=int(str(raw["ema_fast"])), ema_slow=int(str(raw["ema_slow"])),
+                     e_ema_fast=int(str(raw["e_ema_fast"])), e_ema_slow=int(str(raw["e_ema_slow"])),
                      buy_start=str(raw["buy_start"]).strip(), sl_pct=float(raw["sl_pct"]),
                      buy_rsi_enabled=raw["buy_rsi_enabled"] is True,
                      dynamic_retention_pct=float(raw["dynamic_retention_pct"]),
@@ -418,7 +424,9 @@ class VikingSignalParameters:
         if not math.isfinite(result.volume_pct) or result.volume_pct <= 0:
             raise ValueError("Ngưỡng volume phải lớn hơn 0%.")
         if not 1 <= result.ema_fast < result.ema_slow <= 200:
-            raise ValueError("EMA nhanh phải nhỏ hơn EMA chậm, tối đa 200 phiên.")
+            raise ValueError("EMA vào nhanh phải nhỏ hơn EMA vào chậm, tối đa 200 phiên.")
+        if not 1 <= result.e_ema_fast < result.e_ema_slow <= 200:
+            raise ValueError("EMA E nhanh phải nhỏ hơn EMA E chậm, tối đa 200 phiên.")
         validate_buy_window(result.buy_start, "14:45")
         if not 0 < result.sl_pct < 100:
             raise ValueError("SL phải lớn hơn 0% và nhỏ hơn 100%.")

@@ -16,6 +16,23 @@ from ..models import OrderIntent, TradeCycle
 logger = logging.getLogger("VIKING_V2.telegram")
 
 
+def telegram_problem(exc: Exception) -> str:
+    """Give the operator an actionable error without displaying the token URL."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    problems = {400: "Telegram từ chối yêu cầu. Kiểm tra chat ID.",
+                401: "Telegram từ chối token bot.",
+                403: "Bot chưa có quyền gửi vào chat này.",
+                404: "Telegram không tìm thấy bot. Kiểm tra token.",
+                429: "Telegram giới hạn gửi. Thử lại sau."}
+    if status in problems:
+        return problems[status]
+    if isinstance(exc, requests.Timeout):
+        return "Telegram phản hồi quá chậm. Kiểm tra hộp chat trước khi gửi lại."
+    if isinstance(exc, requests.ConnectionError):
+        return "Không kết nối được Telegram. Kiểm tra mạng hoặc proxy."
+    return "Chưa xác nhận được tin gửi. Kiểm tra Telegram và kết nối."
+
+
 class TelegramMessageUnavailable(RuntimeError):
     """The old status message was deleted or can no longer be edited."""
 

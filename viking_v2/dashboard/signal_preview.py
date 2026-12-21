@@ -9,6 +9,7 @@ import math
 from ..config import AppSettings
 from ..rules.business import (StaticRuleParameters, indicator_snapshot,
     average_true_range_snapshot, whipsaw_snapshot, protect_level)
+from ..rules.protection import repeat_trigger_price
 from ..trading.market import VN_TZ, merge_tick_into_daily_bars
 from ..trading.validation import decision_is_fresh, quote_is_fresh, timestamp_value
 
@@ -162,6 +163,15 @@ def preview(symbol, settings, status, cache=None, record=None, *, now=None):
         retention_enabled=params.normal_retention_enabled, retention_until_enabled=params.normal_retention_until_enabled,
         previous_trigger_price=metrics.get("dynamic_trigger_price", 0) if mfe < params.normal_arm_pct else metrics.get("normal_trigger_price", 0))
     protect = exit_details.get("normal_trigger_price", level.trigger_price) if "NORMAL" in effective.bot_em_modes else None
+    stage = exit_details.get("protection_stage")
+    next_trigger = None
+    if not archived and (stage == "ARM" or (stage == "DYN" and exit_details.get("dynamic_start_active"))):
+        # An alert can update the repeat counters after the exit preview was recorded.
+        target = repeat_trigger_price(metrics, stage=stage, policy="ALERT", entry_price=entry_price,
+            repeat=exit_details.get("normal_repeat_enabled", False), step_pct=params.normal_giveback_pct,
+            level=number(exit_details.get("normal_trigger_price")) or 0)
+        if target > entry_price:
+            next_trigger = target
     return {"symbol": symbol, "params": params, "settings": effective, "price": price, "change": change,
         "reference": reference, "ceiling": board_bound(tick.get("ceiling_price", tick.get("ceilingPrice"))),
         "floor": board_bound(tick.get("floor_price", tick.get("floorPrice"))), "high": tick.get("high"), "low": tick.get("low"),
@@ -174,6 +184,9 @@ def preview(symbol, settings, status, cache=None, record=None, *, now=None):
         "whipsaw": f"{count}/{params.whipsaw_n}" if count is not None else f"--/{params.whipsaw_n}",
         "window": deepcopy(details.get("buy_window") or {}), "confirmation": deepcopy(details.get("buy_confirmation") or {}),
         "entry_price": entry_price, "sl": sl, "sl_pct": sl_pct, "tp": tp, "protect": protect,
+        "watch_sl": exit_details.get("sl_price", sl) if record and not archived else None,
+        "watch_dynamic": next_trigger if stage == "DYN" else None,
+        "watch_arm": next_trigger if stage == "ARM" else None,
         "arm_price": entry_price * (1 + params.normal_arm_pct / 100) if entry_price else None,
         "mfe": mfe, "exit_state": exit_details.get("normal_state", "Chờ diễn biến giá"),
         "tracked": record is not None, "exit_active": exit_details.get("indicator_exit_active"),

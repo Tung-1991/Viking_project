@@ -498,6 +498,8 @@ def _run_market_worker(account_id, bridge, logger, parent_closed, desktop_manage
                     dates, settings.viking_signal["volume_pct"], loop_started_at,
                     bridge.read_volume_scan_request(), can_scan=connected,
                 )
+                if settings.telegram_enabled and settings.telegram_chat_id and os.getenv(settings.telegram_token_env, "").strip():
+                    signal_store.queue_weekly_watchlist(signal_volume, now=loop_started_at)
                 entry_symbols = set(signal_volume["candidates"])
                 symbols = list(dict.fromkeys([*signal_volume["candidates"], *signal_store.symbols()]))
                 # Track admission independently of daily volume changes so a repeated cross keeps its ID.
