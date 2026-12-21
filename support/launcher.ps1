@@ -33,6 +33,8 @@ function Invoke-Native {
 }
 
 function Assert-AppStopped {
+    param([switch]$AllowMarketWorker)
+
     $processes = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'"
     foreach ($candidate in $processes) {
         $commandLine = [string]$candidate.CommandLine
@@ -41,7 +43,8 @@ function Assert-AppStopped {
             $commandLine.IndexOf($PythonExe, [StringComparison]::OrdinalIgnoreCase) -ge 0
         )
         if ($sameEnvironment -and $commandLine -match 'viking_v2\.(main|services\.daemon)\b') {
-            throw 'VIKING dang chay. Dong app va launcher cu truoc khi cai package/cap nhat.'
+            if ($AllowMarketWorker -and $Matches[1] -eq 'services.daemon') { continue }
+            throw 'VIKING dang chay. Mo VIKING, chon BOT OFF roi dong cua so truoc khi cai package/cap nhat.'
         }
     }
 }
@@ -515,10 +518,10 @@ function Open-LogFolder {
 
 function Start-App {
     if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) { throw 'Chua co venv. Chon muc 4 > 2 truoc.' }
-    Assert-AppStopped
+    Assert-AppStopped -AllowMarketWorker
     try { Remove-OldUpdateBackups '' }
     catch { Write-Warning '[BACKUP] Chua don duoc ban cu; thu lai lan mo sau.' }
-    Write-Host '[START] Giu console nay de xem log. Ctrl+C hoac dong cua so app de dung.'
+    Write-Host '[START] BOT ON tiep tuc bao sau khi dong cua so. Chon BOT OFF de dung bao.'
     Write-Host '[LOG] viking_v2\runtime\accounts\<account>\logs\YYYY-MM-DD\ (toi da 3 file/ngay, giu 30 ngay).'
     do {
         $savedPreference = $ErrorActionPreference

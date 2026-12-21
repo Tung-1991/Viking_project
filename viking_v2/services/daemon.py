@@ -232,10 +232,55 @@ def active_runtime_symbols(
     return values
 
 
-def run(account_id: str | None = None, *, parent_pipe: bool = False) -> int:
+def run(account_id: str | None = None, *, parent_pipe: bool = False, desktop_managed: bool = False) -> int:
     bridge = RuntimeBridge(account_id)
     worker_lease = AccountLease(bridge.root, "market-worker.lock")
     logger = setup_logging(bridge.log_dir, "daemon")
+    parent_closed = threading.Event()
+
+    if parent_pipe:
+        def watch_parent():
+            try:
+                if sys.stdin is not None:
+                    os.read(sys.stdin.fileno(), 1)
+            except (OSError, ValueError):
+                pass
+            parent_closed.set()
+
+        threading.Thread(target=watch_parent, name="viking-daemon-parent", daemon=True).start()
+
+    def env_revision():
+        try:
+            return config.ENV_PATH.stat().st_mtime_ns
+        except FileNotFoundError:
+            return None
+
+    desktop_managed = desktop_managed and config.VIKING_MODE
+    try:
+        if not desktop_managed:
+            return _run_market_worker(account_id, bridge, logger, parent_closed, False, lambda: False)
+
+        from dotenv import dotenv_values
+
+        revision = env_revision()
+        credentials = dotenv_values(config.ENV_PATH, encoding="utf-8-sig")
+        while True:
+            result = _run_market_worker(account_id, bridge, logger, parent_closed, True,
+                                        lambda: env_revision() != revision)
+            if result is not None:
+                return result
+            revision = env_revision()
+            updated = dotenv_values(config.ENV_PATH, encoding="utf-8-sig")
+            for name in ("DNSE_API_KEY", "DNSE_API_SECRET", load_settings(account_id).telegram_token_env):
+                if updated.get(name) != credentials.get(name):
+                    os.environ[name] = updated.get(name) or ""
+            credentials = updated
+            logger.info("Reloaded Viking connections.")
+    finally:
+        worker_lease.close()
+
+
+def _run_market_worker(account_id, bridge, logger, parent_closed, desktop_managed, connections_changed):
     # Every daemon process begins disarmed, even if a stale file said ON.
     runtime = bridge.read_config() if config.VIKING_MODE else bridge.disarm()
     client = DNSEClient(account_no=None if account_id in {None, "PAPER"} else account_id, log=logger)
@@ -243,7 +288,7 @@ def run(account_id: str | None = None, *, parent_pipe: bool = False) -> int:
     market = MarketDataService(client, ws)
     settings = load_settings(account_id)
     if config.VIKING_MODE:
-        from .signal_tracking import SignalTrackingStore, SignalEngine, strategy_snapshot, viking_strategy
+        from .signal_tracking import SignalTrackingStore, SignalEngine, strategy_snapshot, viking_strategy, run_signal_delivery
         from .signal_volume import SignalVolumeFilter, closed_sessions
         settings = viking_strategy(settings)
         scanner_client = DNSEClient(log=logger)
@@ -316,18 +361,6 @@ def run(account_id: str | None = None, *, parent_pipe: bool = False) -> int:
         nonlocal running
         running = False
 
-    if parent_pipe:
-        def watch_parent():
-            try:
-                # Avoid buffered stdin locks at interpreter shutdown.
-                if sys.stdin is not None:
-                    os.read(sys.stdin.fileno(), 1)
-            except (OSError, ValueError):
-                pass
-            stop()
-
-        threading.Thread(target=watch_parent, name="viking-daemon-parent", daemon=True).start()
-
     signal.signal(signal.SIGINT, stop)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, stop)
@@ -373,6 +406,12 @@ def run(account_id: str | None = None, *, parent_pipe: bool = False) -> int:
         daemon=True,
     )
     heartbeat_thread.start()
+    delivery_thread = None
+    if config.VIKING_MODE:
+        delivery_thread = threading.Thread(target=run_signal_delivery,
+            args=(signal_store, account_id, heartbeat_stop, logger, connections_changed),
+            name="viking-signal-telegram", daemon=True)
+        delivery_thread.start()
     error = ""
     saved_market = market_cache.read()
     saved_market = saved_market if isinstance(saved_market, dict) else {}
@@ -402,6 +441,10 @@ def run(account_id: str | None = None, *, parent_pipe: bool = False) -> int:
     exit_code = 0
     try:
         while running:
+            if parent_closed.is_set() and (not desktop_managed or not signal_store.read()["scan_enabled"]):
+                break
+            if connections_changed():
+                return None
             loop_started_at = time.time()
             cycle_error = ""
             cycle_error_context: dict[str, str] = {}
@@ -1129,6 +1172,8 @@ def run(account_id: str | None = None, *, parent_pipe: bool = False) -> int:
     finally:
         heartbeat_stop.set()
         heartbeat_thread.join(timeout=max(1.0, config.HEARTBEAT_SECONDS + 0.5))
+        if delivery_thread is not None:
+            delivery_thread.join()
         market.stop()
         if config.VIKING_MODE:
             volume_filter.stop.set()
@@ -1149,7 +1194,6 @@ def run(account_id: str | None = None, *, parent_pipe: bool = False) -> int:
             )
         )
         logger.info("%s daemon stopped.", APP_NAME)
-        worker_lease.close()
     return exit_code
 
 
@@ -1157,8 +1201,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"{APP_NAME} static-rule daemon")
     parser.add_argument("--account", default=config.active_account_id())
     parser.add_argument("--parent-pipe", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--desktop-managed", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    return run(args.account, parent_pipe=args.parent_pipe)
+    return run(args.account, parent_pipe=args.parent_pipe, desktop_managed=args.desktop_managed)
 
 
 if __name__ == "__main__":

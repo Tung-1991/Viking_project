@@ -86,7 +86,7 @@ def test_fifty_symbols_use_one_blackbox_four_buys_only_selected_exits(desk):
     assert len([e for e in raw["outbox"].values() if e["kind"] == "BUY"]) == 4
     exits = [e for e in raw["outbox"].values() if e["kind"] == "E"]
     assert {e["signal_id"] for e in exits} == set(selected)
-    assert all(row["status"] != "CLOSED" for row in desk.store.records())
+    assert all(row["status"] == "CLOSED" and row["close_reason"] == "E" for row in desk.store.records())
     assert not (desk.root / "pending_orders.json").exists()
     assert not (desk.root / "paper_state.json").exists()
 
@@ -130,12 +130,13 @@ def test_late_follow_pause_and_restart_preserve_price_high_and_configuration(des
     assert row["status"] == "FOLLOWING"
 
 
-def test_tp_and_e_are_observations_not_fills_and_do_not_auto_close(desk):
+def test_tp_keeps_tracking_and_ema_closes_the_simulation(desk):
     step(desk)
     key = follow(desk)
     step(desk, price=11)
     for _ in range(5):
         step(desk, price=11)
+    assert desk.store.open_for("VPB")["reported"] == {"TP": 1}
     step(desk, price=10.5, sell=True)
     for _ in range(5):
         step(desk, price=10.5, sell=True)
@@ -143,13 +144,10 @@ def test_tp_and_e_are_observations_not_fills_and_do_not_auto_close(desk):
     assert [e["kind"] for e in events].count("TP") == 1
     assert [e["kind"] for e in events].count("E") == 1
     row = desk.store.records()[0]
-    assert row["status"] == "FOLLOWING" and row["reported"] == {"TP": 1, "E": 1}
+    assert row["status"] == "CLOSED" and row["reported"] == {"TP": 1, "E": 1}
+    assert row["close_reason"] == "E" and row["last_price"] == 10.5
     assert row["metrics"]["indicator_exit_state"]["filled_episode"] == 0
-    step(desk, sell=False)
-    step(desk, sell=True)
-    assert len([e for e in desk.store.read()["outbox"].values() if e["kind"] == "E"]) == 2
-    desk.store.transition([key, key], "EXIT", now=desk.now)
-    closed = deepcopy(desk.store.records()[0])
+    closed = deepcopy(row)
     desk.store.transition([key], "FOLLOW", now=desk.now)
     desk.store.transition([key], "EXIT", now=desk.now)
     step(desk)
@@ -166,8 +164,8 @@ def test_removed_watchlist_symbol_keeps_its_exit_tracking(desk):
     context["entry_allowed"] = False
     desk.settings.watchlist = []
     desk.engine.process(context, desk.settings, tick, now=desk.now)
-    assert desk.store.symbols() == ["VPB"]
-    assert desk.store.records()[0]["last_exit"] == "E"
+    assert desk.store.symbols() == []
+    assert desk.store.records()[0]["close_reason"] == "E"
 
 
 @pytest.mark.parametrize("fault", ["stale", "unknown", "other_symbol", "outside", "bucket"])
@@ -224,16 +222,15 @@ def test_delivery_retry_shared_lease_and_old_callback_cannot_resurrect(desk):
     assert desk.store.claim(now=desk.now + 100) is None
 
 
-def test_pause_drops_old_exit_and_resume_only_sends_current_valid_stage(desk):
+def test_paused_simulation_closes_without_sending_exit_notice(desk):
     step(desk)
     key = follow(desk)
-    step(desk, sell=True)
     desk.store.transition([key], "PAUSE", now=desk.now)
-    step(desk, sell=False)
+    step(desk, buy=False, sell=True, price=10.25)
     desk.store.transition([key], "FOLLOW", now=desk.now)
-    step(desk, sell=False)
-    assert not [e for e in desk.store.read()["outbox"].values()
-                if e["kind"] == "E" and desk.store.eligible(e, desk.store.records()[0], desk.now)]
+    row = desk.store.records()[0]
+    assert row["status"] == "CLOSED" and row["last_price"] == 10.25
+    assert [event["kind"] for event in desk.store.read()["outbox"].values()] == ["BUY"]
 
 
 def test_arm_reuses_formula_and_recovers_new_round_without_share_counts(desk):
@@ -284,7 +281,9 @@ def test_restart_dedup_uses_real_cross_identity_and_does_not_reopen_old_cross(de
 def test_stale_decision_and_unknown_evidence_never_authorize_old_exit(desk):
     step(desk)
     follow(desk)
+    desk.store.set_enabled(False)
     step(desk, sell=True)
+    desk.store.set_enabled(True)
     context, tick = sample(desk, sell=True)
     context["observation_time"] = datetime.fromtimestamp(desk.now - 1000, VN_TZ).isoformat()
     before = deepcopy(desk.store.records())
@@ -294,22 +293,55 @@ def test_stale_decision_and_unknown_evidence_never_authorize_old_exit(desk):
     context["indicator_snapshot"]["sell_ema_fast"] = None
     desk.engine.process(context, desk.settings, tick, now=desk.now)
     row = desk.store.records()[0]
-    event = next(e for e in desk.store.read()["outbox"].values() if e["kind"] == "E")
     assert row["metrics"]["indicator_exit_state"]["active"]
-    assert not desk.store.eligible(event, row, desk.now)
+    assert row["status"] == "FOLLOWING"
+    assert not any(event["kind"] == "E" for event in desk.store.read()["outbox"].values())
 
 
-def test_resume_can_deliver_an_unsent_exit_only_if_condition_still_holds(desk):
+@pytest.mark.parametrize(("price", "reason"), [(9.5, "SL"), (10.3, "E")])
+def test_terminal_notice_retries_after_restart_with_the_frozen_price(desk, price, reason):
     step(desk)
     key = follow(desk)
-    step(desk, sell=True)
-    desk.store.transition([key], "PAUSE", now=desk.now)
-    step(desk, sell=True)
-    desk.store.transition([key], "FOLLOW", now=desk.now)
-    step(desk, sell=True)
-    raw = desk.store.read()
-    event = next(e for e in raw["outbox"].values() if e["kind"] == "E")
-    assert desk.store.eligible(event, raw["signals"][key], desk.now)
+    exit_at = desk.now
+    step(desk, buy=False, sell=True, price=price)
+    closed = deepcopy(desk.store.records()[0])
+    assert closed["id"] == key and closed["status"] == "CLOSED"
+    assert closed["close_reason"] == reason and closed["closed_at"] == exit_at
+    claim = desk.store.claim(now=desk.now, destination="offline")
+    assert claim["kind"] == reason and claim["terminal"] and claim["price"] == price
+    assert not desk.store.eligible(claim, closed, desk.now + 86400)
+    desk.store.finish(claim, success=False, now=desk.now)
+    desk.store = SignalTrackingStore(desk.root)
+    desk.engine = SignalEngine(desk.store, RuleStateStore(desk.root / "signal_rules.json"))
+    step(desk, buy=False, sell=False, price=12)
+    assert desk.store.records() == [closed]
+    desk.now += 31
+    sent = []
+    client = SimpleNamespace(send_message=lambda chat, message: sent.append(message))
+    assert deliver_signal(desk.store, client, "offline", now=desk.now)
+    assert f"P/L MÔ PHỎNG {(price / 10 - 1) * 100:+.2f}%" in sent[0]
+    assert f"GIÁ RA MÔ PHỎNG {price * 1000:,.0f}đ" in sent[0]
+    assert not deliver_signal(desk.store, client, "offline", now=desk.now)
+
+
+def test_legacy_reported_ema_closes_on_fresh_evidence_without_sending_again(desk):
+    step(desk)
+    key = follow(desk)
+    desk.store.set_enabled(False)
+    step(desk, buy=False, sell=True, price=10.3)
+    with desk.store.database:
+        raw = desk.store.read()
+        row = raw["signals"][key]
+        episode = row["metrics"]["indicator_exit_state"]["episode"]
+        row["reported"]["E"] = episode
+        event_id = desk.store.enqueue(raw, row, "E", str(episode), desk.now)
+        raw["outbox"][event_id]["sent_at"] = desk.now
+        desk.store.store.write(raw)
+    desk.store.set_enabled(True)
+    step(desk, buy=False, sell=True, price=10.2)
+    row = desk.store.records()[0]
+    assert row["status"] == "CLOSED" and row["last_price"] == 10.2
+    assert desk.store.claim(now=desk.now) is None
 
 
 def test_delivery_uses_reference_message_and_never_order_or_fill_language(desk):
@@ -385,7 +417,8 @@ def test_vn100_signal_requires_eligible_ema_cross_and_preserves_exit_snapshot(de
     observe(allowed=False, current=9.61)
     observe(allowed=False, current=price, falling=sell)
     assert [event["kind"] for event in desk.store.read()["outbox"].values()] == ["BUY", expected]
-    assert desk.store.records()[0]["last_exit"] == expected
+    row = desk.store.records()[0]
+    assert row["status"] == "CLOSED" and row["close_reason"] == expected
 
 
 def test_buy_rsi_switch_requires_rising_rsi_alongside_valid_ema_cross(desk):
@@ -499,7 +532,8 @@ def test_existing_signal_keeps_its_exit_modes_after_dynamic_is_enabled(desk):
     assert row["strategy"]["bot_em_modes"] == ["IND_EXIT"]
     assert not row["last_exit"] and "protection_stage" not in row["preview"]["exit"]
     step(desk, price=9.6)
-    assert row["id"] == desk.store.open_for("VPB")["id"]
+    assert desk.store.open_for("VPB") is None
+    assert desk.store.records()[0]["id"] == row["id"]
     assert [e["kind"] for e in desk.store.read()["outbox"].values()] == ["BUY", "SL"]
 
 
@@ -524,6 +558,7 @@ def test_bot_off_still_computes_preview_but_cannot_create_or_deliver_signals(des
     step(desk, price=11, sell=True)
     row = desk.store.records()[0]
     assert row["id"] == key and row["last_price"] == 11 and not row["last_exit"]
+    assert row["status"] == "FOLLOWING"
     assert row["preview"]["exit"]
     assert not [e for e in desk.store.read()["outbox"].values() if e["kind"] != "BUY"]
     assert desk.store.claim(now=desk.now) is None

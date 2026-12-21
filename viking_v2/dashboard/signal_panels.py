@@ -5,19 +5,19 @@ from tkinter import ttk
 import customtkinter as ctk
 
 from ..branding import footer_text, git_revision
-from ..services.signal_tracking import STATUSES
 
 
 def section(app, parent, title):
-    frame = ctk.CTkFrame(parent, fg_color=app.SURFACE, corner_radius=10,
-                         border_width=1, border_color="#D5DFEB")
-    app._label(frame, title, 12, app.BLUE, anchor="w").pack(fill="x", padx=12, pady=(8, 4))
-    return frame
+    frame = ctk.CTkFrame(parent, fg_color=app.SURFACE, corner_radius=0)
+    header = ctk.CTkFrame(frame, fg_color="transparent")
+    header.pack(fill="x", padx=12, pady=(6, 4))
+    app._label(header, title, 15, weight="bold").pack(side="left")
+    return frame, header
 
 
 def tree(app, parent, columns, *, height):
-    container = ctk.CTkFrame(parent, fg_color=app.SURFACE, corner_radius=6)
-    container.pack(fill="both", expand=True, padx=8, pady=(0, 7))
+    container = ctk.CTkFrame(parent, fg_color=app.SURFACE, corner_radius=0)
+    container.pack(fill="both", expand=True, padx=12, pady=(0, 8))
     container.grid_columnconfigure(0, weight=1)
     container.grid_rowconfigure(0, weight=1)
     widget = ttk.Treeview(container, columns=tuple(key for key, _, _ in columns), show="headings",
@@ -26,18 +26,26 @@ def tree(app, parent, columns, *, height):
     for key, label, width in columns:
         widget.heading(key, text=label)
         widget.column(key, width=round(width * scale), minwidth=round(min(width, 55) * scale),
-                      anchor="center", stretch=key in {"preview", "status", "entry_at"})
+                      anchor="w" if key == "status" else "center",
+                      stretch=key in {"prices", "preview", "status"})
     widget.grid(row=0, column=0, sticky="nsew")
-    sy = ttk.Scrollbar(container, orient="vertical", command=widget.yview)
+    sy = ttk.Scrollbar(container, orient="vertical", command=widget.yview, style="VikingDesk.Vertical.TScrollbar")
     sy.grid(row=0, column=1, sticky="ns")
-    sx = ttk.Scrollbar(container, orient="horizontal", command=widget.xview)
+    sx = ttk.Scrollbar(container, orient="horizontal", command=widget.xview, style="VikingDesk.Horizontal.TScrollbar")
     sx.grid(row=1, column=0, sticky="ew")
-    widget.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
-    widget.tag_configure("BUY", background="#EDF8F0", foreground="#176738")
-    widget.tag_configure("FOLLOWING", background="#EDF8F0")
-    widget.tag_configure("PAUSED", background="#FFF7E6")
-    widget.tag_configure("CLOSED", foreground="#7C8B9C")
-    widget.tag_configure("cached", foreground="#607086")
+
+    def scroll_x(first, last):
+        sx.set(first, last)
+        if float(first) <= 0 and float(last) >= 1:
+            sx.grid_remove()
+        elif not sx.winfo_manager():
+            sx.grid()
+
+    widget.configure(yscrollcommand=sy.set, xscrollcommand=scroll_x)
+    widget.tag_configure("BUY", foreground=app.ACCENT)
+    widget.tag_configure("PAUSED", foreground="#795621")
+    widget.tag_configure("CLOSED", foreground=app.MUTED)
+    widget.tag_configure("cached", foreground=app.MUTED)
     return widget
 
 
@@ -59,131 +67,139 @@ def sync_rows(widget, rows):
 
 
 def build_layout(app):
-    app.grid_columnconfigure(0, weight=0)
-    app.grid_columnconfigure(1, weight=1)
+    app.grid_columnconfigure(0, weight=1)
     app.grid_rowconfigure(0, weight=1)
-    app.left = ctk.CTkScrollableFrame(app, width=312, fg_color=app.SURFACE, corner_radius=0)
-    app.left.grid(row=0, column=0, sticky="nsew")
-    left = app.left
-    brand = ctk.CTkFrame(left, fg_color="transparent")
-    brand.pack(fill="x", padx=10, pady=(8, 4))
-    app._label(brand, "VIKING", 27, app.BLUE, anchor="w").pack(side="left")
-    app._label(brand, "TÍN HIỆU CKCS", 10, app.MUTED).pack(side="right", pady=(8, 0))
-    app.session_label = app._label(left, "PHIÊN · Chờ dữ liệu", 12, app.MUTED, anchor="w")
-    app.session_label.pack(fill="x", padx=12, pady=2)
-    app.health_label = app._label(left, "DNSE · Chưa cấu hình\nTelegram · Chưa bật", 11,
-                                   app.MUTED, anchor="w", justify="left")
-    app.health_label.pack(fill="x", padx=12, pady=(0, 6))
-    toolbar = ctk.CTkFrame(left, fg_color="transparent")
-    toolbar.pack(fill="x", padx=10)
-    app.scan_button = app._button(toolbar, "BOT OFF", app._toggle_scan, width=135)
-    app.scan_button.pack(side="left", fill="x", expand=True, padx=(0, 5))
-    app._button(toolbar, "KẾT NỐI", app._open_connections, width=135).pack(side="left", fill="x", expand=True)
-    app._label(left, "BOT ON · báo BUY và EXIT đang theo dõi\nBOT OFF · dừng báo, vẫn cập nhật giá", 10,
-                app.MUTED, anchor="w", justify="left", wraplength=295).pack(fill="x", padx=12, pady=(5, 6))
-
-    quote = section(app, left, "GIÁ / THÔNG TIN MÃ")
-    quote.pack(fill="x", padx=8, pady=5)
-    app.symbol_picker = ctk.CTkOptionMenu(quote, variable=app.symbol, values=["--"],
-        fg_color="#E7EFF8", button_color=app.BLUE, text_color=app.TEXT,
-        command=lambda _: app._select_symbol())
-    app.symbol_picker.pack(fill="x", padx=10, pady=(0, 5))
-    app.quote_label = app._label(quote, "--", 31, app.BLUE)
-    app.quote_label.pack(fill="x", padx=10)
-    app.change_label = app._label(quote, "-- / --%", 12, app.MUTED)
-    app.change_label.pack(fill="x", padx=10)
-    app.quote_time_label = app._label(quote, "Chờ giá DNSE", 10, app.MUTED, wraplength=285)
-    app.quote_time_label.pack(fill="x", padx=10, pady=(1, 7))
-    grid = ctk.CTkFrame(quote, fg_color="transparent")
-    grid.pack(fill="x", padx=8, pady=(0, 8))
-    app.quote_metrics = {}
-    for index, (key, title, color) in enumerate((
-            ("reference", "THAM CHIẾU", app.MUTED), ("ceiling", "TRẦN", "#7C3AED"),
-            ("floor", "SÀN", "#00839C"), ("high", "CAO NHẤT", "#15803D"),
-            ("low", "THẤP NHẤT", "#DC2626"), ("volume", "KHỐI LƯỢNG", app.MUTED))):
-        col, row = index % 3, index // 3
-        grid.grid_columnconfigure(col, weight=1, uniform="quote")
-        cell = ctk.CTkFrame(grid, fg_color="#F1F5FA", corner_radius=6)
-        cell.grid(row=row, column=col, sticky="nsew", padx=2, pady=2)
-        app._label(cell, title, 9, color).pack(padx=2, pady=(4, 0))
-        value = app._label(cell, "--", 12, color)
-        value.pack(pady=(0, 4))
-        app.quote_metrics[key] = value
-
-    watch = section(app, left, "LỌC VOLUME VN100")
-    watch.pack(fill="x", padx=8, pady=5)
-    app.volume_label = app._label(watch, "Chờ đủ nến ngày DNSE", 11, app.MUTED, justify="left", anchor="w")
-    app.volume_label.pack(fill="x", padx=12, pady=(0, 5))
-    app._button(watch, "THAM SỐ TÍN HIỆU", app._open_signal_settings, height=30).pack(fill="x", padx=8, pady=(2, 8))
-    app._label(left, footer_text(git_revision()), 10, app.MUTED).pack(fill="x", pady=9)
-
     main = app.right = ctk.CTkFrame(app, fg_color="transparent")
-    main.grid(row=0, column=1, sticky="nsew", padx=12, pady=12)
+    main.grid(row=0, column=0, sticky="nsew", padx=14, pady=(8, 0))
     main.grid_columnconfigure(0, weight=1)
-    main.grid_rowconfigure(1, weight=4, minsize=130)
-    main.grid_rowconfigure(2, weight=2, minsize=120)
-    main.grid_rowconfigure(3, weight=0)
+    main.grid_rowconfigure(1, weight=1)
+
     header = ctk.CTkFrame(main, fg_color="transparent")
-    header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-    app._label(header, "THEO DÕI THỊ TRƯỜNG", 18, app.TEXT).pack(side="left")
-    app.count_label = app._label(header, "", 11, app.MUTED)
-    app.count_label.pack(side="right")
+    header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+    app._label(header, "VIKING", 20, weight="bold").pack(side="left", padx=(0, 14))
+    app.scan_button = app._button(header, "BOT OFF", app._toggle_scan, width=87, height=30,
+                                  fg_color=app.TEXT, hover_color="#384941")
+    app.scan_button.pack(side="right", padx=(8, 0))
+    app.health_label = app._label(header, "Chờ dữ liệu", 11, app.MUTED, anchor="w")
+    app.health_label.pack(side="left", fill="x", expand=True)
+
+    menubar = tk.Menu(app)
+    view = tk.Menu(menubar, tearoff=False)
+    view.add_command(label="Watchlist VN100", command=app._open_market)
+    view.add_command(label="Lịch sử", command=app._open_history)
+    menubar.add_cascade(label="Xem", menu=view)
+    settings = tk.Menu(menubar, tearoff=False)
+    settings.add_command(label="Kết nối", command=app._open_connections)
+    settings.add_command(label="Tham số tín hiệu", command=app._open_signal_settings)
+    menubar.add_cascade(label="Cài đặt", menu=settings)
+    app.configure(menu=menubar)
+
     scale = ctk.ScalingTracker.get_widget_scaling(app)
     style = ttk.Style(app)
     style.theme_use("clam")
     style.configure("VikingDesk.Treeview", background=app.SURFACE, fieldbackground=app.SURFACE,
-        foreground=app.TEXT, rowheight=round(28 * scale), font=("Segoe UI", -round(12 * scale)), borderwidth=0)
-    style.configure("VikingDesk.Treeview.Heading", background="#E7EEF7", foreground=app.TEXT,
-        font=("Segoe UI", -round(12 * scale), "bold"), padding=(5, round(7 * scale)), relief="flat")
-    style.map("VikingDesk.Treeview", background=[("selected", app.BLUE)], foreground=[("selected", "white")])
-    board = section(app, main, "BẢNG MÃ · PREVIEW ENTRY / EXIT")
-    board.grid(row=1, column=0, sticky="nsew", pady=(0, 7))
-    app.market_tree = tree(app, board, (("symbol", "MÃ", 52), ("price", "GIÁ", 72), ("change", "+/- %", 65),
-        ("volume_change", "VOL +/-", 75), ("preview", "PREVIEW", 145), ("buy_ema", "EMA BUY", 135), ("sell_ema", "EMA SELL", 135),
-        ("rsi", "RSI", 105), ("whipsaw", "WHIPSAW", 80)), height=6)
-    app.market_tree.bind("<<TreeviewSelect>>", app._select_market)
+        foreground=app.TEXT, rowheight=round(27 * scale), font=("Segoe UI", -round(12 * scale)), borderwidth=0)
+    style.configure("VikingDesk.Treeview.Heading", background="#EDF0ED", foreground=app.TEXT,
+        font=("Segoe UI", -round(11 * scale), "bold"), padding=(5, round(6 * scale)), relief="flat")
+    style.map("VikingDesk.Treeview", background=[("selected", "#DDECE4")], foreground=[("selected", app.TEXT)])
+    for orientation in ("Horizontal", "Vertical"):
+        style.configure(f"VikingDesk.{orientation}.TScrollbar", background="#DFE5DF", troughcolor=app.SURFACE,
+                        bordercolor=app.SURFACE, lightcolor=app.SURFACE, darkcolor=app.SURFACE,
+                        arrowcolor=app.MUTED, width=max(8, round(10 * scale)))
 
-    signals = section(app, main, "TÍN HIỆU / THEO DÕI EXIT")
-    signals.grid(row=2, column=0, sticky="nsew", pady=(0, 7))
-    controls = ctk.CTkFrame(signals, fg_color="transparent")
-    controls.pack(fill="x", padx=8, pady=(0, 4))
-    app.filter_picker = ctk.CTkOptionMenu(controls, variable=app.filter, values=["Tất cả", *STATUSES.values()],
-        fg_color=app.BLUE, width=150, height=26, font=("Segoe UI", 11), command=lambda _: app._render_signals())
-    app.filter_picker.pack(side="left")
-    app._label(controls, "Chuột phải: theo dõi / tạm ngừng / EXIT", 10, app.MUTED).pack(side="right")
-    app.signal_tree = tree(app, signals, (("symbol", "MÃ", 50), ("entry_price", "ENTRY", 70),
-        ("last_price", "GIÁ", 70), ("change", "+/- %", 60), ("preview", "PREVIEW", 130),
-        ("sl", "SL", 70), ("tp", "TP", 70), ("protect", "BẢO VỆ", 78),
-        ("status", "TRẠNG THÁI", 105), ("last_exit", "EXIT", 65), ("id", "ID", 67),
-        ("entry_at", "LÚC ENTRY", 110)), height=4)
+    signals = ctk.CTkFrame(main, fg_color=app.SURFACE, corner_radius=0)
+    signals.grid(row=1, column=0, sticky="nsew")
+    app._label(signals, "Đang có", 13, weight="bold", anchor="w").pack(fill="x", padx=12)
+    app.signal_tree = tree(app, signals, (("symbol", "Mã", 58), ("prices", "Vào → Hiện tại", 158),
+        ("pnl", "P/L giá", 85), ("status", "Trạng thái", 115)), height=6)
     app.signal_tree.bind("<Button-3>", app._context_menu)
     app.signal_tree.bind("<Control-a>", app._select_all)
     app.signal_tree.bind("<<TreeviewSelect>>", app._select_signal)
-    app.menu = tk.Menu(app, tearoff=False, bg="#FFFFFF", fg=app.TEXT, activebackground="#DCEAF7")
-    for label, action in (("THEO DÕI / TIẾP TỤC", "FOLLOW"), ("TẠM NGỪNG BÁO", "PAUSE"), ("EXIT — KẾT THÚC", "EXIT")):
+    app.signal_tree.bind("<Double-Button-1>", app._open_signal_details)
+    app.signal_tree.bind("<Return>", app._open_signal_details)
+    app.menu = tk.Menu(app, tearoff=False, bg=app.SURFACE, fg=app.TEXT, activebackground="#DDECE4")
+    for label, action in (("Bật báo thoát", "FOLLOW"), ("Tạm ngừng báo", "PAUSE"), ("Kết thúc mô phỏng", "EXIT")):
         app.menu.add_command(label=label, command=lambda a=action: app._transition(a))
+    app.menu.add_separator()
+    app.menu.add_command(label="Chi tiết", command=app._open_signal_details)
 
-    app.preview_frame = section(app, main, "PREVIEW · CHỈ ĐỌC")
-    app.preview_frame.grid(row=3, column=0, sticky="ew", pady=(0, 4))
-    app.preview_source = app._label(app.preview_frame, "Chọn mã để xem preview", 10, app.MUTED, anchor="w")
-    app.preview_source.pack(fill="x", padx=12, pady=(0, 4))
-    cards = ctk.CTkFrame(app.preview_frame, fg_color="transparent")
-    cards.pack(fill="x", padx=6, pady=(0, 7))
-    app.preview_labels = {}
-    for index, (key, title) in enumerate((("entry", "ENTRY / GIAO CẮT"), ("indicators", "EMA / RSI / ATR"),
-                                        ("whipsaw", "WHIPSAW / XÁC NHẬN"), ("exit", "ĐIỀU KIỆN EXIT"))):
-        cards.grid_columnconfigure(index, weight=1, uniform="previews")
-        card = ctk.CTkFrame(cards, fg_color="#F1F5FA", corner_radius=7)
-        card.grid(row=0, column=index, sticky="nsew", padx=3)
-        app._label(card, title, 10, app.BLUE, anchor="w").pack(fill="x", padx=9, pady=(7, 3))
-        body = app._label(card, "--", 11, app.TEXT, anchor="nw", justify="left")
-        body.pack(fill="both", expand=True, padx=9, pady=(0, 8))
-        app.preview_labels[key] = body
-    def wrap_previews(_event=None):
-        for label in app.preview_labels.values():
-            label.configure(wraplength=max(100, int(label.winfo_width() / scale) - 8))
-    cards.bind("<Configure>", wrap_previews)
-    app.notice_label = app._label(main, "Tín hiệu tham chiếu qua Telegram", 10,
-                                  app.MUTED, anchor="w")
-    app.notice_label.grid(row=4, column=0, sticky="ew", pady=(3, 0))
+    app.inline_panel = ctk.CTkFrame(main, fg_color=app.SURFACE, corner_radius=0)
+    bar = ctk.CTkFrame(app.inline_panel, fg_color="transparent")
+    bar.pack(fill="x", padx=10, pady=(3, 0))
+    app.panel_title = app._label(bar, "", 13, weight="bold")
+    app.panel_title.pack(side="left")
+    ctk.CTkButton(bar, text="Đóng", command=app._hide_panel, height=24, width=52, corner_radius=0,
+                  font=("Segoe UI", 11), fg_color=app.SURFACE, hover_color=app.LINE,
+                  text_color=app.MUTED).pack(side="right")
+    app.panel_content = ctk.CTkFrame(app.inline_panel, fg_color="transparent")
+    app.panel_content.pack(fill="both", expand=True)
+
+    footer = ctk.CTkFrame(main, fg_color="transparent")
+    footer.grid(row=3, column=0, sticky="ew")
+    app.notice_label = app._label(footer, "", 11, app.MUTED, height=21, anchor="w")
+    app.notice_label.pack(side="left")
+    app._label(footer, footer_text(git_revision()), 10, app.MUTED, height=21).pack(side="right")
     app._render_signals()
+
+
+def build_history_layout(app, window):
+    frame = ctk.CTkFrame(window, fg_color=app.SURFACE, corner_radius=0)
+    frame.pack(fill="both", expand=True, padx=8, pady=8)
+    app.history_tree = tree(app, frame, (("time", "Giờ chốt", 100), ("symbol", "Mã", 58),
+        ("prices", "Vào → Ra", 155), ("pnl", "P/L giá", 80), ("reason", "Lý do", 90)), height=6)
+    app.history_tree.bind("<Double-Button-1>", app._open_history_details)
+    app.history_tree.bind("<Return>", app._open_history_details)
+
+
+def build_market_layout(app, window):
+    board = ctk.CTkFrame(window, fg_color=app.SURFACE, corner_radius=0)
+    board.pack(fill="both", expand=True, padx=10, pady=8)
+    app.volume_label = app._label(board, "Chờ đủ nến ngày DNSE", 11, app.MUTED, anchor="w")
+    app.volume_label.pack(fill="x", padx=12)
+    app.market_tree = tree(app, board, (("symbol", "Mã", 60), ("price", "Giá", 86), ("change", "+/− %", 72),
+        ("volume_change", "VOL +/−", 85), ("preview", "Điều kiện", 160), ("buy_ema", "EMA vào", 105),
+        ("sell_ema", "EMA thoát", 105), ("rsi", "RSI", 105), ("whipsaw", "WHIPSAW", 80)), height=4)
+    app.market_tree.bind("<<TreeviewSelect>>", app._select_market)
+    app.market_tree.bind("<Double-Button-1>", app._open_market_details)
+    app.market_tree.bind("<Return>", app._open_market_details)
+
+
+def build_details_layout(app, window):
+    app.preview_frame, quote = section(app, window, "Giá")
+    app.preview_frame.pack(fill="both", expand=True, padx=10, pady=8)
+    app.quote_label = app._label(quote, "--", 18, weight="bold")
+    app.quote_label.pack(side="left", padx=(10, 0))
+    app.change_label = app._label(quote, "", 12, app.MUTED)
+    app.change_label.pack(side="left", padx=7)
+    app.preview_source = app._label(app.preview_frame, "", 11, app.MUTED, anchor="w")
+    app.preview_source.pack(fill="x", padx=12)
+    metrics = ctk.CTkFrame(app.preview_frame, fg_color="#F3F5F2", corner_radius=0)
+    metrics.pack(fill="x", padx=12, pady=(0, 4))
+    app.quote_metrics = {}
+    for index, (key, title) in enumerate((("reference", "Tham chiếu"), ("ceiling", "Trần"),
+                                         ("floor", "Sàn"), ("high", "Cao nhất"),
+                                         ("low", "Thấp nhất"), ("volume", "Khối lượng"))):
+        col = index % 3
+        metrics.grid_columnconfigure(col, weight=1, uniform="quotes")
+        cell = ctk.CTkFrame(metrics, fg_color="transparent")
+        cell.grid(row=index // 3, column=col, sticky="ew", padx=8, pady=3)
+        app._label(cell, title, 11, app.MUTED, height=19).pack(side="left")
+        value = app._label(cell, "--", 12, height=19)
+        value.pack(side="left", padx=(6, 0))
+        app.quote_metrics[key] = value
+
+    details = ctk.CTkFrame(app.preview_frame, fg_color="transparent")
+    details.pack(fill="x", padx=12, pady=(0, 9))
+    app.preview_labels = {}
+    for index, (key, title) in enumerate((("entry", "Điều kiện vào"), ("exit", "Mốc thoát"),
+                                        ("indicators", "Chỉ báo"), ("whipsaw", "Bộ lọc"))):
+        col = index % 2
+        details.grid_columnconfigure(col, weight=1, uniform="previews")
+        column = ctk.CTkFrame(details, fg_color="transparent")
+        column.grid(row=index // 2, column=col, sticky="nsew", padx=(0, 10), pady=(0, 8))
+        app._label(column, title, 12, weight="bold", anchor="w", height=22).pack(fill="x")
+        body = app._label(column, "--", 12, anchor="nw", justify="left", height=0)
+        body.pack(fill="both", expand=True)
+        column.bind("<Configure>", lambda event, label=body: label.configure(
+            wraplength=max(75, int(event.width / ctk.ScalingTracker.get_widget_scaling(app)) - 3)))
+        app.preview_labels[key] = body

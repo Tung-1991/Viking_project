@@ -149,6 +149,90 @@ def test_viking_daemon_stops_when_ui_closes_its_input_pipe(tmp_path):
         child.stdout.close()
 
 
+def test_desktop_worker_sends_after_window_closes_and_stops_when_bot_is_off(tmp_path):
+    from viking_v2.services.signal_tracking import SignalTrackingStore
+
+    root = tmp_path / "accounts" / "PAPER"
+    store = SignalTrackingStore(root)
+    store.set_enabled(True)
+    env_path = tmp_path / ".env"
+    env_path.write_text("TELE_BOT_KEY=offline-original\n", encoding="utf-8")
+    script = textwrap.dedent("""
+        import os, socket, sys
+        from pathlib import Path
+        import dotenv
+        dotenv.load_dotenv = lambda *args, **kwargs: False
+        for key in list(os.environ):
+            if key.startswith(('DNSE_', 'TELE_', 'TELEGRAM_')):
+                os.environ.pop(key)
+        def blocked(*args, **kwargs):
+            raise AssertionError('Unexpected network')
+        socket.socket.connect = socket.socket.connect_ex = socket.create_connection = blocked
+        from viking_v2 import config
+        from viking_v2.services import signal_tracking
+        from viking_v2.services.daemon import run
+        config.RUNTIME_ROOT = Path(sys.argv[1])
+        config.ACCOUNTS_ROOT = config.RUNTIME_ROOT / 'accounts'
+        config.ENV_PATH = config.RUNTIME_ROOT / '.env'
+        os.environ['TELE_BOT_KEY'] = 'offline-original'
+        settings = config.load_settings('PAPER')
+        settings.telegram_enabled = True
+        settings.telegram_chat_id = 'offline'
+        config.save_settings(settings, 'PAPER')
+        class FakeTelegram:
+            def __init__(self, token):
+                self.token = token
+                self.session = self
+            def close(self):
+                pass
+            def send_message(self, chat, message):
+                assert chat == 'offline'
+                assert 'TÍN HIỆU THAM CHIẾU' in message
+                (config.RUNTIME_ROOT / 'sent.txt').write_text(self.token, encoding='utf-8')
+                return {'message_id': 17}
+        signal_tracking.TelegramClient = FakeTelegram
+        raise SystemExit(run('PAPER', parent_pipe=True, desktop_managed=True))
+    """)
+    child = subprocess.Popen([sys.executable, "-X", "utf8", "-c", script, str(tmp_path)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    status = root / "state" / "runtime_status.json"
+    try:
+        deadline = time.monotonic() + 10
+        while not status.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert status.exists() and child.poll() is None
+        child.stdin.close()
+        replacement = env_path.with_suffix(".tmp")
+        replacement.write_text("TELE_BOT_KEY=offline-reloaded\n", encoding="utf-8")
+        replacement.replace(env_path)
+        # Wait for the worker to initialize the updated connection after the
+        # detached state, then create a fresh reference signal in its outbox.
+        time.sleep(2)
+        assert child.poll() is None
+        now = time.time()
+        with store.database:
+            state = store.read()
+            row = {"id": "OFFLINE-BUY", "symbol": "VPB", "entry_at": now, "entry_price": 10.0,
+                   "last_price": 10.0, "observed_at": now, "status": "NEW", "revision": 1, "buy_valid": True}
+            state["signals"][row["id"]] = row
+            store.enqueue(state, row, "BUY", "OFFLINE", now)
+            store.store.write(state)
+        deadline = time.monotonic() + 10
+        while not any(item.get("sent_at") for item in store.read()["outbox"].values()):
+            assert child.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        assert (tmp_path / "sent.txt").read_text(encoding="utf-8") == "offline-reloaded"
+        store.set_enabled(False)
+        assert child.wait(timeout=10) == 0, child.stdout.read().decode("utf-8", errors="replace")
+        assert json.loads(status.read_text(encoding="utf-8"))["daemon_status"] == "STOPPED"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        child.stdin.close()
+        child.stdout.close()
+
+
 @pytest.mark.parametrize("operation", ["place", "replace", "cancel"])
 def test_viking_rejects_live_operations_even_with_a_valid_token(monkeypatch, operation):
     client = DNSEClient(api_key="test", api_secret="test", account_no="test")

@@ -1,17 +1,20 @@
 # VIKING
 
-Trạm quét và theo dõi tín hiệu CKCS. KẾT NỐI nhận API Key/Secret DNSE để lấy dữ liệu
+Trạm quét và theo dõi tín hiệu CKCS. **Cài đặt → Kết nối** nhận API Key/Secret DNSE để lấy dữ liệu
 và bot token/chat ID để gửi Telegram. Bật BOT ON để phát tín hiệu tham chiếu.
 
 - Lọc VN100 theo biến động khối lượng trung bình. Mặc định so **20 phiên đã đóng**
   gần nhất với **20 phiên liền trước**, lấy cả hai chiều từ **20%** trở lên.
 - Mã qua bộ lọc được xét BUY khi có giao cắt EMA nhanh lên chậm, mặc định **3/6**,
   từ **14:00** trong phiên. RSI BUY mặc định tắt. Bảng giá giữ EMA, RSI, WHIPSAW và preview giao cắt.
-- Chuột phải **THEO DÕI** để nhận EXIT theo SL **−4%** từ ENTRY, EMA nhanh dưới EMA chậm,
-  hoặc bảo vệ lãi **DYNAMIC / ARM**. Có thể **TẠM NGỪNG BÁO**, tiếp tục hoặc **EXIT** thủ công.
-- **THAM SỐ TÍN HIỆU** chỉnh số phiên, ngưỡng volume, cặp EMA dùng chung, giờ BUY, RSI BUY và SL.
+- Khi **BOT ON**, SL **−4%** từ giá vào hoặc EMA nhanh dưới EMA chậm tự chốt mô phỏng.
+  **DYNAMIC / ARM** cảnh báo thoát từng phần theo lượt. Chuột phải **Bật báo thoát** để nhận các tin này.
+- **Cài đặt → Tham số tín hiệu** chỉnh số phiên, ngưỡng volume, cặp EMA dùng chung, giờ BUY, RSI BUY và SL.
   Tín hiệu đang mở giữ snapshot lúc phát và tiếp tục được theo dõi khi mã rời bộ lọc.
-- BOT OFF vẫn cập nhật dữ liệu và preview. Restart giữ trạng thái và chống trùng.
+- Bảng **Đang có** hiện mã, giá vào, giá hiện tại và P/L theo giá. **Xem → Lịch sử** hiện giá ra,
+  P/L đã chốt và lý do kết thúc. Nhấp đúp một mã để xem chi tiết ngay bên dưới bảng.
+- Đóng cửa sổ lúc **BOT ON** thì daemon tiếp tục gửi Telegram. Mở lại VIKING và chọn **BOT OFF**
+  để dừng báo. Đóng cửa sổ khi BOT OFF sẽ dừng daemon. Restart giữ trạng thái và chống trùng.
 
 Repo duy nhất: `https://github.com/Tung-1991/Viking_project.git`. Không dùng chung
 runtime/.env/token/venv với Money Hunter/Midas. Backend giao dịch giữ để bảo trì.

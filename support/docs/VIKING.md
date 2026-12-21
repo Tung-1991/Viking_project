@@ -9,7 +9,8 @@ Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execu
 - Phase 2 dùng EMA nến ngày cập nhật theo giá trong phiên và bằng chứng giao cắt
   P2/VA, mặc định 3/6 từ 14:00. RSI BUY mặc định tắt và có thể bật trong tham số.
   WHIPSAW và xác nhận bổ sung chỉ hiện để quan sát.
-  Tín hiệu mới xét EXIT theo SL −4%, EMA nhanh dưới EMA chậm hoặc bảo vệ DYNAMIC / ARM.
+  Khi BOT ON, SL −4% hoặc EMA nhanh dưới EMA chậm tự kết thúc mô phỏng với giá quan sát tại thời điểm báo.
+  DYNAMIC / ARM cảnh báo thoát từng phần theo lượt và tín hiệu tiếp tục mở.
   Các tham số mặc định của sản phẩm được lưu trong `viking_signal`. Mỗi tín hiệu giữ snapshot lúc phát.
 - DYNAMIC dùng lõi bảo vệ hiện có: giữ 72% lãi đỉnh trước ARM, lấy sàn cao hơn khi ATR trail
   được bật và giữ sàn qua restart. Khi giá còn trên ENTRY và chạm sàn, báo DYNAMIC.
@@ -19,17 +20,23 @@ Dashboard/daemon Viking không mở queue, danh mục, PAPER broker hoặc execu
 - `signal_tracking.json` là document SQLite riêng chứa ID, giá/thời điểm entry,
   snapshot rule, NEW/FOLLOWING/PAUSED/CLOSED, diễn biến giá, mốc exit và outbox.
   `signal_rules.json` giữ quan sát chỉ báo/giao cắt riêng, không đổi ledger cũ.
-- NEW báo BUY nhưng không báo exit. FOLLOWING báo exit. PAUSED chỉ ngừng báo,
-  vẫn quan sát nền. EXIT kết thúc theo dõi, không giả định đã bán. Một mã một vòng mở.
+- NEW báo BUY. FOLLOWING nhận cảnh báo bảo vệ và tin chốt mô phỏng. NEW và PAUSED vẫn tự chốt khi
+  gặp SL hoặc EMA với BOT ON. Tin chốt Telegram cần FOLLOWING ở thời điểm chốt. Một mã một vòng mở.
 - Giá mốc cố định lúc phát. Tín hiệu mở vẫn được theo dõi khi mã rời bộ lọc VN100.
   Tín hiệu cũ giữ các mốc exit trong snapshot của chúng.
-- Telegram ghi TÍN HIỆU THAM CHIẾU; outbox/lease chống trùng theo ID và occurrence.
-  Không gửi exit hết điều kiện, chưa chọn theo dõi, tạm ngừng hoặc đã EXIT.
+- Worker Telegram trong daemon ghi TÍN HIỆU THAM CHIẾU; outbox/lease chống trùng theo ID và occurrence.
+  Tin DYNAMIC / ARM cần điều kiện còn hiệu lực. Tin chốt SL/EMA dùng giá ra và P/L đã lưu, thử lại trong ngày
+  khi BOT ON. Tín hiệu thủ công đã kết thúc hoặc chưa bật báo thoát không sinh tin chốt.
+  Daemon tiếp tục chạy sau khi đóng cửa sổ nếu BOT ON. Mở lại VIKING, chuyển BOT OFF rồi đóng cửa sổ
+  để dừng daemon. Launcher cho mở UI trong khi daemon chạy và vẫn chặn cập nhật source khi daemon còn chạy.
 - Restart giữ trạng thái. Không nhập lệnh PAPER hay gửi lại thông báo giao dịch cũ.
-- Nút THAM SỐ TÍN HIỆU chỉnh số phiên, ngưỡng volume, cặp EMA, giờ BUY, RSI BUY và SL.
+- Menu **Cài đặt → Tham số tín hiệu** chỉnh số phiên, ngưỡng volume, cặp EMA, giờ BUY, RSI BUY và SL.
   Khóa REAL vẫn cố định ở backend/API.
-- Giữ UI theo dõi đầy đủ: bảng mã và các cột PREVIEW/EMA BUY/SELL/RSI/WHIPSAW,
-  bảng tín hiệu với SL/TP/bảo vệ, preview giao cắt/giờ mua/xác nhận/ATR/exit và số giá.
+- Bảng **Đang có** hiện Mã, Vào → Hiện tại, P/L giá và Trạng thái. P/L giá là phần trăm
+  thay đổi từ giá vào đến giá ghi nhận cuối, trước phí. **Xem → Lịch sử** hiện thời điểm chốt,
+  giá ra, P/L và lý do. Kết thúc thủ công dùng giá ghi nhận cuối.
+  Watchlist VN100 có PREVIEW/EMA vào/EMA thoát/RSI/WHIPSAW. Nhấp đúp mã để xem giá, giao cắt, giờ mua,
+  xác nhận, ATR và các mốc SL/TP/bảo vệ. Cả hai mở bên dưới bảng chính.
   BOT OFF không làm mất preview: daemon vẫn tính quyết định chỉ đọc, không sinh tín hiệu/outbox.
   Cache nến chỉ cung cấp số tham khảo, không được gắn nhãn BUY mới hoặc trộn sai cặp EMA.
 

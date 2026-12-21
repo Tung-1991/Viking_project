@@ -402,6 +402,17 @@ def test_unrelated_python_is_not_killed_or_blocked(tmp_path):
     assert "ALLOWED" in result.stdout
 
 
+def test_running_worker_allows_reopening_desktop(tmp_path):
+    result = _run_ps(
+        "function Get-CimInstance { [pscustomobject]@{ExecutablePath=$PythonExe; "
+        "CommandLine=($PythonExe + ' -m viking_v2.services.daemon --desktop-managed')} }\n"
+        "Assert-AppStopped -AllowMarketWorker; 'ALLOWED'",
+        tmp_path,
+    )
+    _assert_ok(result)
+    assert "ALLOWED" in result.stdout
+
+
 @pytest.mark.parametrize("version,supported", [("3.12", True), ("3.13", True), ("3.11", False), ("3.14", False)])
 def test_pinned_python_version_check(version, supported):
     result = _run_ps(

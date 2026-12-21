@@ -6,10 +6,12 @@ from dataclasses import replace
 from datetime import datetime
 import hashlib
 import math
+import os
 import time
 import uuid
 
-from ..config import AppSettings
+from ..config import AppSettings, load_settings
+from ..connections.telegram import TelegramClient
 from ..rules.business import StaticRule, StaticRuleParameters, _signal_side_ready
 from ..rules.entry_filters import apply_buy_filters
 from ..rules.protection import observe_arm_repeat, observe_protect_floor
@@ -19,6 +21,19 @@ from ..trading.validation import MAX_DECISION_AGE, quote_is_fresh, timestamp_val
 
 
 STATUSES = {"NEW": "Mới", "FOLLOWING": "Đang theo dõi", "PAUSED": "Tạm ngừng", "CLOSED": "Đã EXIT"}
+SIMULATION_CLOSE_KINDS = frozenset({"SL", "E"})
+
+
+def simulation_return_pct(record):
+    try:
+        entry = float(record["entry_price"])
+        last = float(record["last_price"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if all(math.isfinite(price) and price > 0 for price in (entry, last)):
+        result = (last / entry - 1) * 100
+        return result if math.isfinite(result) else None
+    return None
 
 
 def identity(value):
@@ -105,7 +120,7 @@ class SignalTrackingStore:
             self.store.write(raw)
 
     @staticmethod
-    def enqueue(raw, row, kind, occurrence, now, *, pct=0, basis="REMAINING"):
+    def enqueue(raw, row, kind, occurrence, now, *, pct=0, basis="REMAINING", terminal=False):
         key = identity(f"{row['id']}|{kind}|{occurrence}")
         if key not in raw["outbox"]:
             raw["outbox"][key] = {"id": key, "signal_id": row["id"], "kind": kind,
@@ -117,12 +132,22 @@ class SignalTrackingStore:
                 event.update(retired=False, observed_at=now, price=row["last_price"])
             elif not event.get("sent_at") and not event.get("lease"):
                 event.update(observed_at=now, price=row["last_price"])
+        if terminal and not raw["outbox"][key].get("sent_at"):
+            # The completed simulation is immutable, even if a legacy alert
+            # for the same occurrence had already been claimed.
+            raw["outbox"][key].update(terminal=True, retired=False, observed_at=now, price=row["last_price"])
         return key
 
     @staticmethod
     def eligible(event, row, now):
-        if not row or row["status"] == "CLOSED" or event.get("retired") or event.get("sent_at"):
+        if not row or event.get("retired") or event.get("sent_at"):
             return False
+        if row["status"] == "CLOSED":
+            return bool(event.get("terminal") and event["kind"] in SIMULATION_CLOSE_KINDS
+                        and row.get("close_reason") == event["kind"] and row.get("live_event") == event["id"]
+                        and event["observed_at"] == row["closed_at"]
+                        and datetime.fromtimestamp(event["observed_at"], VN_TZ).date()
+                        == datetime.fromtimestamp(now, VN_TZ).date())
         if now - row.get("observed_at", 0) > MAX_DECISION_AGE:
             return False
         if event["kind"] == "BUY":
@@ -267,11 +292,17 @@ class SignalEngine:
                         "INDICATOR_EXIT_ALERT": "E", "PROTECT_ALERT": details.get("protection_stage", "ARM")}.get(decision.event)
                 if not kind and decision.event == "PRICE_PROTECTION":
                     kind = details.get("protection_stage", "ARM")
+                if (kind != "SL" and details.get("indicator_exit_condition_known") is True
+                        and details.get("indicator_exit_active")):
+                    # An older open signal may have already reported this EMA
+                    # episode before simulations began to close automatically.
+                    kind = "E"
                 known_exit = details.get("indicator_exit_condition_known") is not False
                 row["exit_evidence_known"] = known_exit
                 previous_live = row.get("live_event", "")
                 row["live_event"] = ""
                 if kind:
+                    terminal = enabled and kind in SIMULATION_CLOSE_KINDS
                     occurrence = (str(details.get("indicator_exit_episode", 0)) if kind == "E" else
                                   str(details.get("normal_event_count", 0) + 1) if kind in {"ARM", "DYN"} else "1")
                     event_id = identity(f"{row['id']}|{kind}|{occurrence}")
@@ -279,7 +310,8 @@ class SignalEngine:
                     if enabled and row["status"] == "FOLLOWING":
                         event_id = self.store.enqueue(raw, row, kind, occurrence, now,
                             pct=details.get("sell_share_pct", details.get("indicator_exit_sell_pct", 100)),
-                            basis=details.get("sell_basis", details.get("indicator_exit_sell_basis", "REMAINING")))
+                            basis=details.get("sell_basis", details.get("indicator_exit_sell_basis", "REMAINING")),
+                            terminal=terminal)
                         row["last_exit"] = kind
                         row["reported"][kind] = int(occurrence)
                         if kind in {"ARM", "DYN"}:
@@ -292,10 +324,12 @@ class SignalEngine:
                             if kind == "ARM":
                                 marks["normal_alert_repeat_peak_price"] = 0.0
                     row["live_event"] = event_id
+                    if terminal:
+                        row.update(status="CLOSED", closed_at=now, close_reason=kind, last_exit=kind,
+                                   buy_valid=False, revision=row["revision"] + 1)
                 elif previous_live:
                     old_event = raw["outbox"].get(previous_live)
-                    # TP/E are latched in strategy state; retain an unsent notice
-                    # only while its original price/indicator condition remains true.
+                    # An unsent alert stays live while its original condition holds.
                     if old_event and ((old_event["kind"] == "TP" and details.get("take_profit_active"))
                             or (old_event["kind"] == "E" and details.get("indicator_exit_active"))
                             or (old_event["kind"] in {"ARM", "DYN"} and price <= old_event["price"] and price > row["entry_price"])):
@@ -317,7 +351,12 @@ def signal_message(claim):
     occurrence = f" · LƯỢT {claim['occurrence']}" if kind in {"DYN", "ARM"} else ""
     header = f"VIKING · TÍN HIỆU THAM CHIẾU\n{label} · {row['symbol']} · #{row['id'][:8]}{occurrence}"
     text = f"{header}\n{stamp}\nENTRY THAM CHIẾU {row['entry_price'] * 1000:,.0f}đ"
-    if kind != "BUY":
+    if claim.get("terminal"):
+        pnl = simulation_return_pct(row)
+        text += f"\nGIÁ RA MÔ PHỎNG {claim['price'] * 1000:,.0f}đ"
+        if pnl is not None:
+            text += f"\nP/L MÔ PHỎNG {pnl:+.2f}%"
+    elif kind != "BUY":
         basis = "lượng mua ban đầu" if claim["basis"] == "ORIGINAL" else "phần còn lại"
         text += f"\nGIÁ TÍN HIỆU {claim['price'] * 1000:,.0f}đ\nMỨC THAM KHẢO {claim['pct']:g}% {basis}"
     return text
@@ -337,3 +376,35 @@ def deliver_signal(store, client, destination, *, now=None):
     except Exception:
         store.finish(claim, success=False, now=now)
         raise
+
+
+def run_signal_delivery(store, account_id, stop, logger, connections_changed):
+    """Drain the signal outbox independently of the desktop and market requests."""
+    client = None
+    try:
+        while not stop.is_set() and not connections_changed():
+            try:
+                snapshot = store.read()
+                now = time.time()
+                if snapshot["scan_enabled"] and any(
+                    event["retry_at"] <= now
+                    and store.eligible(event, snapshot["signals"].get(event["signal_id"]), now)
+                    for event in snapshot["outbox"].values()
+                ):
+                    settings = load_settings(account_id)
+                    token = os.getenv(settings.telegram_token_env, "").strip()
+                    if settings.telegram_enabled and token and settings.telegram_chat_id:
+                        if client is None or client.token != token:
+                            if client is not None:
+                                client.session.close()
+                            client = TelegramClient(token)
+                        if (not stop.is_set() and not connections_changed()
+                                and deliver_signal(store, client, settings.telegram_chat_id)):
+                            continue
+            except Exception as exc:
+                # Transport exception messages can echo the bot token.
+                logger.warning("Signal Telegram retry pending: %s", type(exc).__name__)
+            stop.wait(0.75)
+    finally:
+        if client is not None:
+            client.session.close()

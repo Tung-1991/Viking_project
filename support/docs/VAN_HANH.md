@@ -1,15 +1,17 @@
 # VIKING — kênh tín hiệu
 
-Trong KẾT NỐI, nhập API Key/Secret DNSE, bot token và chat ID. Thêm bot vào group
-Telegram với quyền nhắn tin. Bật BOT ON để phát tín hiệu. BOT OFF vẫn cập nhật preview.
+Trong **Cài đặt → Kết nối**, nhập API Key/Secret DNSE, bot token và chat ID. Thêm bot vào group
+Telegram với quyền nhắn tin. Bật BOT ON để phát tín hiệu, kể cả sau khi đóng cửa sổ VIKING.
+Muốn dừng báo, mở lại VIKING và chuyển BOT OFF. Khi BOT OFF, mở cửa sổ để tiếp tục xem preview.
 
 THAM SỐ TÍN HIỆU có mặc định volume ±20%, so 20 phiên đã đóng gần nhất với 20 phiên
-liền trước. Mã qua bộ lọc được xét BUY theo giao cắt EMA 3/6 từ 14:00. Ô **Dùng RSI khi xét BUY** mặc định bỏ chọn.
-Chuột phải THEO DÕI để nhận EXIT theo SL −4% từ giá ENTRY, EMA nhanh dưới EMA chậm hoặc
-DYNAMIC / ARM. DYNAMIC giữ 72% lãi đỉnh, lượt lặp cách giá báo trước 2,8%. ARM tiếp quản
-khi lãi đỉnh đạt +4,5%. Các ngưỡng là mặc định của tín hiệu mới.
-TẠM NGỪNG BÁO giữ trạng thái và ngừng thông báo EXIT. EXIT kết thúc theo dõi.
-Ctrl/Shift chọn nhiều tín hiệu. Bảng mã có cột VOL +/− và preview chỉ báo.
+liền trước. Mã qua bộ lọc được xét BUY theo giao cắt EMA 3/6 từ 14:00. Ô **Dùng RSI khi xét vào** mặc định bỏ chọn.
+Khi BOT ON và SL −4% hoặc EMA nhanh dưới EMA chậm đủ điều kiện, VIKING tự chốt giá ra và P/L
+trong **Xem → Lịch sử**. Chuột phải **Bật báo thoát** để nhận tin chốt và các lượt cảnh báo thoát từng phần.
+DYNAMIC giữ 72% lãi đỉnh, lượt lặp cách giá báo trước 2,8%. ARM tiếp quản khi lãi đỉnh đạt +4,5%.
+Tạm ngừng báo chỉ dừng thông báo Telegram. P/L là phần trăm thay đổi so với giá vào, trước phí.
+Ctrl/Shift chọn nhiều mã. Nhấp đúp để xem chi tiết ngay bên dưới bảng. **Xem → Watchlist VN100**
+hiện VOL +/− và các chỉ báo ở cùng khu vực.
 
 ---
 
@@ -33,7 +35,7 @@ WHIPSAW cùng quyết định thực tế. Chỉ nhận Excel cuối; không c�
 - Mở `START_SYSTEM.bat`: **4 → 1** chỉ rà soát; **4 → 2** cài phần thiếu
   (Python x64/Tk, Git, VC++ x64, venv, package đúng phiên bản). Cài phần mềm hệ thống
   cần **Run as administrator**. Nếu yêu cầu reboot, reboot rồi kiểm tra lại.
-- **2** kiểm tra GitHub; có bản mới thì backup và ghi đè source. Đóng app trước.
+- **2** kiểm tra GitHub; có bản mới thì backup và ghi đè source. Chuyển BOT OFF rồi đóng app trước.
   Bản ZIP thiếu `.git` được tự nối repo; mất mạng lúc nối thì chọn 2 lại để tiếp tục.
   `.env`, runtime và venv giữ tại máy; backup ở `.artifacts/update-backups/`, không lên Git.
   Giữ tối đa 3 bản cập nhật hoàn chỉnh gần nhất; chỉ dọn bản cũ sau khi sao lưu mới thành công.
@@ -43,12 +45,11 @@ WHIPSAW cùng quyết định thực tế. Chỉ nhận Excel cuối; không c�
   Launcher chỉ tự chuyển các repo cũ có trong `previous_urls`; repo khác vẫn dừng để kiểm tra.
   Git yêu cầu đăng nhập trên VPS nếu chưa có quyền đọc repo private. Tải/xác thực thất bại
   thì chưa đổi origin hoặc source; đăng nhập/khắc phục kết nối rồi chọn **2** lại.
-- **1** khởi động, giữ console xem log. Đóng app hoặc Ctrl+C để dừng.
-  Giữ PC/VM bật, không sleep/logoff. Ngắt RDP không phải đăng xuất.
+- **1** mở VIKING. Để dừng daemon, chuyển BOT OFF rồi đóng cửa sổ.
+  Giữ PC/VM bật và phiên Windows đang đăng nhập để daemon tiếp tục gửi. Ngắt RDP vẫn giữ phiên đăng nhập.
 - **5 Chẩn đoán → 2** mở thư mục log bằng Explorer; nhiều tài khoản thì chọn đúng ID.
   Dùng được khi app đang chạy hoặc đã dừng, không cần OTP/venv, không sửa dữ liệu.
-- Trong app, bấm **HEALTH → MỞ LOG** để xem log đúng tài khoản. Tin lỗi Telegram
-  ghi giờ, API gây lỗi và đường dẫn; đối chiếu `daemon.log` / `ui.log` theo giờ đó.
+- Xem `daemon.log` để kiểm tra kết nối DNSE và lượt thử lại Telegram. Xem `ui.log` cho lỗi giao diện.
 - **5 → 1** kiểm tra môi trường; **5 → 3** kiểm tra cấu trúc dữ liệu local, chỉ đọc.
 
 ## Trước khi bật BOT

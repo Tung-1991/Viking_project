@@ -1,5 +1,10 @@
 # Mẫu Telegram VIKING
 
+Kênh tín hiệu hiện tại gửi nhãn **VIKING · TÍN HIỆU THAM CHIẾU**. Tin chốt SL hoặc EMA cho mã đã bật báo
+thoát có thêm **GIÁ RA MÔ PHỎNG** và **P/L MÔ PHỎNG**. DYNAMIC và ARM báo từng lượt theo điều kiện giá.
+
+## Mẫu của lõi giao dịch/PAPER kế thừa
+
 Ví dụ giả lập, sinh từ formatter thật; không phải lệnh/tin đã gửi lên tài khoản.
 Bốn nhóm: tín hiệu mua; quản lý thoát; lệnh & kết quả; hệ thống & lịch. Tín hiệu thường tối đa hai dòng; tiến độ SELL thêm dòng giá mua/bán và PnL. Giá tiền có đ, EMA không có đơn vị tiền. Giờ gửi dùng giờ Telegram; ngày nghỉ/quyền vẫn có ngày sự kiện.
 

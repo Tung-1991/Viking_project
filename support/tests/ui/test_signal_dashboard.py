@@ -38,6 +38,8 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert app.title().startswith('VIKING')
             for attr in ('paper', 'execution', 'queue', 'strategy_planner', 'execute_button', 'rule_button', 'quantity'):
                 assert not hasattr(app, attr), attr
+            assert app.signal_tree['columns'] == ('symbol', 'prices', 'pnl', 'status')
+            assert app._market_panel is None and app._details_panel is None
             app.signal_store.set_enabled(True)
             settings = config.AppSettings.from_dict({**app.settings.to_dict(), 'signal_mode':'REALTIME', 'bot_em_modes':['TP','IND_EXIT'],
                 'rule_parameters': {**app.settings.rule_parameters, 'buy_window_enabled':False, 'buy_confirmation_enabled':False,
@@ -57,26 +59,35 @@ SIGNAL_PROBE = textwrap.dedent('''
             app._transition('PAUSE')
             assert sum(row['status']=='PAUSED' for row in app.signal_store.records()) == 2
             app._transition('FOLLOW')
-            app._transition('EXIT')
+            tracked = next(row for row in app.signal_store.records() if row['id'] == keys[0])
+            step(desk, symbol=tracked['symbol'], price=tracked['entry_price'] * 1.06)
+            app._render_signals()
+            assert app.signal_tree.set(tracked['id'], 'pnl') == '+6.00%'
+            step(desk, symbol=tracked['symbol'], price=tracked['entry_price'] * 1.06, sell=True, buy=False)
+            second = next(row for row in app.signal_store.records() if row['id'] == keys[1])
+            step(desk, symbol=second['symbol'], price=second['entry_price'] * .95, buy=False)
+            app._render_signals()
             assert sum(row['status']=='CLOSED' for row in app.signal_store.records()) == 2
-            app.filter.set('Đã EXIT'); app._render_signals()
             assert len(app.signal_tree.get_children()) == 2
-            app.filter.set('Tất cả'); app._render_signals()
-            assert 'preview' in app.market_tree['columns']
-            assert {'preview','sl','tp','protect'}.issubset(app.signal_tree['columns'])
+            assert not app.signal_tree.exists(tracked['id'])
+            step(desk, symbol=tracked['symbol'], price=tracked['entry_price'] * 1.20, buy=False)
+            app._open_history(); app.update_idletasks()
+            assert len(app.history_tree.get_children()) == 2
+            assert app.history_tree.winfo_toplevel() is app._history_window
+            assert app.history_tree.set(tracked['id'], 'pnl') == '+6.00%'
+            assert app.history_tree.set(tracked['id'], 'reason') == 'EMA'
+            assert app.history_tree.set(second['id'], 'pnl') == '-5.00%'
+            assert app.history_tree.set(second['id'], 'reason') == 'SL'
+            app._history_window.withdraw()
             app._status['signal_volume'] = {'candidates': {'FPT': 25, 'CTS': -20}}
+            app._open_market(); app.update_idletasks()
+            assert {'preview', 'buy_ema', 'sell_ema', 'rsi', 'whipsaw'}.issubset(app.market_tree['columns'])
+            assert app.market_tree.winfo_toplevel() is app
+            assert app._panel_visible(app._market_panel)
             app._render_signals()
             assert {'FPT','CTS'}.issubset(app.market_tree.get_children())
             assert app.market_tree.set('FPT', 'volume_change') == '+25.0%'
             assert app.market_tree.set('CTS', 'volume_change') == '-20.0%'
-            old_rows = app.market_tree.get_children()
-            archived = next(row for row in app.signal_store.records() if row['status'] == 'CLOSED')
-            app.signal_tree.selection_set(archived['id'])
-            app._select_signal()
-            assert app.symbol.get() == archived['symbol']
-            app._render_signals()
-            assert app.market_tree.get_children() == old_rows
-            assert 'Giá tín hiệu' in app.preview_labels['exit'].cget('text')
             tree_item = app.market_tree.item
             writes = []
             def track_write(iid, option=None, **kw):
@@ -89,21 +100,28 @@ SIGNAL_PROBE = textwrap.dedent('''
             app._render_signals()
             assert writes == ['CTS']
             app.market_tree.item = tree_item
+            app.history_tree.selection_set(tracked['id'])
+            app._open_history_details(); app.update_idletasks()
+            assert app._selected_symbol == tracked['symbol']
+            assert app.preview_frame.winfo_toplevel() is app and app._panel_visible(app._details_panel)
+            assert not app._panel_visible(app._market_panel)
+            exit_text = app.preview_labels['exit'].cget('text')
+            assert 'Giá vào' in exit_text and 'SL' in exit_text and 'TP' in exit_text
+            assert app.change_label.cget('text') == 'P/L +6.00%'
             assert set(app.preview_labels) == {'entry','indicators','whipsaw','exit'}
-            assert 'EMA BUY' in app.preview_labels['indicators'].cget('text')
+            assert 'EMA vào' in app.preview_labels['indicators'].cget('text')
             assert 'RSI' in app.preview_labels['indicators'].cget('text')
             assert app.scan_button.cget('text') in {'BOT ON','BOT OFF'}
-            assert [app.menu.entrycget(i,'label') for i in range(app.menu.index('end')+1)] == [
-                'THEO DÕI / TIẾP TỤC','TẠM NGỪNG BÁO','EXIT — KẾT THÚC']
+            assert [app.menu.entrycget(i,'label') for i in range(3)] == [
+                'Bật báo thoát','Tạm ngừng báo','Kết thúc mô phỏng']
+            app._hide_panel()
             saved = config.load_settings(app.account_id)
             saved.viking_signal.update(dynamic_retention_pct=65, protect_step_pct=3.1, arm_pct=5)
             config.save_settings(saved, app.account_id)
             app._open_signal_settings(); app.update()
-            popup = app._settings_window
-            assert str(popup.transient()) == str(app)
-            assert int(app.tk.call('wm', 'stackorder', popup._w, 'isabove', app._w)) == 1
-            assert popup.grab_current() is None
-            controls = popup.winfo_children()
+            panel = app._settings_window
+            assert panel.winfo_toplevel() is panel and panel.winfo_toplevel() is not app
+            controls = panel.winfo_children()
             entries = [item for item in controls if isinstance(item, ctk.CTkEntry)]
             rsi = next(item for item in controls if isinstance(item, ctk.CTkCheckBox))
             assert rsi.get() == 0
@@ -112,11 +130,11 @@ SIGNAL_PROBE = textwrap.dedent('''
                 entry.delete(0, 'end'); entry.insert(0, value)
             entries[0].focus_force(); app.update()
             entries[1].focus_force(); app.update()
-            assert popup.winfo_viewable()
-            app.right.event_generate('<ButtonPress-1>', x=4, y=4); app.update()
-            assert popup.state() == 'withdrawn'
+            assert panel.winfo_viewable()
+            panel.withdraw(); app.update()
+            assert not panel.winfo_viewable()
             app._open_signal_settings(); app.update()
-            assert app._settings_window is popup and popup.winfo_viewable()
+            assert app._settings_window is panel and panel.winfo_viewable()
             assert entries[0].get() == '15'
             assert rsi.get() == 1
             next(item for item in controls if isinstance(item, ctk.CTkButton)).invoke()
@@ -126,13 +144,12 @@ SIGNAL_PROBE = textwrap.dedent('''
             app._open_connections(); app.update_idletasks()
             app.update()
             connection = app._connection_window
-            assert connection.winfo_viewable() and str(connection.transient()) == str(app)
-            assert int(app.tk.call('wm', 'stackorder', connection._w, 'isabove', app._w)) == 1
-            app.focus_force(); app.update()
-            assert connection.state() == 'withdrawn'
+            assert connection.winfo_viewable() and connection.winfo_toplevel() is connection
+            connection.withdraw(); app.update()
+            assert not connection.winfo_viewable()
             app._open_connections(); app.update()
             assert connection.winfo_viewable()
-            app._connection_window.destroy()
+            connection.withdraw()
             assert not (app.bridge.root / 'pending_orders.json').exists()
             assert not (app.bridge.root / 'paper_state.json').exists()
             if os.getenv('VIKING_UI_IMAGE'):
@@ -159,7 +176,7 @@ SIGNAL_PROBE = textwrap.dedent('''
                             'entry_checks':{'whipsaw_crossovers':0}}}
                 app.bridge.status_store.write(app._status)
                 app._selected_signal = None
-                app.symbol.set('VPB')
+                app._selected_symbol = 'VPB'
                 app.signal_tree.selection_remove(app.signal_tree.selection())
                 app._render_signals(); app._render_scan()
                 app.notice_label.configure(text='KIỂM THỬ OFFLINE · Dữ liệu minh họa trong runtime tạm, không gửi lệnh/Telegram')
@@ -186,10 +203,10 @@ def test_signal_dashboard_controls_and_no_order_paths():
 def test_compact_window_keeps_preview_visible():
     insertion = textwrap.dedent('''
         app.deiconify(); app.update(); time.sleep(.2); app.update()
-        assert app.preview_frame.winfo_ismapped()
-        assert app.preview_frame.winfo_rooty()+app.preview_frame.winfo_height() <= app.winfo_rooty()+app.winfo_height()
-        assert app.market_tree.winfo_height() > 65
+        assert app._active_panel is None
+        assert not app.inline_panel.winfo_ismapped()
         assert app.signal_tree.winfo_height() > 65
+        assert app.signal_tree.winfo_rooty()+app.signal_tree.winfo_height() <= app.winfo_rooty()+app.winfo_height()
         app._open_connections(); app.update_idletasks()
     ''').strip()
     marker = next(line for line in SIGNAL_PROBE.splitlines() if line.strip() == 'app._open_connections(); app.update_idletasks()')
@@ -197,6 +214,6 @@ def test_compact_window_keeps_preview_visible():
     script = SIGNAL_PROBE.replace(marker, textwrap.indent(insertion, indentation))
     root = Path(__file__).resolve().parents[3]
     result = subprocess.run([sys.executable, '-c', script], cwd=root,
-        env={**os.environ, 'PYTHONIOENCODING':'utf-8', 'VIKING_UI_GEOMETRY':'1200x760', 'VIKING_UI_IMAGE':''},
+        env={**os.environ, 'PYTHONIOENCODING':'utf-8', 'VIKING_UI_GEOMETRY':'530x300', 'VIKING_UI_IMAGE':''},
         capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
