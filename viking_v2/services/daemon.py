@@ -290,6 +290,7 @@ def _run_market_worker(account_id, bridge, logger, parent_closed, desktop_manage
     if config.VIKING_MODE:
         from .signal_tracking import SignalTrackingStore, SignalEngine, strategy_snapshot, viking_strategy, run_signal_delivery
         from .signal_volume import SignalVolumeFilter, closed_sessions
+        from .signal_sessions import SignalSessionArchive
         settings = viking_strategy(settings)
         scanner_client = DNSEClient(log=logger)
         volume_filter = SignalVolumeFilter(bridge.root / "signal_volume_vn100.json", MarketDataService(scanner_client, None))
@@ -298,6 +299,7 @@ def _run_market_worker(account_id, bridge, logger, parent_closed, desktop_manage
     if config.VIKING_MODE:
         signal_store = SignalTrackingStore(bridge.root)
         signal_engine = SignalEngine(signal_store, rule_state)
+        signal_sessions = SignalSessionArchive(bridge.root)
     from .account_layout import account_file
     session_prices = SessionPriceCache(account_file(bridge.root, "session_prices.json"), client)
     session_crosses = SessionCrossService(session_prices, rule_state)
@@ -464,6 +466,7 @@ def _run_market_worker(account_id, bridge, logger, parent_closed, desktop_manage
                     )
                 rule = StaticRule(next_params)
                 settings_fingerprint = next_fingerprint
+            global_rule = rule
             execution_mode = "PAPER" if runtime.paper_mode else "REAL"
             priority_symbol_set = set() if config.VIKING_MODE else set(settings.priority_symbols)
             raw_working_dates = client.get_working_dates() if connected else []
@@ -501,7 +504,10 @@ def _run_market_worker(account_id, bridge, logger, parent_closed, desktop_manage
                 if settings.telegram_enabled and settings.telegram_chat_id and os.getenv(settings.telegram_token_env, "").strip():
                     signal_store.queue_weekly_watchlist(signal_volume, now=loop_started_at)
                 entry_symbols = set(signal_volume["candidates"])
-                symbols = list(dict.fromkeys([*signal_volume["candidates"], *signal_store.symbols()]))
+                signal_snapshot = signal_store.read()
+                open_signals = {row["symbol"]: row for row in signal_snapshot["signals"].values()
+                                if row["status"] != "CLOSED"}
+                symbols = list(dict.fromkeys([*signal_volume["candidates"], *open_signals]))
                 # Track admission independently of daily volume changes so a repeated cross keeps its ID.
                 rule_state.sync_ema_watchlist(volume_filter.symbols, "PAPER", now=now_market)
                 bars_by_symbol.update(loaded_histories)
@@ -718,8 +724,9 @@ def _run_market_worker(account_id, bridge, logger, parent_closed, desktop_manage
                         cycle_stage = "MARKET_DATA"
                         try:
                             if config.VIKING_MODE:
-                                settings = signal_engine.settings_for(symbol, global_settings)
-                                rule = StaticRule(StaticRuleParameters.from_dict(settings.rule_parameters))
+                                settings = signal_engine.settings_for(symbol, global_settings, open_signals=open_signals)
+                                rule = (global_rule if settings is global_settings else
+                                        StaticRule(StaticRuleParameters.from_dict(settings.rule_parameters)))
                             symbol_phase = symbol_phases.get(symbol, "UNKNOWN_EXCHANGE")
                             symbol_exchange = resolved_exchanges.get(symbol, "")
                             symbol_live = symbol_phase in {"ATO", "OPEN", "ATC"}
@@ -885,7 +892,7 @@ def _run_market_worker(account_id, bridge, logger, parent_closed, desktop_manage
                                         decision.details.update(updated_at=cycle_decision_time.isoformat(),
                                             execution_mode="PAPER", candle_key=candle_key,
                                             atr14_daily_value=atr_value, atr14_daily_pct=atr_pct,
-                                            signal_scan_enabled=signal_store.read()["scan_enabled"])
+                                            signal_scan_enabled=signal_snapshot["scan_enabled"])
                                         decisions[symbol] = decision.to_dict()
                                     continue
                                 cycle_stage = "PORTFOLIO"
@@ -1142,31 +1149,36 @@ def _run_market_worker(account_id, bridge, logger, parent_closed, desktop_manage
                                 symbol, decision_mode, cycle_stage, exc, exc_info=True,
                             )
                 decisions = decisions_by_mode[active_mode]
-            publish_status(
-                RuntimeStatus(
-                    heartbeat_at=time.time(),
-                    daemon_status="RUNNING",
-                    market_status=phase if connected else "NOT_CONFIGURED",
-                    bot_enabled=bool(runtime.bot_enabled),
-                    active_symbols=symbols,
-                    ticks=ticks,
-                    last_valid_ticks=last_valid_ticks,
-                    decisions=decisions,
-                    decisions_by_mode=decisions_by_mode,
-                    api_health={**market.health(), "ohlc_data_missing": [
-                        symbol for symbol in symbols
-                        if symbol_phases.get(symbol) in {"ATO", "OPEN", "ATC"}
-                        and (not bars_by_symbol.get(symbol) or not quote_is_fresh(ticks.get(symbol), symbol))
-                    ] + (["VNINDEX"] if any(value in {"ATO", "OPEN", "ATC"} for value in symbol_phases.values())
-                           and not vnindex_bars and not settings.market_phase_override_enabled else [])},
-                    error=cycle_error,
-                    cycle_error_context=cycle_error_context,
-                    working_dates=working_dates,
-                    signal_volume=signal_volume,
-                    symbol_exchanges={symbol: resolved_exchanges.get(symbol, "") for symbol in symbols},
-                    symbol_phases=symbol_phases,
-                )
+            rule = global_rule
+            cycle_status = RuntimeStatus(
+                heartbeat_at=time.time(),
+                daemon_status="RUNNING",
+                market_status=phase if connected else "NOT_CONFIGURED",
+                bot_enabled=bool(runtime.bot_enabled),
+                active_symbols=symbols,
+                ticks=ticks,
+                last_valid_ticks=last_valid_ticks,
+                decisions=decisions,
+                decisions_by_mode=decisions_by_mode,
+                api_health={**market.health(), "ohlc_data_missing": [
+                    symbol for symbol in symbols
+                    if symbol_phases.get(symbol) in {"ATO", "OPEN", "ATC"}
+                    and (not bars_by_symbol.get(symbol) or not quote_is_fresh(ticks.get(symbol), symbol))
+                ] + (["VNINDEX"] if any(value in {"ATO", "OPEN", "ATC"} for value in symbol_phases.values())
+                       and not vnindex_bars and not global_settings.market_phase_override_enabled else [])},
+                error=cycle_error,
+                cycle_error_context=cycle_error_context,
+                working_dates=working_dates,
+                signal_volume=signal_volume,
+                symbol_exchanges={symbol: resolved_exchanges.get(symbol, "") for symbol in symbols},
+                symbol_phases=symbol_phases,
             )
+            publish_status(cycle_status)
+            if config.VIKING_MODE:
+                try:
+                    signal_sessions.capture(cycle_status, bars_by_symbol, global_settings, signal_store, now=cycle_status.heartbeat_at)
+                except (OSError, ValueError, TypeError):
+                    logger.warning("Could not save signal session snapshot", exc_info=True)
             elapsed = time.time() - loop_started_at
             time.sleep(max(0.05, config.DAEMON_LOOP_SECONDS - elapsed))
     except Exception as exc:

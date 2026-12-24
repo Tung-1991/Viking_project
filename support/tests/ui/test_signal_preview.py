@@ -84,3 +84,19 @@ def test_signal_config_and_reference_price_override_new_global_settings(market):
     settings.rule_parameters.update(take_profit_pct=99, buy_ema_fast=8)
     m = preview("VPB", settings, {}, cache, record, now=now)
     assert m["params"].buy_ema_fast == 3 and m["tp"] == pytest.approx(21.8)
+
+
+def test_closed_signal_uses_its_saved_quote_and_indicators(market):
+    from viking_v2.services.signal_tracking import strategy_snapshot
+
+    settings, now, cache = market
+    status = {"market_status": "OPEN", "ticks": {"VPB": {"symbol": "VPB", "price": 35, "timestamp": now}}}
+    record = {"id": "CLOSED", "symbol": "VPB", "status": "CLOSED", "entry_price": 20, "last_price": 19,
+              "peak_price": 22, "observed_at": now - 3600, "strategy": strategy_snapshot(settings),
+              "preview": {"entry": {"indicators": {"sell_ema_fast": 18.5, "sell_ema_slow": 18.6,
+                                                  "rsi": 42, "rsi_previous": 47},
+                                    "entry_checks": {"whipsaw_crossovers": 2}}}}
+    m = preview("VPB", settings, status, cache, record, now=now)
+    assert m["price"] == 19 and m["sell_ema"] == "18.50 < 18.60"
+    assert m["rsi"] == "47.00 → 42.00" and m["whipsaw"].startswith("2/")
+    assert m["preview"] == "ĐÃ EXIT" and not m["live"] and not m["entry_ready"]

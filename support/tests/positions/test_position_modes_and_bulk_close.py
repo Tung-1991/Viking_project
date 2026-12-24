@@ -127,7 +127,8 @@ def test_e_override_changes_only_exit_policy_and_keeps_main_settings(policy):
     position = {"quantity": 300, "trade_quantity": 300, "avg_price": 100, "current_price": 100,
                 "em_modes": ["IND_EXIT"], "sl_enabled": False,
                 "exit_rule_overrides": {"indicator_exit_policy": policy}}
-    decision = StaticRule(params)._evaluate_position("FPT", "UPTREND", "SELL", [], position, {})
+    decision = StaticRule(params)._evaluate_position("FPT", "UPTREND", "SELL", [], position,
+                                                   {"indicator_exit_condition_known": True})
     assert decision.action == ("SELL" if policy == "AUTO" else "WAIT")
     assert decision.details["indicator_exit_policy"] == policy and params.to_dict() == before
 
@@ -260,7 +261,7 @@ def test_compact_popup_edits_targets_and_three_modes_then_returns_to_rule(ui_roo
         ui_root.update_idletasks()
         widgets = list(_widgets(top))
         panels = [w for w in top.winfo_children()
-                  if isinstance(w, ctk.CTkFrame) and w.cget("fg_color") == "#22262D"]
+                  if isinstance(w, ctk.CTkFrame) and w.cget("fg_color") == "#F1F5F9"]
         assert len(panels) == 2
         left, right = sorted(panels, key=lambda w: w.winfo_x())
         assert abs(left.winfo_width() - right.winfo_width()) <= 1

@@ -102,11 +102,11 @@ def test_yellow_x_retains_selection_color_and_forwards_click_without_cancel(ui_r
         ui_root.update_idletasks()
         markers.draw()
         label = markers.labels["A"]
-        assert label.cget("fg") == "#F59E0B" and label.cget("bg") == "#42351B"
+        assert label.cget("fg") == "#B45309" and label.cget("bg") == "#42351B"
         markers.forward(SimpleNamespace(x=5, y=5, state=0), "<Button-1>", label)
         assert events == ["select"] and tree.selection() == ("A",)
         markers.draw()
-        assert label.cget("bg") == "#5545A6" and label.cget("fg") == "#F59E0B"
+        assert label.cget("bg") == "#5545A6" and label.cget("fg") == "#B45309"
         tree._viking_override_rows = {}
         markers.draw()
         assert markers.labels == {}
@@ -115,7 +115,8 @@ def test_yellow_x_retains_selection_color_and_forwards_click_without_cancel(ui_r
 
 
 @pytest.mark.parametrize("scaling", [1., 1.5])
-def test_popup_references_current_rule_keeps_custom_targets_and_colors_each_override(ui_root, monkeypatch, tmp_path, scaling):
+def test_popup_references_current_rule_keeps_custom_targets_and_colors_each_override(
+        ui_root, monkeypatch, tmp_path, scaling):
     app, _, actions = batch_app(tmp_path)
     before = app.trade_state.get(actions[0]["trade_id"]).to_dict()
     for key, value in vars(app).items():
@@ -133,9 +134,9 @@ def test_popup_references_current_rule_keeps_custom_targets_and_colors_each_over
         widgets = list(_widgets(top))
         menus = [w for w in widgets if isinstance(w, ctk.CTkOptionMenu)]
         fields = [w for w in widgets if isinstance(w, ctk.CTkEntry) and w.cget("placeholder_text") == "Giá hoặc %"]
-        assert all(menu.get().endswith(" · RULE") and menu.cget("fg_color") != "#F59E0B" for menu in menus)
+        assert all(menu.get().endswith(" · RULE") and menu.cget("fg_color") != "#B45309" for menu in menus)
         menus[0].set("ALERT")
-        assert menus[0].cget("fg_color") == "#F59E0B"
+        assert menus[0].cget("fg_color") == "#B45309"
         tp_switch = next(w for w in widgets if isinstance(w, ctk.CTkSwitch) and w.cget("text") == "TP")
         tp_switch.toggle()
         fields[0].delete(0, "end")
@@ -144,14 +145,14 @@ def test_popup_references_current_rule_keeps_custom_targets_and_colors_each_over
         app.settings.rule_parameters.update(take_profit_pct=9, initial_sl_pct=-4,
                                             normal_arm_pct=10, normal_retention_pct=90, rsi_period=17)
         pump(ui_root, lambda: any(isinstance(w, ctk.CTkLabel) and "RULE +9%" in w.cget("text") for w in widgets))
-        assert fields[0].get() == "8%" and fields[0].cget("text_color") == "#F59E0B"
+        assert fields[0].get() == "8%" and fields[0].cget("text_color") == "#B45309"
         assert any(isinstance(w, ctk.CTkLabel) and "108,000" in w.cget("text") and "RULE +9%" in w.cget("text") for w in widgets)
         assert any(isinstance(w, ctk.CTkLabel) and "RULE -4%" in w.cget("text") for w in widgets)
         assert any(isinstance(w, ctk.CTkLabel) and "ARM +10%" in w.cget("text") for w in widgets)
         assert any(isinstance(w, ctk.CTkLabel) and "Giữ 90%" in w.cget("text") for w in widgets)
         assert menus[0].get() == "ALERT"
         menus[0].set("Theo RULE")
-        assert menus[0].cget("fg_color") != "#F59E0B"
+        assert menus[0].cget("fg_color") != "#B45309"
         fields[0].delete(0, "end")
         fields[0].insert(0, "AUTO")
         fields[0].event_generate("<KeyRelease>")

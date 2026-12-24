@@ -415,7 +415,7 @@ def test_scroll_reuses_one_surface_preserves_data_and_refreshes_paint(running_ta
         tree.xview_moveto(1)
         top.update_idletasks()
         marker = cells.text_items["row-0", "Override"]
-        assert cells.canvas.itemcget(marker, "fill") == "#F59E0B"
+        assert cells.canvas.itemcget(marker, "fill") == "#B45309"
         assert cells.canvas.itemcget(cells.row_items["row-0"], "fill") == "#5545A6"
         long_text = "\n".join(f"Dòng {n}: Chi tiết mới " + "rất dài " * 40 for n in range(9))
         tree.set("row-0", "Status", long_text)

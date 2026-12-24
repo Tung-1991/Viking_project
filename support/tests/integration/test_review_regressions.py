@@ -140,7 +140,9 @@ def mock_edit_widgets(monkeypatch):
         buttons.append(widget)
         return widget
 
-    for name in ("CTkToplevel", "CTkFrame", "CTkLabel"):
+    monkeypatch.setattr(ui_module, "_window", Widget)
+    monkeypatch.setattr("viking_v2.dashboard.display.fit_work_area", lambda *_a, **_kw: None)
+    for name in ("CTkFrame", "CTkLabel"):
         monkeypatch.setattr(ui_module.ctk, name, Widget)
     monkeypatch.setattr(ui_module.ctk, "CTkEntry", entry)
     monkeypatch.setattr(ui_module.ctk, "CTkButton", button)
@@ -469,9 +471,10 @@ def test_buy_add_two_entries_then_third_is_blocked(tmp_path):
         else:
             assert queue.get(intent.id).status == "CANCELLED"
     assert len(broker.calls) == 2
-    cycle = trades.active_for("FPT", "REAL")
-    assert cycle.open_quantity == 200 and len(cycle.entry_order_ids) == 2
-    assert cycle.buy_notional == 10_000_000
+    cycles = [trades.get("T0"), trades.get("T1")]
+    assert all(cycle.open_quantity == 100 and len(cycle.entry_order_ids) == 1 for cycle in cycles)
+    assert sum(cycle.buy_notional for cycle in cycles) == 10_000_000
+    assert trades.get("T2") is None
 
 
 @pytest.mark.parametrize("seed", [7, 23, 91])

@@ -12,6 +12,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import dotenv
 
+# Windows child probes pass Vietnamese UI labels through Python's command line.
+os.environ["PYTHONUTF8"] = "1"
 dotenv.load_dotenv = lambda *args, **kwargs: False
 for key in list(os.environ):
     if key.startswith(("DNSE_", "TELE_", "TELEGRAM_")):

@@ -23,14 +23,29 @@ Từ gốc repo, ví dụ kiểm tra E/ARM/DYNAMIC:
 .\ckvnvenv\Scripts\python.exe support/tools/run_offline.py support/tests/protection -q -p no:cacheprovider --tb=short
 ```
 
-Thay đường dẫn nhóm bằng một file để chạy hẹp hơn, hoặc `support/tests` để chạy toàn bộ.
+Thay đường dẫn nhóm bằng một file để chạy hẹp hơn. Lệnh chạy toàn bộ nằm bên dưới.
 `run_offline.py` dùng runtime tạm, bỏ credentials và chặn kết nối mạng.
 Test REAL dùng broker giả; kết quả offline không thay nghiệm thu trên máy giao dịch.
 
-Viking tín hiệu: chạy `signals/test_signal_tracking.py` và `runtime/test_viking_mode.py`
-với khóa sản phẩm mặc định. Test lõi broker kế thừa dùng `legacy_kernel`, ví dụ
-thêm `-o usefixtures=legacy_kernel` khi chạy riêng nhóm protection/telegram/execution.
-Không áp dụng fixture này cho kiểm thử sản phẩm khóa REAL hoặc signal dashboard.
+Chạy toàn bộ theo hai lượt để kiểm tra khóa REAL của sản phẩm và các hợp đồng của lõi broker giả.
+Lượt sản phẩm giữ cấu hình VIKING mặc định.
+
+```powershell
+$runner = 'support/tools/run_offline.py'
+$product = @(
+    'support/tests/runtime/test_viking_mode.py'
+    'support/tests/signals/test_signal_tracking.py'
+    'support/tests/ui/test_signal_dashboard.py'
+    'support/tests/ui/test_signal_preview.py'
+    'support/tests/market/test_volume_scanner.py'
+)
+.\ckvnvenv\Scripts\python.exe $runner @product -q -p no:cacheprovider --tb=short
+$excluded = $product | ForEach-Object { "--ignore=$_" }
+.\ckvnvenv\Scripts\python.exe $runner support/tests @excluded -o usefixtures=legacy_kernel -q -p no:cacheprovider --tb=short
+```
+
+`legacy_kernel` mở nhánh lõi kế thừa trong fixture khi runner đã chặn mạng.
+Giữ hai lượt riêng khi kiểm tra khóa REAL, dashboard và preview của sản phẩm.
 
 Mở rộng module cùng chức năng đang có; chỉ tách khi chủ đề hoặc fixture khác rõ ràng.
 Giữ các ca khác đầu vào/trạng thái, dù cùng kiểm tra một phương thức. Khi gộp, cập nhật

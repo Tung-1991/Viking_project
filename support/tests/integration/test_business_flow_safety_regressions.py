@@ -321,7 +321,9 @@ def test_replace_request_outcome_is_recoverable_in_actual_ui_handler(tmp_path, m
         buttons.append(obj)
         return obj
 
-    for name in ['CTkToplevel', 'CTkLabel', 'CTkFrame']:
+    monkeypatch.setattr(actions_module, '_window', Widget)
+    monkeypatch.setattr("viking_v2.dashboard.display.fit_work_area", lambda *_a, **_kw: None)
+    for name in ['CTkLabel', 'CTkFrame']:
         monkeypatch.setattr(actions_module.ctk, name, Widget)
     monkeypatch.setattr(actions_module.ctk, 'CTkEntry', entry)
     monkeypatch.setattr(actions_module.ctk, 'CTkButton', button)

@@ -9,8 +9,8 @@ Bật BOT ON để phát tín hiệu tham chiếu.
   Danh sách **VN100** mở sẵn bên trái và tự quét khi có dữ liệu DNSE, kể cả khi BOT OFF.
   **Quét lại** dùng cùng bộ quét nền. **Xuất Excel** lưu bảng đang xem theo đúng thứ tự STT.
   **Gửi Telegram** tóm tắt số mã tăng/giảm và tối đa bốn mã nổi bật mỗi chiều.
-  Daemon tự gửi một lần vào thứ Hai, từ **08:45 giờ Việt Nam**
-  khi BOT ON và Telegram đã bật.
+  Khi BOT ON và Telegram đã bật, daemon đưa bản VN100 vào hàng đợi một lần mỗi thứ Hai từ
+  **08:45 giờ Việt Nam**. Bản tin đi theo mốc gom kế tiếp.
 - Mã qua bộ lọc được xét BUY khi có giao cắt EMA nhanh lên chậm, mặc định **3/6**,
   từ **14:00** trong phiên. RSI BUY mặc định tắt. Bảng giá giữ EMA, RSI, WHIPSAW và preview giao cắt.
 - Khi **BOT ON**, SL **−4%** từ giá vào hoặc E tự chốt mô phỏng. E dùng cặp EMA riêng (mặc định **3/6**)
@@ -20,6 +20,10 @@ Bật BOT ON để phát tín hiệu tham chiếu.
   Tín hiệu đang mở giữ snapshot lúc phát và tiếp tục được theo dõi khi mã rời bộ lọc.
 - Bảng **Đang theo dõi** hiện mã, giá vào, giá hiện tại và P/L theo giá. **Lịch sử** hiện giá ra,
   P/L đã chốt và lý do kết thúc. Bấm một lần vào mã để cập nhật Preview bên phải trên cùng màn hình.
+  Ngày/giờ ENTRY/EXIT và các mốc bảo vệ được hiển thị riêng; lịch sử gồm cả ENTRY và xuất Excel.
+  Theo dõi mặc định giữ một vòng mới nhất cho mọi mã, kể cả đã EXIT; lọc Đang mở/Đã EXIT/Tất cả lượt.
+  Back/Next xem các phiên đã lưu (không xóa phiên cũ); VN100 có tìm mã và bộ lọc đạt/không đạt/thiếu dữ liệu.
+  Thông báo tự động gom 30 phút theo HH:00/HH:30, lưu thời điểm phát sinh và trạng thái gửi; không trì hoãn ghi nhận tín hiệu.
 - Đóng cửa sổ lúc **BOT ON** thì daemon tiếp tục gửi Telegram. Mở lại VIKING và chọn **BOT OFF**
   để dừng báo. Đóng cửa sổ khi BOT OFF sẽ dừng daemon. Restart giữ trạng thái và chống trùng.
 

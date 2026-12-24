@@ -474,7 +474,7 @@ class DashboardTablesMixin:
                     trade_id = cycle.id
                 from ..trading.position_controls import position_exit_params
                 params = position_exit_params(self.settings.rule_parameters, cycle)
-                metrics = self.rule_state.position_metrics(symbol, trade_id) if trade_id else {}
+                metrics = dict(self.rule_state.position_metrics(symbol, trade_id)) if trade_id else {}
                 metrics["take_profit_done"] = bool(cycle and "TAKE_PROFIT" in cycle.exit_events)
                 market_price, mark_source = position_mark(symbol, row, valuation_ticks.get(symbol), metrics, now=time.time())
                 if cycle and cycle.open_quantity == quantity and cycle.avg_entry_price > 0:

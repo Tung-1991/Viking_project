@@ -7,11 +7,14 @@ Muốn dừng báo, mở lại VIKING và chuyển BOT OFF. Khi BOT OFF, mở c�
 THAM SỐ TÍN HIỆU có mặc định volume ±20%, so 20 phiên đã đóng gần nhất với 20 phiên
 liền trước. Mã qua bộ lọc được xét BUY theo giao cắt EMA 3/6 từ 14:00. Ô **Dùng RSI khi xét vào** mặc định bỏ chọn.
 Khi BOT ON và SL −4% hoặc EMA nhanh dưới EMA chậm đủ điều kiện, VIKING tự chốt giá ra và P/L
-trong **Lịch sử**. Chuột phải **Bật báo thoát** để nhận tin chốt và các lượt cảnh báo thoát từng phần.
+trong **Lịch sử**. Chuột phải **Bật báo thoát** để nhận tin chốt SL/EMA. BUY, EXIT SL/EMA và
+bản VN100 tự động được gom theo mốc HH:00/HH:30 giờ Việt Nam. **Thông báo** hiện thời điểm
+phát sinh, lịch gửi và trạng thái từng sự kiện.
 DYNAMIC giữ 72% lãi đỉnh, lượt lặp cách giá báo trước 2,8%. ARM tiếp quản khi lãi đỉnh đạt +4,5%.
-Tạm ngừng báo chỉ dừng thông báo Telegram. P/L là phần trăm thay đổi so với giá vào, trước phí.
-Ctrl/Shift chọn nhiều mã. Nhấp đúp để xem chi tiết ngay bên dưới bảng. **Watchlist VN100**
-hiện VOL +/−, các chỉ báo và tiến độ quét tự động. Bấm **Quét lại** để yêu cầu quét trong nền.
+Các lượt DYNAMIC/ARM được ghi vào Lịch sử. P/L là phần trăm thay đổi so với giá vào, trước phí.
+Ctrl/Shift chọn nhiều mã. Bấm một lần vào mã để mở Preview bên phải. **Watchlist VN100**
+hiện biến động khối lượng, các chỉ báo và tiến độ quét. Bấm **Quét lại** để yêu cầu quét nền.
+Dùng **Back/Next** hoặc chọn ngày để xem ảnh chụp phiên chỉ đọc. Ngày chỉ có sự kiện mở Lịch sử.
 
 ---
 

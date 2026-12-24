@@ -137,6 +137,8 @@ def test_daemon_heartbeat_exposes_new_api_failure_while_history_worker_is_waitin
             return self.calls > 1
         def set(self):
             self.calls = 2
+        def is_set(self):
+            return self.calls >= 2
     class HeartbeatThread:
         def __init__(self, *, target, **_kwargs):
             probe["pulse"] = target

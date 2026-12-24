@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 import customtkinter as ctk
 
-from ..config import AppSettings
+from ..config import AppSettings, DEFAULT_RULE_PARAMETERS
 from ..branding import window_title
 from ..dashboard.windows import (
     FONT_TABLE_HEADING,
@@ -175,6 +175,7 @@ BACKTEST_RULE_KEYS = PHASE_PARAMETER_KEYS | {
     "indicator_exit_policy",
     "indicator_exit_sell_basis", "indicator_exit_repeat_enabled",
     "normal_policy", "dynamic_policy", "normal_dynamic_enabled", "normal_repeat_enabled",
+    "normal_repeat_below_arm_enabled",
     "normal_atr_activation_enabled", "normal_atr_trail_enabled",
     "normal_retention_enabled", "normal_retention_until_enabled",
     "normal_t2_reset_enabled",
@@ -1576,6 +1577,7 @@ class BacktestPopup:
         protect_option_row.grid(row=8, column=0, columnspan=4, sticky="ew", padx=16, pady=(8, 4))
         self.normal_dynamic = ctk.BooleanVar(value=params.normal_dynamic_enabled)
         self.normal_repeat = ctk.BooleanVar(value=params.normal_repeat_enabled)
+        self.normal_repeat_below_arm = ctk.BooleanVar(value=params.normal_repeat_below_arm_enabled)
         ctk.CTkSwitch(
             protect_option_row, text="DYNAMIC", variable=self.normal_dynamic,
             font=(FONT, 12, "bold"), progress_color=COL_GREEN, text_color=COL_TEXT,
@@ -1599,6 +1601,8 @@ class BacktestPopup:
                                    font=(FONT, 12)).grid(row=row, column=1, sticky="w")
         ctk.CTkSwitch(protect_option_row, text="DYN · REPEAT", variable=self.dynamic_repeat,
                        progress_color=COL_GREEN, font=(FONT, 12)).grid(row=2, column=2, padx=10)
+        ctk.CTkSwitch(protect_option_row, text="LẶP DƯỚI ARM", variable=self.normal_repeat_below_arm,
+                      progress_color=COL_GREEN, font=(FONT, 12)).grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
         self._hint(protect_option_row, "GỐC: % tổng cổ đã mua của giao dịch; CÒN LẠI: % cổ còn giữ. Làm tròn lô; không vượt cổ bán được.").grid(row=1, column=2)
 
         fill_row = ctk.CTkFrame(card, fg_color="transparent")
@@ -1698,6 +1702,8 @@ class BacktestPopup:
         self.dynamic_policy.set(dynamic_policy if dynamic_policy in {"AUTO", "ALERT"} else "AUTO")
         self.normal_dynamic.set(bool(params.get("normal_dynamic_enabled", False)))
         self.normal_repeat.set(bool(params.get("normal_repeat_enabled", False)))
+        self.normal_repeat_below_arm.set(bool(params.get(
+            "normal_repeat_below_arm_enabled", DEFAULT_RULE_PARAMETERS["normal_repeat_below_arm_enabled"])))
         self.dynamic_repeat.set(bool(params.get("dynamic_repeat_enabled", True)))
         self.normal_sell_basis.set("GỐC" if params.get("normal_sell_basis", "ORIGINAL") == "ORIGINAL" else "CÒN LẠI")
         self.dynamic_sell_basis.set("GỐC" if params.get("dynamic_sell_basis", "ORIGINAL") == "ORIGINAL" else "CÒN LẠI")
@@ -1881,6 +1887,7 @@ class BacktestPopup:
         params["dynamic_policy"] = self.dynamic_policy.get()
         params["normal_dynamic_enabled"] = bool(self.normal_dynamic.get())
         params["normal_repeat_enabled"] = bool(self.normal_repeat.get())
+        params["normal_repeat_below_arm_enabled"] = bool(self.normal_repeat_below_arm.get())
         params["normal_sell_basis"] = "ORIGINAL" if self.normal_sell_basis.get() == "GỐC" else "REMAINING"
         params["dynamic_sell_basis"] = "ORIGINAL" if self.dynamic_sell_basis.get() == "GỐC" else "REMAINING"
         params["dynamic_repeat_enabled"] = bool(self.dynamic_repeat.get())

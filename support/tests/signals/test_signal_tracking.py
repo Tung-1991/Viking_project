@@ -10,7 +10,10 @@ import pytest
 from viking_v2 import config
 from viking_v2.rules.business import StaticRule, StaticRuleParameters
 from viking_v2.rules.state import RuleStateStore
-from viking_v2.services.signal_tracking import SignalTrackingStore, SignalEngine, deliver_signal, viking_strategy
+from viking_v2.services.signal_tracking import (
+    DIGEST_SECONDS, TELEGRAM_DIGEST_LIMIT, SignalEngine, SignalTrackingStore,
+    deliver_signal, digest_due_at, viking_strategy,
+)
 from viking_v2.trading.market import VN_TZ
 
 
@@ -195,6 +198,7 @@ def test_bad_observations_do_not_create_cancel_or_replace_signals(desk, fault):
 
 def test_delivery_retry_shared_lease_and_old_callback_cannot_resurrect(desk):
     step(desk)
+    desk.now += DIGEST_SECONDS
     calls = []
     class Client:
         def send_message(self, chat, text):
@@ -316,12 +320,12 @@ def test_terminal_notice_retries_after_restart_with_the_frozen_price(desk, price
     desk.engine = SignalEngine(desk.store, RuleStateStore(desk.root / "signal_rules.json"))
     step(desk, buy=False, sell=False, price=12)
     assert desk.store.records() == [closed]
-    desk.now += 31
+    desk.now = max(desk.now + 31, digest_due_at(exit_at))
     sent = []
     client = SimpleNamespace(send_message=lambda chat, message: sent.append(message))
     assert deliver_signal(desk.store, client, "offline", now=desk.now)
-    assert f"P/L MÔ PHỎNG {(price / 10 - 1) * 100:+.2f}%" in sent[0]
-    assert f"GIÁ RA MÔ PHỎNG {price * 1000:,.0f}đ" in sent[0]
+    assert f"{price * 1000:,.0f}đ · {(price / 10 - 1) * 100:+.2f}%" in sent[0]
+    assert "Đã EXIT" in sent[0] and "THOÁT (EXIT)" in sent[0]
     assert not deliver_signal(desk.store, client, "offline", now=desk.now)
 
 
@@ -347,6 +351,7 @@ def test_legacy_reported_ema_closes_on_fresh_evidence_without_sending_again(desk
 
 def test_delivery_uses_reference_message_and_never_order_or_fill_language(desk):
     step(desk)
+    desk.now += DIGEST_SECONDS
     sent = []
     class Client:
         def send_message(self, chat, text):
@@ -354,8 +359,115 @@ def test_delivery_uses_reference_message_and_never_order_or_fill_language(desk):
             return {"message_id": 123}
     assert deliver_signal(desk.store, Client(), "offline", now=desk.now)
     assert not deliver_signal(desk.store, Client(), "offline", now=desk.now)
-    assert "VIKING · TÍN HIỆU THAM CHIẾU" in sent[0] and "BUY · VPB" in sent[0]
+    assert "VIKING · TÍN HIỆU THAM CHIẾU" in sent[0] and "VPB · 10,000đ" in sent[0]
     assert all(word not in sent[0] for word in ("KHỚP", "PNL", "CANCELLED", " CP"))
+
+
+def test_buy_batch_groups_first_nine_signals_and_survives_restart(desk):
+    sent = []
+
+    def send(chat, text):
+        sent.append(text)
+        return {"message_id": 42}
+
+    client = SimpleNamespace(send_message=send)
+    first = desk.now
+    symbols = ("BSI", "CMG", "PAN", "SHB", "SAB", "GEE", "PNJ", "HAG", "DSE")
+    for symbol in symbols:
+        step(desk, symbol=symbol, price=28.2)
+    due = digest_due_at(first)
+    assert not deliver_signal(desk.store, client, "offline", now=due - 0.1)
+    assert len(desk.store.records()) == len(symbols)
+    desk.store = SignalTrackingStore(desk.root)
+    assert deliver_signal(desk.store, client, "offline", now=due)
+    assert len(sent) == 1 and "VÀO (BUY) · 9 mã" in sent[0]
+    assert all(f"\n{symbol} · 28,200đ" in sent[0] for symbol in symbols)
+    assert {event["message_id"] for event in desk.store.read()["outbox"].values()} == {42}
+    assert not deliver_signal(desk.store, client, "offline", now=due + 1)
+
+
+def test_entry_and_exit_share_digest_and_preserve_closed_buy(desk):
+    sent = []
+    client = SimpleNamespace(send_message=lambda chat, text: sent.append(text))
+    step(desk, symbol="BSI")
+    step(desk, symbol="CMG")
+    desk.store.transition([desk.store.open_for("BSI")["id"]], "FOLLOW", now=desk.now)
+    step(desk, symbol="BSI", price=9.5)
+    assert not deliver_signal(desk.store, client, "offline", now=desk.now)
+    desk.now = digest_due_at(desk.now)
+    assert deliver_signal(desk.store, client, "offline", now=desk.now)
+    assert len(sent) == 1 and "BSI · SL · 9,500đ · -5.00%" in sent[0]
+    assert "VÀO (BUY) · 2 mã" in sent[0] and "Đã EXIT" in sent[0] and "CMG" in sent[0]
+    assert not deliver_signal(desk.store, client, "offline", now=desk.now + 1)
+
+
+def test_digest_separates_windows_and_splits_large_batches(desk):
+    client_messages = []
+
+    def acknowledge(chat, text):
+        client_messages.append(text)
+        return True
+
+    client = SimpleNamespace(send_message=acknowledge)
+    first_due = digest_due_at(desk.now)
+    for index in range(100):
+        step(desk, symbol=f"CODE{index:03d}")
+    desk.now = first_due
+    step(desk, symbol="NEXT")
+    second_due = digest_due_at(desk.now)
+    while deliver_signal(desk.store, client, "offline", now=second_due):
+        pass
+    assert len(client_messages) == 3
+    assert all(len(message) <= TELEGRAM_DIGEST_LIMIT for message in client_messages)
+    assert all("14:00–14:30" in message and "NEXT" not in message for message in client_messages[:2])
+    assert all(sum(f"\nCODE{index:03d} ·" in message for message in client_messages) == 1 for index in range(100))
+    assert "14:30–15:00" in client_messages[-1] and "\nNEXT ·" in client_messages[-1]
+
+
+def test_session_archive_keeps_five_separate_days_and_frozen_settings(desk):
+    from datetime import timedelta
+    from viking_v2.models import RuntimeStatus
+    from viking_v2.services.signal_sessions import SignalSessionArchive, session_day
+
+    archive = SignalSessionArchive(desk.root)
+    step(desk)
+    first = datetime.fromtimestamp(desk.now, VN_TZ)
+    for offset in range(5):
+        stamp = (first + timedelta(days=offset)).timestamp()
+        day = session_day(stamp)
+        previous = (first + timedelta(days=offset - 1)).date().isoformat()
+        volume = {"session": previous, "checked": 100, "candidates": {"VPB": 25 + offset}, "completed_at": stamp}
+        status = RuntimeStatus(stamp, "RUNNING", "OPEN", True, ["VPB"], working_dates=[day], signal_volume=volume)
+        assert archive.capture(status, {"VPB": [{"time": day, "close": 10 + offset}]}, desk.settings, desk.store, now=stamp)
+        assert not archive.capture(status, {}, desk.settings, desk.store, now=stamp + 1)
+        status.signal_volume = {**volume, "session": day, "candidates": {"VPB": 999}}
+        assert not archive.capture(status, {}, desk.settings, desk.store, now=stamp + 3600)
+    reopened = SignalSessionArchive(desk.root)
+    assert len(reopened.days()) == 5
+    saved = reopened.read(first.date().isoformat())
+    assert saved["status"]["signal_volume"]["candidates"] == {"VPB": 25}
+    assert saved["cache"]["symbols"]["VPB"][0]["close"] == 10
+    desk.settings.viking_signal["sl_pct"] = 8
+    assert reopened.read(first.date().isoformat())["strategy"]["viking_signal"]["sl_pct"] == 4
+
+
+def test_session_archive_retries_failed_write_without_requiring_volume(desk, monkeypatch):
+    from viking_v2.models import RuntimeStatus
+    from viking_v2.services.signal_sessions import SignalSessionArchive, session_day
+    from viking_v2.storage import AtomicJSONStore
+
+    archive = SignalSessionArchive(desk.root)
+    day = session_day(desk.now)
+    status = RuntimeStatus(desk.now, "RUNNING", "OPEN", True, ["VPB"], working_dates=[day])
+    bars = {"VPB": [{"time": day, "close": 10}]}
+    with monkeypatch.context() as failing:
+        def fail_write(*args):
+            raise OSError("Temporary write failure")
+        failing.setattr(AtomicJSONStore, "write", fail_write)
+        with pytest.raises(OSError, match="Temporary write failure"):
+            archive.capture(status, bars, desk.settings, desk.store, now=desk.now)
+    assert archive.capture(status, bars, desk.settings, desk.store, now=desk.now + 1)
+    assert archive.read(day)["cache"]["symbols"] == bars
 
 
 def test_weekly_watchlist_waits_for_scan_and_sends_once_per_monday(desk):
@@ -376,15 +488,16 @@ def test_weekly_watchlist_waits_for_scan_and_sends_once_per_monday(desk):
     desk.store.queue_weekly_watchlist(volume, now=monday)
     desk.store = SignalTrackingStore(desk.root)
     desk.store.queue_weekly_watchlist(volume, now=monday + 60)
-    assert deliver_signal(desk.store, client, "offline", now=monday + 60)
     assert not deliver_signal(desk.store, client, "offline", now=monday + 60)
+    assert deliver_signal(desk.store, client, "offline", now=digest_due_at(monday))
+    assert not deliver_signal(desk.store, client, "offline", now=digest_due_at(monday))
     assert len(sent) == 1 and sent[0][0] == "offline"
     assert "Tăng mạnh  FPT +20.0%\nGiảm mạnh  CTS -30.0%" in sent[0][1]
     assert "20 phiên mới / 20 phiên trước · ngưỡng ±20%" in sent[0][1]
     desk.store.queue_weekly_watchlist(volume, now=monday + 86400)
     assert len(desk.store.read()["outbox"]) == 1
     desk.store.queue_weekly_watchlist({**volume, "candidates": {}}, now=monday + 7 * 86400)
-    assert deliver_signal(desk.store, client, "offline", now=monday + 7 * 86400)
+    assert deliver_signal(desk.store, client, "offline", now=digest_due_at(monday + 7 * 86400))
     assert "0 mã đạt" in sent[-1][1]
 
 
@@ -530,6 +643,7 @@ def test_viking_dynamic_alert_repeats_after_two_point_eight_percent_and_yields_t
     sent = []
     client = SimpleNamespace(send_message=lambda chat, message: sent.append(message))
     assert observe(10).action == "BUY"
+    desk.now += DIGEST_SECONDS
     assert deliver_signal(desk.store, client, "offline", now=desk.now)
     observe(10.44)
     first_price = 10.315

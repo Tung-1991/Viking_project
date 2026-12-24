@@ -104,6 +104,13 @@ def preview(symbol, settings, status, cache=None, record=None, *, now=None):
     if not marks or any(marks.get(key, value) != value for key, value in expected.items()) or (
             details.get("indicator_interval") == "TICK" and sample_at and not -2 <= now - sample_at <= 15):
         details, marks, fresh = {}, {}, False
+    if archived:
+        # A closed signal must not borrow EMA/RSI or prices from today's market.
+        saved = record.get("preview") or {}
+        details = saved.get("entry") or {}
+        marks = details.get("indicators") or (saved.get("exit") or {}).get("indicators") or {}
+        tick = {"price": record["last_price"], "timestamp": record["observed_at"], "frozen": True}
+        cache, live, fresh = {}, False, False
     checks = details.get("entry_checks") or {}
     count = checks.get("whipsaw_crossovers")
     atr_known = "atr14_daily_value" in details and "atr14_daily_pct" in details
@@ -135,7 +142,8 @@ def preview(symbol, settings, status, cache=None, record=None, *, now=None):
     closed = [row for row in rows if row.get("closed", True)]
     calculation_rows = (merge_tick_into_daily_bars(rows, tick, now=local_now)
                         if rows and live and effective.signal_mode == "REALTIME" else closed)
-    source = "BOT · DỮ LIỆU MỚI" if fresh and marks else "CHỜ DỮ LIỆU DNSE"
+    source = ("DỮ LIỆU ĐÃ LƯU" if archived else
+              "BOT · DỮ LIỆU MỚI" if fresh and marks else "CHỜ DỮ LIỆU DNSE")
     if not marks and calculation_rows:
         marks = indicator_snapshot(calculation_rows, params.buy_ema_fast, params.buy_ema_slow, params.rsi_period,
                                    sell_fast=params.sell_ema_fast, sell_slow=params.sell_ema_slow)

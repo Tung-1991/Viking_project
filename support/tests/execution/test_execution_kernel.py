@@ -378,7 +378,10 @@ def test_t2_recheck_cancels_rule_sell_when_condition_is_gone(tmp_path):
     service = ExecutionService(
         object(), broker, queue, JSONLineJournal(tmp_path / "journal-recheck.jsonl"),
         rule_state=rule_state,
-        sell_decision_provider=lambda _symbol, _mode: {"action": "WAIT", "event": "", "details": {}},
+        sell_decision_provider=lambda _symbol, _mode: {
+            "action": "WAIT", "event": "",
+            "details": {"indicator_exit_condition_known": True, "indicator_exit_active": False},
+        },
     )
     service.process_due(phase="OPEN", execution_mode="PAPER")
     assert queue.get(sell.id).status == "CANCELLED"

@@ -1081,6 +1081,6 @@ def test_persistent_idle_warning_is_distinct_from_active_system_error():
     assert service.notify_system_alert(summary="HTTP 503", execution_mode="REAL", severity="WARNING")
     assert service.notify_system_alert(summary="HTTP 500", execution_mode="REAL")
     assert service.notify_system_alert(summary="HTTP 200", execution_mode="REAL", severity="RECOVERED")
-    assert sent[0].startswith("🟡") and "CẢNH BÁO" in sent[0]
-    assert sent[1].startswith("🔴") and "LỖI" in sent[1]
-    assert sent[2].startswith("🟢") and "ĐÃ PHỤC HỒI" in sent[2] and len(sent[2].splitlines()) == 2
+    assert "🟡 REAL" in sent[0] and "CẢNH BÁO" in sent[0]
+    assert "🔴 REAL" in sent[1] and "LỖI" in sent[1]
+    assert "🟢 REAL" in sent[2] and "ĐÃ PHỤC HỒI" in sent[2] and len(sent[2].splitlines()) == 2

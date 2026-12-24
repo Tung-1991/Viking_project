@@ -204,9 +204,10 @@ NATIVE = r'''
                 hint = app._ema_cross_hint()
                 assert "Trạng thái lệnh/vị thế:" in hint and "KIỂM TRA LỆNH:" in hint
                 assert "✓ xanh = EMA đã cắt hợp lệ, còn lượt mua; × đỏ = chưa có lần cắt hợp lệ; = vàng" in hint
-                assert app.preview_rule_cross_detail._viking_status_icon == ("↑", "#22C55E")
+                from viking_v2.dashboard.view import COL_GREEN, COL_WARN
+                assert app.preview_rule_cross_detail._viking_status_icon == ("↑", COL_GREEN)
                 assert app.preview_rule_cross_detail.cget("image").cget("size") == (20, 20)
-                assert app.preview_ema_entry_gate._viking_status_icon == ("=", "#F59E0B")
+                assert app.preview_ema_entry_gate._viking_status_icon == ("=", COL_WARN)
                 assert app.preview_ema_entry_gate.cget("image").cget("size") == (14, 14)
                 assert "Lần cắt gần nhất: LÊN " in hint and "/2026" in hint
                 assert "không phải đã bán" in hint

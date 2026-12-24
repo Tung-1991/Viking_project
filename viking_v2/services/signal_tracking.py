@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, time as clock_time
 import hashlib
+from itertools import takewhile
 import math
 import os
 import time
@@ -25,6 +26,12 @@ STATUSES = {"NEW": "Mới", "FOLLOWING": "Đang theo dõi", "PAUSED": "Tạm ng�
 SIMULATION_CLOSE_KINDS = frozenset({"SL", "E"})
 PROTECTION_KINDS = frozenset({"DYN", "ARM", "TP"})
 WEEKLY_WATCHLIST_START = clock_time(8, 45)
+DIGEST_SECONDS = 30 * 60
+TELEGRAM_DIGEST_LIMIT = 3900  # Telegram text message limit is 4096 characters.
+
+
+def digest_due_at(observed_at):
+    return (int(observed_at // DIGEST_SECONDS) + 1) * DIGEST_SECONDS
 
 
 def simulation_return_pct(record):
@@ -119,6 +126,7 @@ class SignalTrackingStore:
         now = time.time() if now is None else now
         with self.database:
             raw = self.read()
+            changed = set()
             for key in set(ids):
                 row = raw["signals"].get(key)
                 if not row or row["status"] == "CLOSED":
@@ -132,10 +140,12 @@ class SignalTrackingStore:
                     row.update(status="CLOSED", closed_at=now, close_reason="MANUAL")
                 if before != row["status"]:
                     row["revision"] += 1
-                    for event in raw["outbox"].values():
-                        if event["signal_id"] == key and event["kind"] != "BUY" and not event.get("sent_at"):
-                            event["retired"] = True
-            self.store.write(raw)
+                    changed.add(key)
+            if changed:
+                for event in raw["outbox"].values():
+                    if event["signal_id"] in changed and event["kind"] != "BUY" and not event.get("sent_at"):
+                        event["retired"] = True
+                self.store.write(raw)
 
     @staticmethod
     def enqueue(raw, row, kind, occurrence, now, *, pct=0, basis="REMAINING", terminal=False):
@@ -179,52 +189,105 @@ class SignalTrackingStore:
                 and (event["kind"] != "E" or row.get("exit_evidence_known", False)))
 
     def claim(self, *, now=None, destination=""):
+        claims = self.claim_batch(now=now, destination=destination, digest=False)
+        return claims[0] if claims else None
+
+    @staticmethod
+    def digest_eligible(event, row, now):
+        """Digest recorded occurrences, not live trading recommendations."""
+        if event.get("retired") or event.get("sent_at"):
+            return False
+        if datetime.fromtimestamp(event["observed_at"], VN_TZ).date() != datetime.fromtimestamp(now, VN_TZ).date():
+            return False
+        if event["kind"] == "BUY":
+            return bool(row and row.get("entry_at") == event["observed_at"])
+        if event["kind"] in SIMULATION_CLOSE_KINDS and not event.get("terminal"):
+            return False
+        return SignalTrackingStore.eligible(event, row, now)
+
+    def claim_batch(self, *, now=None, destination="", digest=True):
         now = time.time() if now is None else now
         with self.database:
             raw = self.read()
             if not raw["scan_enabled"]:
-                return None
+                return []
             # Serialize senders, including two desktop processes/retries.
             if any(item.get("lease") and item["retry_at"] > now for item in raw["outbox"].values()):
-                return None
-            for event in raw["outbox"].values():
+                return []
+            predicate = self.digest_eligible if digest else self.eligible
+            eligible = [event for event in raw["outbox"].values() if event["retry_at"] <= now
+                        and (not digest or digest_due_at(event["observed_at"]) <= now)
+                        and predicate(event, raw["signals"].get(event["signal_id"]), now)]
+            if not eligible:
+                return []
+            if not digest:
+                selected = eligible[:1]
+            else:
+                eligible.sort(key=lambda event: event["observed_at"])
+                due = digest_due_at(eligible[0]["observed_at"])
+                window = takewhile(lambda event: event["observed_at"] < due, eligible)
+                selected = digest_prefix(window, raw["signals"])
+            lease = uuid.uuid4().hex
+            claims = []
+            for event in selected:
                 row = raw["signals"].get(event["signal_id"])
-                if event["retry_at"] > now or not self.eligible(event, row, now):
-                    continue
-                event.update(lease=uuid.uuid4().hex, retry_at=now + 60, destination=destination)
-                self.store.write(raw)
-                return {**deepcopy(event), "record": deepcopy(row), "revision": row["revision"] if row else None}
-        return None
+                event.update(lease=lease, retry_at=now + 60, destination=destination)
+                claims.append({**deepcopy(event), "record": deepcopy(row), "revision": row["revision"] if row else None,
+                               "digest": digest})
+            self.store.write(raw)
+            return claims
 
     def valid_claim(self, claim, *, now=None):
+        return bool(self.valid_claims([claim], now=now))
+
+    def valid_claims(self, claims, *, now=None):
         now = time.time() if now is None else now
         raw = self.read()
-        event = raw["outbox"].get(claim["id"])
-        row = raw["signals"].get(claim["signal_id"])
-        return bool(raw["scan_enabled"] and event and event.get("lease") == claim["lease"]
-                    and (row["revision"] if row else None) == claim["revision"] and self.eligible(event, row, now))
+        if not raw["scan_enabled"]:
+            return []
+        live = []
+        for claim in claims:
+            event = raw["outbox"].get(claim["id"])
+            row = raw["signals"].get(claim["signal_id"])
+            if not event or event.get("lease") != claim["lease"]:
+                continue
+            if claim.get("digest"):
+                if self.digest_eligible(event, row, now):
+                    live.append({**claim, "record": deepcopy(row)})
+            elif (row["revision"] if row else None) == claim["revision"] and self.eligible(event, row, now):
+                live.append(claim)
+        return live
 
     def finish(self, claim, *, success, message_id=None, problem=None, now=None):
+        self.finish_batch([claim], success=success, message_id=message_id, problem=problem, now=now)
+
+    def finish_batch(self, claims, *, success, message_id=None, problem=None, now=None):
+        if not claims:
+            return
         now = time.time() if now is None else now
         with self.database:
             raw = self.read()
-            event = raw["outbox"].get(claim["id"])
-            if not event or event.get("lease") != claim["lease"]:
-                return
-            event["lease"] = ""
-            if success:
-                event.update(sent_at=now, message_id=message_id, problem=None)
-            else:
-                event.update(retry_at=now + 30, problem=problem)
-            self.store.write(raw)
+            changed = False
+            for claim in claims:
+                event = raw["outbox"].get(claim["id"])
+                if not event or event.get("lease") != claim["lease"]:
+                    continue
+                changed = True
+                event["lease"] = ""
+                if success:
+                    event.update(sent_at=now, message_id=message_id, problem=None)
+                else:
+                    event.update(retry_at=now + 30, problem=problem)
+            if changed:
+                self.store.write(raw)
 
 
 class SignalEngine:
     def __init__(self, store, rule_state):
         self.store, self.rule_state = store, rule_state
 
-    def settings_for(self, symbol, settings):
-        row = self.store.open_for(symbol)
+    def settings_for(self, symbol, settings, *, open_signals=None):
+        row = self.store.open_for(symbol) if open_signals is None else open_signals.get(symbol)
         if not row:
             return settings
         return AppSettings.from_dict({**settings.to_dict(), **row["strategy"]})
@@ -366,37 +429,90 @@ class SignalEngine:
             return entry
 
 
-def signal_message(claim):
-    if claim["kind"] == "VN100":
-        return claim["message"]
-    row = claim["record"]
-    stamp = datetime.fromtimestamp(claim["observed_at"], VN_TZ).strftime("%d/%m %H:%M:%S")
-    kind = claim["kind"]
-    label = {"SL": "EXIT · SL", "E": "EXIT · E (EMA)"}.get(kind, kind)
-    header = f"VIKING · TÍN HIỆU THAM CHIẾU\n{label} · {row['symbol']} · #{row['id'][:8]}"
-    text = f"{header}\n{stamp}\nENTRY THAM CHIẾU {row['entry_price'] * 1000:,.0f}đ"
-    if claim.get("terminal"):
-        pnl = simulation_return_pct(row)
-        text += f"\nGIÁ RA MÔ PHỎNG {claim['price'] * 1000:,.0f}đ"
-        if pnl is not None:
-            text += f"\nP/L MÔ PHỎNG {pnl:+.2f}%"
-    return text
+DIGEST_LABELS = {"BUY": "VÀO (BUY)", "EXIT": "THOÁT (EXIT)"}
+BUY_DIGEST_STATES = ("Đã EXIT", "Hết điều kiện", "Đã ghi nhận")
+
+
+def digest_header(observed_at):
+    due = digest_due_at(observed_at)
+    start = datetime.fromtimestamp(due - DIGEST_SECONDS, VN_TZ)
+    end = datetime.fromtimestamp(due, VN_TZ)
+    return f"VIKING · TÍN HIỆU THAM CHIẾU\n{start:%d/%m/%Y %H:%M}–{end:%H:%M}"
+
+
+def digest_line(event, row, *, reserve=False):
+    kind = event["kind"]
+    if kind == "VN100":
+        return kind, event["message"]
+    stamp = datetime.fromtimestamp(event["observed_at"], VN_TZ).strftime("%H:%M")
+    if kind == "BUY":
+        closed, invalid, recorded = BUY_DIGEST_STATES
+        if reserve:
+            state = max(BUY_DIGEST_STATES, key=len)
+        elif row["status"] == "CLOSED":
+            state = closed
+        else:
+            state = recorded if row.get("buy_valid") else invalid
+        return kind, f"{row['symbol']} · {row['entry_price'] * 1000:,.0f}đ · {stamp} · {state}"
+    pnl = simulation_return_pct(row)
+    result = f" · {pnl:+.2f}%" if pnl is not None else ""
+    return "EXIT", f"{row['symbol']} · {kind} · {event['price'] * 1000:,.0f}đ{result} · {stamp}"
+
+
+def digest_prefix(events, signals):
+    length = 0
+    counts = dict.fromkeys(DIGEST_LABELS, 0)
+    selected = []
+    for event in events:
+        if not selected:
+            length = len(digest_header(event["observed_at"]))
+        group, line = digest_line(event, signals.get(event["signal_id"]), reserve=True)
+        length += 1 + len(line)
+        if group == "VN100":
+            length += 1
+        else:
+            count = counts[group]
+            if count == 0:
+                length += len(f"\n\n{DIGEST_LABELS[group]} · 1 mã")
+            else:
+                length += len(str(count + 1)) - len(str(count))
+            counts[group] += 1
+        if selected and length > TELEGRAM_DIGEST_LIMIT:
+            break
+        selected.append(event)
+    return selected
+
+
+def digest_message(claims):
+    sections = {"BUY": [], "EXIT": [], "VN100": []}
+    for claim in claims:
+        group, line = digest_line(claim, claim["record"])
+        sections[group].append(line)
+    parts = [digest_header(claims[0]["observed_at"])]
+    for key, label in DIGEST_LABELS.items():
+        if lines := sections[key]:
+            parts.append("\n".join([f"{label} · {len(lines)} mã", *lines]))
+    return "\n\n".join([*parts, *sections["VN100"]])
 
 
 def deliver_signal(store, client, destination, *, now=None):
-    claim = store.claim(now=now, destination=destination)
-    if not claim:
+    claims = store.claim_batch(now=now, destination=destination)
+    if not claims:
+        return False
+    live = store.valid_claims(claims, now=now)
+    live_ids = {claim["id"] for claim in live}
+    store.finish_batch([claim for claim in claims if claim["id"] not in live_ids], success=False, now=now)
+    if not live:
         return False
     try:
-        if not store.valid_claim(claim, now=now):
-            store.finish(claim, success=False, now=now)
-            return False
-        result = client.send_message(destination, signal_message(claim))
-        store.finish(claim, success=True, message_id=(result or {}).get("message_id"), now=now)
-        return True
+        message = digest_message(live)
+        result = client.send_message(destination, message)
     except Exception as exc:
-        store.finish(claim, success=False, problem=telegram_problem(exc), now=now)
+        store.finish_batch(live, success=False, problem=telegram_problem(exc), now=now)
         raise
+    message_id = result.get("message_id") if isinstance(result, dict) else None
+    store.finish_batch(live, success=True, message_id=message_id, now=now)
+    return True
 
 
 def run_signal_delivery(store, account_id, stop, logger, connections_changed):
@@ -409,7 +525,8 @@ def run_signal_delivery(store, account_id, stop, logger, connections_changed):
                 now = time.time()
                 if snapshot["scan_enabled"] and any(
                     event["retry_at"] <= now
-                    and store.eligible(event, snapshot["signals"].get(event["signal_id"]), now)
+                    and digest_due_at(event["observed_at"]) <= now
+                    and store.digest_eligible(event, snapshot["signals"].get(event["signal_id"]), now)
                     for event in snapshot["outbox"].values()
                 ):
                     settings = load_settings(account_id)

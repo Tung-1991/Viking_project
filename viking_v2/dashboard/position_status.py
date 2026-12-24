@@ -122,7 +122,8 @@ def position_status(*, symbol, mode, quantity, sellable, settle, price, entry, s
                                            working_dates=working_dates, holidays=holidays)
         available += f" · VỀ: {note}"
     stock_status = available
-    available += " · " + break_even_caption(break_even, mode)
+    break_even_text = break_even_caption(break_even, mode)
+    available += " · " + break_even_text
     availability = available
     em = em_status(entry=entry, price=price, params=params, details=details, metrics=metrics or {}, ready=bool(decision),
         normal_enabled=normal_enabled, indicator_enabled=indicator_enabled, normal_state=normal_state,
@@ -165,6 +166,8 @@ def position_status(*, symbol, mode, quantity, sellable, settle, price, entry, s
         progress = f"Khớp {pending_close.filled_quantity:,}/{pending_close.quantity:,} CP"
         order = f"{state_text} · {progress}"
         order_stock = stock_status.split(" · ", 1)[1] if pending and sellable == 0 else stock_status
+        if (break_even or {}).get("price"):
+            order_stock += " · " + break_even_text
         line1 = f"{order_stock} · SELL {short} · {progress}"
         reasons = set(str(pending_close.reason or "").upper().split("+"))
         source = next((label for key, label in (("STOP_LOSS", "SL"), ("TAKE_PROFIT", "TP"),

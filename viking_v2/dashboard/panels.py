@@ -59,7 +59,7 @@ from .loss_preview import loss_lock_key, loss_lock_caption
 from .whipsaw_preview import whipsaw_preview_key
 
 INFO_PANEL_HEIGHT = 330
-INFO_PANEL_NARROW_HEIGHT = 350
+INFO_PANEL_NARROW_HEIGHT = 376
 _P3_GUARD_COLORS = {
     "OK": ("#DCFCE7", "#86EFAC", COL_GREEN),
     "WAIT": ("#FEF3C7", "#FCD34D", COL_WARN),
@@ -545,10 +545,12 @@ class DashboardPanelsMixin:
         self.lbl_order_value_title.grid(row=0, column=0, sticky="w", padx=(12, 6), pady=2)
         _HoverHint(self.lbl_order_value_title, self._ticket_money_hint)
         self.lbl_order_value = ctk.CTkLabel(
-            money_panel, text="—", font=("Cascadia Mono", 13, "bold"), height=26,
+            money_panel, text="—", font=("Cascadia Mono", 13, "bold"), width=1, height=26,
             text_color=COL_PREVIEW_TEXT, anchor="e",
         )
-        self.lbl_order_value.grid(row=0, column=1, sticky="e", padx=(6, 12), pady=2)
+        self.lbl_order_value.grid(row=0, column=1, sticky="ew", padx=(6, 12), pady=2)
+        self.lbl_order_value.bind("<Configure>", lambda _event: fit_label_text(
+            self.lbl_order_value, base_font=("Cascadia Mono", 13, "bold"), minimum_size=8), add="+")
         _HoverHint(self.lbl_order_value, self._ticket_money_hint)
 
         action = ctk.CTkFrame(order, width=1, height=38, fg_color="transparent")
@@ -1480,7 +1482,7 @@ class DashboardPanelsMixin:
             compact_gate = (gate.removeprefix("EMA CẮT: ")
                             if getattr(self, "_preview_ema_order_status", {}) or gate.endswith("THIẾU DỮ LIỆU")
                             else gate.removeprefix("EMA "))
-            if narrow:
+            if narrow or self.preview_ema_entry_gate.winfo_width() / phase2._get_widget_scaling() < 124:
                 compact_gate = compact_gate.removeprefix("CẮT: ")
                 compact_gate = {"LỆNH CŨ CHƯA RÕ": "LỆNH CŨ", "BUY CHỜ KHỚP": "CHỜ KHỚP",
                                 "KIỂM TRA LỆNH": "KIỂM TRA", "BỎ CẮT · CHỜ EMA": "CHỜ EMA"}.get(compact_gate, compact_gate)
@@ -1686,6 +1688,10 @@ class DashboardPanelsMixin:
         compact = overview and pages.winfo_width() / pages._get_widget_scaling() < 940
         layout = "compact_overview" if compact else "overview" if overview else "single"
         scale = pages._get_widget_scaling()
+        card_height = max((fields[0].master.winfo_reqheight() for fields in self._preview_level_cards), default=0)
+        management_min = max(round(52 * scale), card_height + 2 * round(2 * scale))
+        if self.preview_management.grid_rowconfigure(0)["minsize"] != management_min:
+            self.preview_management.grid_rowconfigure((0, 1), minsize=management_min)
         if hasattr(self, "info_panel") and not getattr(self, "_info_collapsed", False):
             height = self._expanded_info_height()
             if self.info_panel.cget("height") != height:
@@ -1704,10 +1710,9 @@ class DashboardPanelsMixin:
                        sticky="nsew", padx=(0, 3) if overview else 0, pady=0)
             rules.grid(row=0, column=1 if overview else 0, columnspan=1 if overview else 2,
                        sticky="nsew", padx=(3, 0) if overview else 0, pady=0)
-            # Three 28px rows leave room for the existing Protect/E details
-            # inside the fixed 350px narrow panel, including fractional DPI.
+            # Compact metrics span three 28px rows. The panel reserves room
+            # below them for the Protect/E details at fractional DPI.
             self.preview_metrics.configure(height=84 if compact else 54)
-            self.preview_management.grid_rowconfigure((0, 1), minsize=int(52 * scale))
             for column in range(6):
                 self.preview_metrics.grid_columnconfigure(
                     column, weight=(1 if column < 2 else 0) if compact else (2 if column == 3 else 1),
@@ -3769,7 +3774,8 @@ class DashboardPanelsMixin:
 
     def _expanded_info_height(self) -> int:
         pages = self.preview_page_area
-        width = pages.winfo_width() / pages._get_widget_scaling()
+        scale = pages._get_widget_scaling()
+        width = pages.winfo_width() / scale
         minimum = INFO_PANEL_NARROW_HEIGHT if width < 1040 else INFO_PANEL_HEIGHT
         rules = self.preview_pages["HỆ THỐNG"]
         panel = getattr(self, "info_panel", None)
@@ -3780,13 +3786,13 @@ class DashboardPanelsMixin:
             padding = widget.grid_info().get("pady", 0)
             return sum(map(int, padding)) if isinstance(padding, (tuple, list)) else 2 * int(padding)
 
-        # Count fixed native requests and padding, rather than subtracting
-        # expanding frame heights that can belong to different resize events.
-        # This also avoids growth/oscillation at fractional Windows DPI.
+        # Fixed requests avoid measuring an expanding frame during a DPI change.
         overhead = (self.info_header.winfo_reqheight() + self.preview_health_group.winfo_reqheight()
                     + sum(vertical_padding(widget) for widget in
-                          (self.info_header, self.preview_health_group, self.log_tabview, pages)))
-        minimum = max(minimum, math.ceil((rules.grid_bbox()[3] + overhead + 2) / pages._get_widget_scaling()))
+                          (self.info_header, self.preview_health_group, self.log_tabview,
+                           self.preview_container, self.preview_focus_panel, pages)))
+        rule_height = sum(child.winfo_reqheight() + vertical_padding(child) for child in rules.grid_slaves())
+        minimum = max(minimum, math.ceil((rule_height + overhead + 2) / scale))
         management = getattr(self, "preview_management", None)
         if management is not None:
             # The compact ticket has three metric rows above two management
@@ -3798,7 +3804,7 @@ class DashboardPanelsMixin:
             header = self.preview_order_title.master
             needed += header.winfo_reqheight() + self.preview_metrics.winfo_reqheight()
             needed += sum(vertical_padding(widget) for widget in (header, self.preview_metrics, management))
-            minimum = max(minimum, math.ceil((needed + overhead + 2) / pages._get_widget_scaling()))
+            minimum = max(minimum, math.ceil((needed + overhead + 2) / scale))
         return minimum
 
     def _set_info_panel_collapsed(self, collapsed: bool) -> None:

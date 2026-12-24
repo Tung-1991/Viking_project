@@ -14,6 +14,7 @@ if __name__ == "__main__":
 
 from viking_v2.connections.telegram import SignalTelegramService
 from viking_v2.models import OrderIntent, TradeCycle
+from viking_v2.services.signal_tracking import digest_message
 from viking_v2.trading.market import VN_TZ
 
 
@@ -194,7 +195,18 @@ def samples() -> list[tuple[str, str]]:
 
 
 def render() -> str:
+    entry = CLOCK.replace(hour=14, minute=5).timestamp()
+    row = {"symbol": "HDB", "entry_price": 22.65, "last_price": 21.7, "status": "CLOSED"}
+    digest = digest_message([
+        {"kind": "BUY", "observed_at": entry, "record": row},
+        {"kind": "SL", "observed_at": entry + 600, "record": row, "price": row["last_price"]},
+    ])
     intro = ("# Mẫu Telegram VIKING\n\n"
+             "## Bản tin tín hiệu tham chiếu\n\n"
+             "Bản tin gom BUY và EXIT SL/EMA đã bật báo theo mốc HH:00/HH:30 giờ Việt Nam. "
+             "Giá và giờ lấy từ sự kiện đã lưu. Các mốc DYNAMIC/ARM nằm trong Lịch sử.\n\n"
+             f"```text\n{digest}\n```\n\n"
+             "## Mẫu của lõi giao dịch/PAPER kế thừa\n\n"
              "Ví dụ giả lập, sinh từ formatter thật; không phải lệnh/tin đã gửi lên tài khoản.\n"
              "Bốn nhóm: tín hiệu mua; quản lý thoát; lệnh & kết quả; hệ thống & lịch. "
              "Tín hiệu thường tối đa hai dòng; tiến độ SELL thêm dòng giá mua/bán và PnL. Giá tiền có đ, EMA không có đơn vị tiền. "
@@ -221,4 +233,4 @@ def render() -> str:
 if __name__ == "__main__":
     target = ROOT / "support/docs/TELEGRAM_SAMPLES.md"
     target.write_text(render(), encoding="utf-8", newline="\n")
-    print(f"Rendered {len(samples())} offline examples: {target}")
+    print(f"Rendered one reference digest and {len(samples())} inherited examples: {target}")

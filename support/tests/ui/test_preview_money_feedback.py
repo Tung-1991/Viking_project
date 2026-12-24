@@ -98,7 +98,7 @@ def test_switch_from_blocked_code_restores_actual_quantity_titles_and_current_fe
     view._update_order_preview()
     assert view._preview_ticket_money["reference_quantity"] == 0
     assert view.lbl_order_value_title.options["text"] == "VỐN + PHÍ"
-    assert view.lbl_fee_title.options["text"] == "FEE"
+    assert view.lbl_fee_title.options["text"] == "PHÍ"
     assert view.preview_qty_value.options["text"] == "600"
     assert view.lbl_order_value.options["text"] == "14,237,064 ₫"
     assert not view.lbl_tp_preview.options["text"].endswith("*")
@@ -601,7 +601,7 @@ def test_full_preview_pending_buy_is_a_compact_warning_not_a_system_error(tmp_pa
     assert view.preview_status_reason.options["text"] == "BUY ĐANG CHỜ"
     assert view.preview_route_value.options["text"] == "CHỜ"
     assert view.execute_button.options["text"] == "BUY ĐANG CHỜ"
-    assert view.execute_button.options["fg_color"] == "#4A3B16"
+    assert view.execute_button.options["fg_color"] == "#FEF3C7"
     assert "100 CP chưa khớp" in view._order_status_hint()
     assert "100 CP chưa khớp" in view._auto_quantity_hint()
     assert len(view.queue.list_all()) == 1

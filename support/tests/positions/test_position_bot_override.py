@@ -111,7 +111,9 @@ def test_bot_alert_keeps_exit_signal_and_durable_telegram_notice(monkeypatch, ch
                 "bot_trade_enabled": False, "auto_sell_enabled": True, **changes}
     rule = StaticRule(StaticRuleParameters(indicator_exit_policy="AUTO"))
     before = deepcopy(rule.params.to_dict())
-    decision = rule.evaluate({"symbol": "HDB", "bars": [], "confirmed_market_state": "UPTREND"}, {"position": position})
+    indicators = {"sell_ema_fast": 99, "sell_ema_slow": 100, "rsi": 45, "rsi_previous": 50}
+    decision = rule.evaluate({"symbol": "HDB", "bars": [], "confirmed_market_state": "UPTREND",
+                              "indicator_snapshot": indicators}, {"position": position})
     assert decision.action == "WAIT" and decision.reason == "POSITION_BOT_ALERT"
     assert decision.details["held_exit_reason"] == reason and decision.details["position_bot_alert"]
     notice = settlement_exit_snapshot(decision, position, mode="REAL")

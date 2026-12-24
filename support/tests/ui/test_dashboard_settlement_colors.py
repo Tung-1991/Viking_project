@@ -103,7 +103,7 @@ def test_running_legend_separates_purple_settlement_from_amber_cache(ui_root):
                 visit(child)
 
         visit(popup)
-        assert chips == {"T+2": COL_SETTLEMENT_BG, "CACHE": "#42351B"}
+        assert chips == {"T+2": COL_SETTLEMENT_BG, "CACHE": "#FEF3C7"}
         assert chips["T+2"] != chips["CACHE"]
     finally:
         for popup in set(ui_root.winfo_children()) - existing:
@@ -113,10 +113,10 @@ def test_running_legend_separates_purple_settlement_from_amber_cache(ui_root):
 def test_running_legend_explains_all_row_colors_without_claiming_paper_is_dnse(ui_root):
     existing = set(ui_root.winfo_children())
     expected = {
-        "CACHE": "#42351B", "ĐANG GỬI": "#0B4F5C", "CHỜ KHỚP": "#123F6B",
-        "KHỚP MỘT PHẦN": "#6A3F08", "T+2": COL_SETTLEMENT_BG,
-        "CHỜ ĐÓNG": "#5A4214", "LÃI": "#193524", "LỖ": "#3A2024",
-        "HÒA VỐN": COL_SURFACE_2, "UNKNOWN": "#5A1E1E",
+        "CACHE": "#FEF3C7", "ĐANG GỬI": "#CFFAFE", "CHỜ KHỚP": "#DBEAFE",
+        "KHỚP MỘT PHẦN": "#FFEDD5", "T+2": COL_SETTLEMENT_BG,
+        "CHỜ ĐÓNG": "#FEF3C7", "LÃI": "#DCFCE7", "LỖ": "#FEE2E2",
+        "HÒA VỐN": COL_SURFACE_2, "UNKNOWN": "#FEE2E2",
     }
     try:
         DashboardPanelsMixin._show_running_legend(ui_root)

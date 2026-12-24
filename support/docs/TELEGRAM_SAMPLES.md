@@ -1,7 +1,19 @@
 # Mẫu Telegram VIKING
 
-Kênh tín hiệu hiện tại gửi nhãn **VIKING · TÍN HIỆU THAM CHIẾU**. Tin chốt SL hoặc EMA cho mã đã bật báo
-thoát có thêm **GIÁ RA MÔ PHỎNG** và **P/L MÔ PHỎNG**. DYNAMIC và ARM báo từng lượt theo điều kiện giá.
+## Bản tin tín hiệu tham chiếu
+
+Bản tin gom BUY và EXIT SL/EMA đã bật báo theo mốc HH:00/HH:30 giờ Việt Nam. Giá và giờ lấy từ sự kiện đã lưu. Các mốc DYNAMIC/ARM nằm trong Lịch sử.
+
+```text
+VIKING · TÍN HIỆU THAM CHIẾU
+16/10/2026 14:00–14:30
+
+VÀO (BUY) · 1 mã
+HDB · 22,650đ · 14:05 · Đã EXIT
+
+THOÁT (EXIT) · 1 mã
+HDB · SL · 21,700đ · -4.19% · 14:15
+```
 
 ## Mẫu của lõi giao dịch/PAPER kế thừa
 

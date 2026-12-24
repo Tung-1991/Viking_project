@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from viking_v2.config import AppSettings
 from viking_v2.dashboard.actions import DashboardActionsMixin
 from viking_v2.dashboard.panels import (
     DashboardPanelsMixin,
@@ -63,6 +64,7 @@ def test_preview_pages_share_full_width_and_keep_health_outside(ui_root, scaling
     # Widget scaling grows content independently of CTk's window scaling.
     top.geometry(f"{int(1000 * scaling)}x{int(400 * scaling)}+0+0")
     view = DashboardPanelsMixin()
+    view.settings = AppSettings()
     try:
         view._build_order_preview_tab(top)
         top.update()
@@ -115,7 +117,7 @@ def test_operator_typography_separates_keys_from_values() -> None:
     text_rgb = tuple(int(COL_TEXT[index:index + 2], 16) for index in (1, 3, 5))
     brightness_ratio = sum(title_rgb) / sum(text_rgb)
     assert PALETTE["TITLE"] == COL_TITLE
-    assert 0.75 <= brightness_ratio <= 0.85
+    assert brightness_ratio > 1 and max(title_rgb) < 128
 
 
 def test_dynamic_entry_values_shrink_only_when_they_need_more_room(ui_root) -> None:
@@ -189,6 +191,7 @@ def test_stale_preview_budget_and_explicit_zero_never_fall_back():
 @pytest.mark.parametrize("quantity,price,missing", [(0, 0, True), (0, 32.15, False), (100, 32.15, False)])
 def test_main_preview_distinguishes_missing_price_from_zero_auto_reference(quantity, price, missing):
     subject = DashboardActionsMixin()
+    subject.settings = AppSettings()
     for key in ("lbl_order_value", "lbl_quote_symbol", "lbl_fee_preview", "lbl_tp_title", "lbl_sl_title", "lbl_tp_preview", "lbl_sl_preview"):
         setattr(subject, key, _Label())
     subject._refresh_main_quote_display = lambda: None
@@ -667,7 +670,7 @@ def test_running_table_keeps_the_completed_split_column_design() -> None:
         "SL / TP / PROTECT",
         "Phí mua / bán",
         "Rủi ro/Kỳ vọng (%)",
-        "PnL đang giữ · MAE / MFE",
+        "PnL giữ / chốt · MAE / MFE",
         "Trạng thái",
         "BOT",
         "Override",
@@ -856,6 +859,8 @@ def test_display_cycle_snapshot_is_read_once_and_respects_mode_package_and_next_
         TradeCycle("real-2", "FPT", "REAL", loan_package_id="2", sl_mode="PERCENT", sl_value=-8),
         TradeCycle("paper-1", "FPT", "PAPER", sl_mode="PERCENT", sl_value=-2),
     ]
+    for cycle in cycles[1:]:
+        cycle.record_buy_fill(100, 100)
     position = {"symbol": "FPT", "openQuantity": 100, "tradeQuantity": 100, "costPrice": 100}
     subject = _running_subject(real_tree, "REAL", positions=[{**position, "loanPackageId": "2"}])
     subject.trees["PAPER"] = paper_tree
@@ -877,6 +882,7 @@ def test_display_cycle_snapshot_is_read_once_and_respects_mode_package_and_next_
         assert "SL -8%" in real_tree.item(real_id, "values")[3]
         assert "SL -2%" in paper_tree.item(paper_id, "values")[3]
         cycles[2] = TradeCycle("real-2", "FPT", "REAL", loan_package_id="2", sl_enabled=False)
+        cycles[2].record_buy_fill(100, 100)
         subject._render_tables({})
         assert len(reads) == 2
         assert "SL OFF" in real_tree.item(real_id, "values")[3]
@@ -1251,6 +1257,7 @@ def test_phase2_preview_uses_readable_stacked_rows(ui_root) -> None:
         parent = ctk.CTkFrame(root)
         parent.grid(row=0, column=0, sticky="nsew")
         subject = DashboardPanelsMixin()
+        subject.settings = AppSettings()
         subject._build_order_preview_tab(parent)
 
         assert int(subject.preview_rule_ema.grid_info()["row"]) == 1

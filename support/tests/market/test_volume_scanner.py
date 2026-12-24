@@ -184,6 +184,8 @@ def test_signal_screen_uses_two_closed_twenty_session_blocks_and_reuses_results(
     scanner.thread.join(timeout=3)
     status, histories = scanner.poll(dates, 20, timestamp + 1)
     assert status["candidates"] == {"UP": 20.0, "DOWN": -20.0}
+    assert status["results"]["FLAT"] == {"previous_average": 100, "recent_average": 119, "change_pct": 19.0}
+    assert "MISSING" not in status["results"] and set(status["symbols"]) == {"UP", "DOWN", "FLAT", "MISSING"}
     assert status["checked"] == 3 and set(histories) == {"UP", "DOWN"}
     assert scanner.poll(dates, 21, timestamp + 2)[0]["candidates"] == {}
     assert SignalVolumeFilter(path, market, symbols=("UP", "DOWN", "FLAT")).poll(dates, 19, timestamp)[0]["candidates"] == {
@@ -200,6 +202,8 @@ def test_manual_vn100_refresh_reuses_cache_until_allowed_and_runs_once(tmp_path)
 
     def load(symbol, **_kwargs):
         calls.append(symbol)
+        if latest[symbol] is None:
+            return []
         return [dict(time=day, closed=True, volume=volume)
                 for day, volume in zip(dates, [100, latest[symbol]])]
 
@@ -219,16 +223,18 @@ def test_manual_vn100_refresh_reuses_cache_until_allowed_and_runs_once(tmp_path)
     assert status["candidates"] == {"FPT": 25.0} and calls == ["FPT", "MBB"]
     assert status["retry_at"] == 1001 + RETRY_SECONDS
 
-    latest.update(FPT=100, MBB=75)
+    latest.update(FPT=None, MBB=75)
     next_scan = status["retry_at"]
     assert scanner.poll(dates, 20, next_scan, request)[0]["checking"]
     scanner.thread.join(timeout=3)
     status, _ = scanner.poll(dates, 20, next_scan + 1, request)
     assert status["candidates"] == {"MBB": -25.0}
+    assert "FPT" not in status["results"]
     assert status["completed_request"] == request and not status["refresh_pending"]
     scanner = SignalVolumeFilter(path, market, symbols=("FPT", "MBB"))
-    assert not scanner.poll(dates, 20, next_scan + RETRY_SECONDS + 5, request)[0]["checking"]
-    assert calls == ["FPT", "MBB", "FPT", "MBB"]
+    assert scanner.poll(dates, 20, next_scan + RETRY_SECONDS + 5, request)[0]["checking"]
+    scanner.thread.join(timeout=3)
+    assert calls == ["FPT", "MBB", "FPT", "MBB", "FPT"]
 
 
 def test_export_writes_numeric_excel_to_exports_directory(tmp_path) -> None:

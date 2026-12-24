@@ -17,7 +17,7 @@ from viking_v2.trading.orders import OrderQueue
 from viking_v2.trading.state import TradeStateStore
 from support.tests.history.test_position_history import HistoryClient, historical_account, payload, stamp
 from support.tests.telegram.test_telegram_buy_lost import subject, observe
-from support.tests.telegram.helpers import TELEGRAM_START
+from support.tests.telegram.helpers import TELEGRAM_START, advance_order_notices
 
 
 @pytest.mark.parametrize("empty", [payload([]), {"s": "no_data"}])
@@ -183,7 +183,7 @@ def test_existing_holding_can_report_a_second_entry_signal_without_a_max_change_
     assert "GIỮ 200 CP" in telegram.sent[0]
 
 
-def test_a_real_queued_buy_replaces_the_same_ticks_technical_message(subject, tmp_path):
+def test_a_real_queued_buy_replaces_the_same_ticks_technical_message(subject, tmp_path, monkeypatch):
     app, telegram = subject
     app.trade_state = TradeStateStore(tmp_path / "trades.json")
     order = OrderIntent.create("HDB", "BUY", 200, "MARKET", execution_mode="REAL", source="BOT",
@@ -199,6 +199,7 @@ def test_a_real_queued_buy_replaces_the_same_ticks_technical_message(subject, tm
     assert order.to_dict() == before
     order.status = "WORKING"
     app._notify_buy_order_progress(order)
+    advance_order_notices(app, monkeypatch)
     assert len(telegram.sent) == 1 and "ĐÃ GỬI" in telegram.sent[0]
     assert "KHỚP 0/200 CP" in telegram.sent[0]
 

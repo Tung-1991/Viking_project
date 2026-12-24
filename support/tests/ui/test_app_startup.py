@@ -61,10 +61,11 @@ def forbidden(*args, **kwargs):
 
 socket.socket.connect = socket.socket.connect_ex = forbidden
 socket.create_connection = forbidden
-subprocess.Popen = forbidden
 
 import customtkinter as ctk
+subprocess.Popen = forbidden
 import viking_v2.config as config
+config.VIKING_MODE = False  # This probe exercises the inherited trading dashboard with local fakes.
 
 with tempfile.TemporaryDirectory(prefix="money-hunter-startup-") as directory:
     root = Path(directory)

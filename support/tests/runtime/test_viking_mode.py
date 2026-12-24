@@ -1,5 +1,6 @@
 """Production Viking capability checks; all brokers/transports are local fakes."""
 from copy import deepcopy
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from viking_v2.connections.telegram import SignalTelegramService
 from viking_v2.models import OrderIntent, RuntimeConfig
 from viking_v2.storage import JSONLineJournal
 from viking_v2.trading.execution import ExecutionService
+from viking_v2.trading.market import VN_TZ
 from viking_v2.trading.orders import OrderQueue
 
 
@@ -150,7 +152,7 @@ def test_viking_daemon_stops_when_ui_closes_its_input_pipe(tmp_path):
 
 
 def test_desktop_worker_sends_after_window_closes_and_stops_when_bot_is_off(tmp_path):
-    from viking_v2.services.signal_tracking import SignalTrackingStore
+    from viking_v2.services.signal_tracking import DIGEST_SECONDS, SignalTrackingStore
 
     root = tmp_path / "accounts" / "PAPER"
     store = SignalTrackingStore(root)
@@ -160,6 +162,7 @@ def test_desktop_worker_sends_after_window_closes_and_stops_when_bot_is_off(tmp_
     script = textwrap.dedent("""
         import os, socket, sys
         from pathlib import Path
+        from types import SimpleNamespace
         import dotenv
         dotenv.load_dotenv = lambda *args, **kwargs: False
         for key in list(os.environ):
@@ -171,6 +174,7 @@ def test_desktop_worker_sends_after_window_closes_and_stops_when_bot_is_off(tmp_
         from viking_v2 import config
         from viking_v2.services import signal_tracking
         from viking_v2.services.daemon import run
+        signal_tracking.time = SimpleNamespace(time=lambda: float(sys.argv[2]))
         config.RUNTIME_ROOT = Path(sys.argv[1])
         config.ACCOUNTS_ROOT = config.RUNTIME_ROOT / 'accounts'
         config.ENV_PATH = config.RUNTIME_ROOT / '.env'
@@ -193,7 +197,8 @@ def test_desktop_worker_sends_after_window_closes_and_stops_when_bot_is_off(tmp_
         signal_tracking.TelegramClient = FakeTelegram
         raise SystemExit(run('PAPER', parent_pipe=True, desktop_managed=True))
     """)
-    child = subprocess.Popen([sys.executable, "-X", "utf8", "-c", script, str(tmp_path)],
+    now = datetime(2026, 11, 11, 14, 30, tzinfo=VN_TZ).timestamp()
+    child = subprocess.Popen([sys.executable, "-X", "utf8", "-c", script, str(tmp_path), str(now)],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     status = root / "state" / "runtime_status.json"
     try:
@@ -209,13 +214,13 @@ def test_desktop_worker_sends_after_window_closes_and_stops_when_bot_is_off(tmp_
         # detached state, then create a fresh reference signal in its outbox.
         time.sleep(2)
         assert child.poll() is None
-        now = time.time()
+        entry_at = now - DIGEST_SECONDS
         with store.database:
             state = store.read()
-            row = {"id": "OFFLINE-BUY", "symbol": "VPB", "entry_at": now, "entry_price": 10.0,
+            row = {"id": "OFFLINE-BUY", "symbol": "VPB", "entry_at": entry_at, "entry_price": 10.0,
                    "last_price": 10.0, "observed_at": now, "status": "NEW", "revision": 1, "buy_valid": True}
             state["signals"][row["id"]] = row
-            store.enqueue(state, row, "BUY", "OFFLINE", now)
+            store.enqueue(state, row, "BUY", "OFFLINE", entry_at)
             store.store.write(state)
         deadline = time.monotonic() + 10
         while not any(item.get("sent_at") for item in store.read()["outbox"].values()):
@@ -310,8 +315,8 @@ def test_inherited_dashboard_remains_paper_only_and_rule_is_inaccessible(tmp_pat
             if key.startswith(('DNSE_', 'TELE_', 'TELEGRAM_')): os.environ.pop(key)
         def forbidden(*a, **k): raise AssertionError('Unexpected network/service')
         socket.socket.connect = socket.socket.connect_ex = socket.create_connection = forbidden
-        subprocess.Popen = forbidden
         import customtkinter as ctk
+        subprocess.Popen = forbidden
         ctk.set_appearance_mode('Light')
         from viking_v2 import config
         config.RUNTIME_ROOT = Path(os.environ['VIKING_UI_TMP'])

@@ -17,8 +17,8 @@ SIGNAL_PROBE = textwrap.dedent('''
         if key.startswith(('DNSE_', 'TELE_', 'TELEGRAM_')): os.environ.pop(key)
     def forbidden(*a, **k): raise AssertionError('Unexpected network/service/order')
     socket.socket.connect = socket.socket.connect_ex = socket.create_connection = forbidden
-    subprocess.Popen = forbidden
     import customtkinter as ctk
+    subprocess.Popen = forbidden
     from viking_v2 import config
     from viking_v2.rules.state import RuleStateStore
     from viking_v2.services.runtime import RuntimeBridge
@@ -41,7 +41,7 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert app.title().startswith('VIKING')
             for attr in ('paper', 'execution', 'queue', 'strategy_planner', 'execute_button', 'rule_button', 'quantity'):
                 assert not hasattr(app, attr), attr
-            assert app.signal_tree['columns'] == ('symbol', 'prices', 'pnl', 'status')
+            assert {'symbol', 'entry_at', 'entry_price', 'last_price', 'pnl', 'status', 'sl', 'dynamic', 'arm'}.issubset(app.signal_tree['columns'])
             assert app.market_panel.winfo_ismapped() and app.preview_frame.winfo_ismapped()
             assert app.preview_frame.winfo_rootx() > app.market_tree.winfo_rootx()
             assert app.market_tree.get_children() == ('FPT', 'CTS')
@@ -84,11 +84,19 @@ SIGNAL_PROBE = textwrap.dedent('''
             step(desk, symbol=second['symbol'], price=second['entry_price'] * .95, buy=False)
             app._render_signals()
             assert sum(row['status']=='CLOSED' for row in app.signal_store.records()) == 2
-            assert len(app.signal_tree.get_children()) == 2
-            assert not app.signal_tree.exists(tracked['id'])
+            assert len(app.signal_tree.get_children()) == 4
+            assert app.signal_tree.exists(tracked['id'])
+            assert app.signal_tree.set(tracked['id'], 'status') == 'Đã EXIT'
+            assert app.signal_tree.set(tracked['id'], 'reason') == 'E · EMA'
+            assert app.signal_tree.set(tracked['id'], 'closed_at') != '—'
+            app.tracked_filter.set('Đang mở'); app._render_signals()
+            assert len(app.signal_tree.get_children()) == 2 and not app.signal_tree.exists(tracked['id'])
+            app.tracked_filter.set('Tất cả mã'); app._render_signals()
             step(desk, symbol=tracked['symbol'], price=tracked['entry_price'] * 1.20, buy=False)
             app._open_history(); app.update_idletasks()
-            assert len(app.history_tree.get_children()) == 2
+            assert len(app.history_tree.get_children()) == 6
+            assert app.history_tree.set(tracked['id'] + '|ENTRY', 'reason') == 'ENTRY'
+            assert app.history_tree.set(tracked['id'] + '|ENTRY', 'entry_at') == app.history_tree.set(tracked['id'], 'entry_at')
             assert app.history_tree.winfo_toplevel() is app._history_window
             assert app.history_tree.set(tracked['id'], 'pnl') == '+6.00%'
             assert app.history_tree.set(tracked['id'], 'reason') == 'E · EMA'
@@ -141,11 +149,14 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert 'Dữ liệu cuối phiên' in app.preview_source.cget('text')
             assert '100,000 → 125,000' in app.preview_tree.set('volume_filter', 'detail')
             app.signal_store.set_enabled(False)
+            now = time.time()
             status.update(market_status='OPEN', heartbeat_at=now, daemon_status='RUNNING', bot_enabled=False)
+            status['ticks']['GAS']['timestamp'] = now
             status['decisions']['GAS'] = {'symbol': 'GAS', 'action': 'BUY', 'reason': 'BUY_SIGNAL',
                 'details': {'updated_at': now, 'execution_mode': 'PAPER', 'indicators': ready_marks,
                             'ema_cross': {'state': 'SESSION_ACTIVE', 'valid': True, 'ready': True, 'cross_at': now}}}
             app.bridge.status_store.write(status)
+            app._status = status
             app._render_signals()
             assert app.preview_state.cget('text') == 'Đủ điều kiện'
             assert '10,000 đ · BOT OFF' in app.preview_reason.cget('text')
@@ -245,6 +256,37 @@ SIGNAL_PROBE = textwrap.dedent('''
             assert app.preview_state.cget('text') == 'Đã kết thúc'
             assert {'prices', 'sl', 'tp', 'buy_ema', 'rsi', 'whipsaw'}.issubset(app.preview_tree.get_children())
             assert 'P/L +6.00%' in app.preview_tree.set('prices', 'detail')
+            # Archive navigation reads the captured universe without changing live state.
+            from viking_v2.models import RuntimeStatus
+            archived = datetime.now(VN_TZ) - timedelta(days=1)
+            day = archived.date().isoformat()
+            prior = (archived.date() - timedelta(days=1)).isoformat()
+            captured = RuntimeStatus(archived.timestamp(), 'RUNNING', 'OPEN', True, ['FPT'], working_dates=[day],
+                signal_volume={'session': prior, 'checked': 2, 'total': 2, 'candidates': {'FPT': 35},
+                    'symbols': ['FPT', 'CTS'], 'results': {'FPT': {'change_pct': 35, 'previous_average': 100, 'recent_average': 135},
+                    'CTS': {'change_pct': 10, 'previous_average': 100, 'recent_average': 110}}})
+            assert app.session_archive.capture(captured, {}, app.settings, app.signal_store, now=archived.timestamp())
+            app._session_options_at = 0
+            app._render_signals(); app._move_session(1)
+            assert app._session_day == day and app.market_tree.set('FPT', 'volume_change') == '+35.0%'
+            assert app.volume_scan_button.cget('state') == 'disabled'
+            app.market_filter.set('Tất cả'); app._rerender_market()
+            assert app.market_tree.set('CTS', 'filter') == 'Không đạt'
+            assert app.market_tree.set('CTS', 'recent_average') == '110'
+            original = app.signal_store.read()
+            app._transition('EXIT')
+            assert app.signal_store.read() == original
+            app.market_filter.set('Qua lọc'); app._move_session(-1)
+            assert not app._session_day and app.market_tree.set('FPT', 'volume_change') == '+25.0%'
+            old_day = '2026-11-11'
+            if old_day in app._session_days and not app.session_archive.read(old_day):
+                app._select_session(old_day)
+                assert app._archived_view['history_only'] and 'chưa lưu bản chụp' in app.session_summary.cget('text')
+                assert app.history_tree.exists(tracked['id'] + '|ENTRY')
+                app.market_filter.set('Tất cả'); app._rerender_market()
+                assert not app.market_tree.get_children()
+                app.market_filter.set('Qua lọc')
+                app._history_window.withdraw(); app._select_session('Hiện tại')
             assert app.scan_button.cget('text') in {'BOT ON','BOT OFF'}
             assert [app.menu.entrycget(i,'label') for i in range(3)] == [
                 'Bật báo thoát','Tạm ngừng báo','Kết thúc mô phỏng']

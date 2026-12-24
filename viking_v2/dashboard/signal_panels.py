@@ -9,7 +9,8 @@ from ..branding import footer_text, git_revision
 
 MARKET_COLUMNS = (
     ("rank", "STT", 40), ("symbol", "Mã", 54), ("price", "Giá", 76), ("change", "+/− %", 64),
-    ("volume_change", "KL ±%", 76), ("preview", "Điều kiện", 148),
+    ("volume_change", "KL ±%", 76), ("filter", "Lọc KL", 100),
+    ("previous_average", "KL TB trước", 108), ("recent_average", "KL TB mới", 108), ("preview", "Điều kiện", 148),
     ("sl", "SL", 69), ("dynamic", "DYNAMIC", 77), ("arm", "ARM", 69),
     ("buy_ema", "EMA vào", 101), ("sell_ema", "EMA E", 101), ("rsi", "RSI", 105),
     ("whipsaw", "WHIPSAW", 80),
@@ -59,12 +60,13 @@ def sync_rows(widget, rows):
     for key in order:
         if key not in rows:
             widget.delete(key)
+    existing = set(order)
     for key, (values, tags) in rows.items():
-        if not widget.exists(key):
+        if key not in existing:
             widget.insert("", "end", iid=key, values=values, tags=tags)
             continue
         previous = widget.item(key)
-        if tuple(map(str, previous["values"])) != values or tuple(previous["tags"]) != tags:
+        if tuple(map(str, previous["values"])) != tuple(map(str, values)) or tuple(previous["tags"]) != tags:
             widget.item(key, values=values, tags=tags)
     if widget.get_children() != tuple(rows):
         widget.set_children("", *rows)
@@ -92,10 +94,23 @@ def build_layout(app):
     navigation = ctk.CTkFrame(header, fg_color="transparent")
     navigation.pack(fill="x", pady=(7, 0))
     for label, command, width in (("Tham số", app._open_signal_settings, 80), ("Lịch sử", app._open_history, 76),
-                                  ("Kết nối", app._open_connections, 80)):
+                                  ("Thông báo", app._open_notifications, 96), ("Kết nối", app._open_connections, 80)):
         ctk.CTkButton(navigation, text=label, command=command, width=width, height=31, corner_radius=0,
                       font=("Segoe UI", 14), fg_color=app.SURFACE, hover_color=app.LINE,
                       border_width=1, border_color=app.LINE, text_color=app.TEXT).pack(side="left", padx=(0, 6))
+
+    session_bar = ctk.CTkFrame(header, fg_color=app.SURFACE, corner_radius=0)
+    session_bar.pack(fill="x", pady=(6, 0))
+    app.session_back = app._button(session_bar, "‹ Back", lambda: app._move_session(1), width=77, height=30)
+    app.session_back.pack(side="left", padx=(6, 3), pady=4)
+    app.session_next = app._button(session_bar, "Next ›", lambda: app._move_session(-1), width=77, height=30)
+    app.session_next.pack(side="left", padx=3, pady=4)
+    app.session_choice = ctk.CTkOptionMenu(session_bar, values=["Hiện tại"], command=app._select_session,
+        width=126, height=30, corner_radius=0, fg_color=app.TEXT, button_color=app.ACCENT)
+    app.session_choice.pack(side="left", padx=3, pady=4)
+    app._button(session_bar, "Hôm nay", lambda: app._select_session("Hiện tại"), width=83, height=30).pack(side="left", padx=3)
+    app.session_summary = app._label(session_bar, "", 12, app.MUTED, anchor="w")
+    app.session_summary.pack(side="left", padx=8, fill="x", expand=True)
 
     scale = ctk.ScalingTracker.get_widget_scaling(app)
     style = ttk.Style(app)
@@ -116,7 +131,8 @@ def build_layout(app):
 
     workspace = ctk.CTkFrame(main, fg_color="transparent")
     workspace.grid(row=1, column=0, sticky="nsew")
-    workspace.grid_columnconfigure((0, 1), weight=1, uniform="signal_desk")
+    workspace.grid_columnconfigure(0, weight=2, uniform="signal_desk")
+    workspace.grid_columnconfigure(1, weight=1, uniform="signal_desk")
     workspace.grid_rowconfigure(0, weight=1)
     list_panel = ctk.CTkFrame(workspace, fg_color=app.SURFACE, corner_radius=0)
     list_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
@@ -137,8 +153,19 @@ def build_layout(app):
     signals = app.tracked_panel = ctk.CTkFrame(list_body, fg_color=app.SURFACE, corner_radius=0)
     signals.grid(row=0, column=0, sticky="nsew", pady=(6, 0))
     signals.grid_remove()
-    app.signal_tree = tree(app, signals, (("symbol", "Mã", 58), ("prices", "Vào → Hiện tại", 158),
-        ("pnl", "P/L giá", 85), ("status", "Trạng thái", 115)), height=6)
+    tracked_controls = ctk.CTkFrame(signals, fg_color="transparent")
+    tracked_controls.pack(fill="x", padx=12, pady=(0, 6))
+    app.tracked_filter = ctk.CTkOptionMenu(tracked_controls,
+        values=["Tất cả mã", "Đang mở", "Đã EXIT", "Tất cả lượt"], command=lambda _value: app._render_signals(),
+        width=125, height=30, corner_radius=0, fg_color=app.TEXT, button_color=app.ACCENT)
+    app.tracked_filter.pack(side="left", padx=(0, 7))
+    app.tracked_summary = app._label(tracked_controls, "", 12, app.MUTED, anchor="w")
+    app.tracked_summary.pack(side="left", fill="x", expand=True)
+    app.signal_tree = tree(app, signals, (("symbol", "Mã", 58), ("entry_at", "Ngày giờ vào", 134),
+        ("entry_price", "Giá vào", 82), ("last_price", "Hiện tại/Ra", 90), ("pnl", "P/L giá", 74),
+        ("status", "Trạng thái", 145), ("closed_at", "Ngày giờ EXIT", 134), ("reason", "Lý do EXIT", 100),
+        ("sl", "SL", 75), ("dynamic", "DYNAMIC", 82), ("arm", "ARM", 74),
+        ("observed_at", "Cập nhật", 125)), height=6)
     app.signal_tree.bind("<Button-3>", app._context_menu)
     app.signal_tree.bind("<Control-a>", app._select_all)
     app.signal_tree.bind("<<TreeviewSelect>>", app._select_signal)
@@ -165,8 +192,10 @@ def build_layout(app):
 def build_history_layout(app, window):
     frame = ctk.CTkFrame(window, fg_color=app.SURFACE, corner_radius=0)
     frame.pack(fill="both", expand=True, padx=8, pady=8)
-    app.history_tree = tree(app, frame, (("time", "Thời điểm", 100), ("symbol", "Mã", 58),
-        ("prices", "Vào → Mốc giá", 155), ("pnl", "P/L giá", 80), ("reason", "Sự kiện", 114)), height=6)
+    app._button(frame, "Xuất Excel", app._export_history, width=100, height=30).pack(anchor="e", padx=12, pady=5)
+    app.history_tree = tree(app, frame, (("time", "Thời điểm sự kiện", 140), ("symbol", "Mã", 58),
+        ("entry_at", "Ngày giờ vào", 140), ("entry_price", "Giá vào", 82), ("event_price", "Giá sự kiện", 90),
+        ("pnl", "P/L giá", 80), ("reason", "Sự kiện", 114), ("telegram", "Telegram", 125)), height=6)
     app.history_tree.bind("<Double-Button-1>", app._open_history_details)
     app.history_tree.bind("<Return>", app._open_history_details)
 
@@ -185,6 +214,15 @@ def build_market_layout(app, window):
     app.market_telegram_button = app._button(controls, "Gửi Telegram", app._send_market_telegram, width=104,
         height=30, fg_color=app.TEXT, hover_color="#384941", state="disabled")
     app.market_telegram_button.pack(side="left", padx=(4, 0))
+    filter_bar = ctk.CTkFrame(board, fg_color="transparent")
+    filter_bar.pack(fill="x", padx=6, pady=(4, 0))
+    app.market_search = ctk.CTkEntry(filter_bar, placeholder_text="Tìm mã", width=100, height=30)
+    app.market_search.pack(side="left")
+    app.market_search.bind("<KeyRelease>", lambda _event: app._rerender_market())
+    app.market_filter = ctk.CTkOptionMenu(filter_bar, values=["Qua lọc", "Tất cả", "Tăng", "Giảm", "Không đạt", "Thiếu dữ liệu"],
+        command=lambda _value: app._rerender_market(), width=125, height=30, corner_radius=0,
+        fg_color=app.TEXT, button_color=app.ACCENT)
+    app.market_filter.pack(side="left", padx=5)
     app.volume_label = app._label(board, "Chờ đủ nến ngày DNSE", 12, app.MUTED, anchor="w", justify="left", height=38)
     app.volume_label.pack(fill="x", padx=8)
     app.market_telegram_feedback = app._label(board, "", 12, app.MUTED, anchor="w", height=20)

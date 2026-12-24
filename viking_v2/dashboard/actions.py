@@ -661,6 +661,7 @@ class DashboardActionsMixin:
             text=(f"{money['total']:,.0f} ₫" if money["total"] is not None else
                   "CHỜ GIÁ" if money["waiting_price"] else "CHỜ PHÍ" if money["gross"] > 0 else "--")
         )
+        fit_label_text(self.lbl_order_value, base_font=("Cascadia Mono", 13, "bold"), minimum_size=8)
         fee = money["fee"]
         reference = money.get("reference_quantity", 0)
         for name, text in (("lbl_order_value_title", "100 CP + PHÍ" if reference else "TỔNG DỰ KIẾN" if config.VIKING_MODE else "VỐN + PHÍ"),

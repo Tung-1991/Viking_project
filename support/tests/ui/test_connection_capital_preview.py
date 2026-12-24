@@ -465,7 +465,7 @@ def test_priority_preview_and_money_headings_have_specific_hints(ui_root, monkey
         assert "15 triệu × 50% × 2 = 15 triệu" in heading_hints["ĐƯỢC MUA"]
         assert "một lần BUY" in heading_hints["DÙNG"]
         assert "0/2: chưa mua" in heading_hints["LỆNH"]
-        assert "1/2: đã dùng hoặc đang chờ 1 lượt" in heading_hints["LỆNH"]
+        assert "1/2: đang giữ hoặc đang chờ 1 lượt" in heading_hints["LỆNH"]
         assert "MANUAL không tính" in heading_hints["LỆNH"]
         assert "không phải tiền khả dụng" in heading_hints["CÒN HẠN MỨC"]
     finally:

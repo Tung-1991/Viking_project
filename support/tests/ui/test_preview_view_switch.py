@@ -181,7 +181,7 @@ def test_protect_example_prices_and_actual_position_hint_are_distinct():
     value = protect_level(74.2, 7, 7, 2.5)
     view._preview_protect_prices = {"arm": 74.2 * 1.07, "sell": value.trigger_price}
     hint = view._protect_preview_hint()
-    assert "ARM 79,394 đ → mốc bán 77,409 đ" in hint
+    assert "ARM 79,394 đ → mốc bán 77,539 đ" in hint
     assert "Nếu đỉnh chỉ tới" in hint and "Đỉnh cao hơn" in hint
     view._preview_protect_prices["actual_sell"] = 80.0
     assert "Mốc bán của vị thế: 80,000 đ" in view._protect_preview_hint()

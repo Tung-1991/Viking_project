@@ -79,25 +79,30 @@ class SignalVolumeFilter:
             self.retry_at = 0.0
         histories = {}
         try:
-            finished, checked, loaded, accepted_request = self.results.get_nowait()
+            finished, checked, details, loaded, accepted_request = self.results.get_nowait()
         except Empty:
             pass
         else:
             self.thread = None
             if finished == key and dates:
-                prior = self.snapshot.get("checked", {}) if self.snapshot.get("key") == key else {}
+                backfill = self.snapshot.get("key") == key and accepted_request <= self.completed_request
+                prior = self.snapshot.get("checked", {}) if backfill else {}
+                prior_details = self.snapshot.get("details", {}) if backfill else {}
                 self.completed_request = max(self.completed_request, accepted_request)
                 self.retry_at = now + RETRY_SECONDS
                 self.snapshot = {"key": key, "checked": {**prior, **checked},
+                                 "details": {**prior_details, **details}, "completed_at": now,
                                  "retry_at": self.retry_at, "completed_request": self.completed_request}
                 self.store.write(self.snapshot)
                 histories = loaded
 
-        checked = self.snapshot.get("checked", {}) if dates and self.snapshot.get("key") == key else {}
+        current = self.snapshot if dates and self.snapshot.get("key") == key else {}
+        checked = current.get("checked", {})
+        details = current.get("details", {})
         candidates = {symbol: pct for symbol, pct in checked.items()
                       if pct is not None and abs(pct) >= threshold}
         refresh = request > self.completed_request
-        pending = [symbol for symbol in self.symbols if refresh or symbol not in checked]
+        pending = [symbol for symbol in self.symbols if refresh or symbol not in checked or symbol not in details]
         if can_scan and dates and pending and self.thread is None and now >= self.retry_at:
             self.scanned, self.scan_total = 0, len(pending)
             self.thread = Thread(target=self._scan, args=(key, dates, pending, threshold, request),
@@ -106,13 +111,16 @@ class SignalVolumeFilter:
         status = {"session": dates[-1] if dates else "", "checking": bool(self.thread),
                   "sessions_per_group": len(dates) // 2, "threshold_pct": threshold, "dates": list(dates),
                   "checked": len(checked), "total": len(self.symbols), "candidates": candidates,
+                  "symbols": list(self.symbols), "results": {symbol: {**details.get(symbol, {}), "change_pct": pct}
+                    for symbol, pct in checked.items()},
+                  "completed_at": current.get("completed_at", 0),
                   "scanned": self.scanned, "scan_total": self.scan_total,
                   "refresh_pending": refresh, "completed_request": self.completed_request,
                   "retry_at": self.retry_at if pending else 0}
         return status, {symbol: bars for symbol, bars in histories.items() if symbol in candidates}
 
     def _scan(self, key, dates, pending, threshold, request):
-        checked, histories = {}, {}
+        checked, details, histories = {}, {}, {}
         for index, symbol in enumerate(pending, start=1):
             if self.stop.is_set():
                 return
@@ -128,8 +136,10 @@ class SignalVolumeFilter:
                 self.scanned = index
             if row:
                 checked[symbol] = row.change_pct
+                details[symbol] = {"previous_average": row.previous_average, "recent_average": row.recent_average}
                 if abs(row.change_pct) >= threshold:
                     histories[symbol] = bars
             elif reason == "ZERO_BASE":
                 checked[symbol] = None
-        self.results.put((key, checked, histories, request))
+                details[symbol] = {"reason": reason}
+        self.results.put((key, checked, details, histories, request))
